@@ -1,7 +1,8 @@
 // Package symbolize 把指令地址翻译为函数名。
 //
 // 内核地址用 /proc/kallsyms；用户态地址通过 /proc/<pid>/maps 找到所属 ELF，
-// 再查 .symtab / .dynsym。perf-PID.map（JIT）与 demangle 在 M4 加入。
+// 再查 .symtab / .dynsym；被 strip 的文件按 build-id / .gnu_debuglink 查找调试文件。
+// perf-PID.map（JIT）与 demangle 在 M4 加入。
 package symbolize
 
 import (
@@ -21,8 +22,9 @@ type Symbolizer interface {
 
 // Default 是基于 /proc 的符号化器。零值可用（此时不解析内核符号）。并发安全。
 type Default struct {
-	Kallsyms *Kallsyms
-	ProcRoot string // 默认 "/proc"，测试时可替换
+	Kallsyms  *Kallsyms
+	ProcRoot  string   // 默认 "/proc"，测试时可替换
+	DebugDirs []string // 调试文件根目录，默认 DefaultDebugDirs；见 debuginfo.go
 
 	mu    sync.Mutex
 	procs map[uint32]*procInfo
@@ -177,6 +179,9 @@ func (d *Default) openFile(tgid uint32, m *mapping) *elfFile {
 		if f.err != nil {
 			continue
 		}
+		if !f.hasSymtab {
+			d.attachDebug(tgid, m, c, f)
+		}
 		if d.files == nil {
 			d.files = map[string]*elfFile{}
 		}
@@ -184,4 +189,19 @@ func (d *Default) openFile(tgid uint32, m *mapping) *elfFile {
 		return f
 	}
 	return nil
+}
+
+// attachDebug 为被 strip 的文件查找调试文件并合并其符号表。
+func (d *Default) attachDebug(tgid uint32, m *mapping, self string, f *elfFile) {
+	if len(f.buildID) == 0 && f.debugLink == nil {
+		return
+	}
+	dirs := d.DebugDirs
+	if dirs == nil {
+		dirs = DefaultDebugDirs
+	}
+	prefixes := []string{fmt.Sprintf("%s/%d/root", d.procRoot(), tgid), ""}
+	if p := findDebugFile(m.path, self, f.buildID, f.debugLink, dirs, prefixes); p != "" {
+		f.mergeDebug(p)
+	}
 }

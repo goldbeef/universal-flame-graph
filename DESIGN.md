@@ -98,9 +98,12 @@
   - wakeup：`ufg-reader ← ufg-writer`，唤醒者栈 `writer_outer → writer_notify → … → vfs_write → pipe_write → … → try_to_wake_up`，计入 4.92 秒；
   - offwake：阻塞侧 `reader_outer → reader_inner → … → pipe_read → schedule`，`--` 之后是倒置的完整写路径，最后是 `ufg-writer`，计入 4.93 秒；
   - wakeup/offwake 配对（`wakepair_demo`）：一个 reader 交替被两个 waker 唤醒，wakeup 中两个唤醒者的栈互不混杂，比例 2.01；offwake 中 `reader_a_wait` 只与 `waker_a_notify` 配对、`reader_b_wait` 只与 `waker_b_notify` 配对，交叉配对权重为 0；
-  - pagefault（`pagefault_demo`）：minor 两条路径 100% 链完整，比例 2.00，总数与 `perf stat` 完全相同（67584）；major 缺页 100% 落在 `major_outer → major_read`（解除映射 + `fadvise(DONTNEED)` + `MADV_RANDOM` 制造），匿名内存路径为 0，总数 87844，perf stat 为 87912。
+  - pagefault（`pagefault_demo`）：minor 两条路径 100% 链完整，比例 2.00，总数与 `perf stat` 完全相同（67584）；major 缺页 100% 落在 `major_outer → major_read`（解除映射 + `fadvise(DONTNEED)` + `MADV_RANDOM` 制造），匿名内存路径为 0，总数 87844，perf stat 为 87912；
+  - mutex 争用（`mutex_demo`，经过真实的 glibc `pthread_mutex_lock/unlock`）：wakeup 中 `mx-waiter ← mx-holder`，唤醒者栈 `hold_x → holder_unlock_x → (libc) → __arm64_sys_futex → futex_wake → wake_up_q → try_to_wake_up`，两个解锁点之比 1.98；offwake 阻塞侧 `waiter_lock → pthread_mutex_lock → (libc) → futex_wait → futex_wait_queue → schedule`，两侧栈 100% 完整；
+  - 调试文件（`oncpu_demo_stripped`）：strip 后的 oncpu_demo，符号只在 `.debug/oncpu_demo_stripped.debug` 中，ufg 经 `.gnu_debuglink` 还原出 100% 完整的调用链；移走调试文件的对照组中样本全部只剩 `[oncpu_demo_stripped]`。
 - 以上均在 Ubuntu 22.04 / 内核 6.8 / arm64 上验证。
 - **已知限制**：短命进程在被预取前退出时无法符号化（v2 用 exec/exit 钩子解决）；进程频繁创建时栈表冲突较多，可用 `--stack-storage` 缓解。
+- **调试文件**：被 strip 的二进制按 build-id / `.gnu_debuglink` 查找调试文件并合并符号表（§5.3）。单元测试用 `internal/symbolize/testdata/debuginfo/` 中的样本覆盖全部查找位置及 CRC、build-id 不匹配时的拒绝；集成验证见下方 `oncpu_demo_stripped`。
 - **未写**：`probe.bpf.c` 及 spec、recipe、planner（M5 起）；交互式 HTML、JIT map、demangle（M4）。
 
 ---
@@ -250,7 +253,7 @@ offwake 采用 Brendan Gregg offwaketime 的经典布局：唤醒者的栈倒着
 
 ```bash
 make cdemo build-linux                         # Mac 上交叉编译演示程序和 ufg
-# Linux 上（root）：采集全部 8 份 folded 到 out/，并逐条校验
+# Linux 上（root）：采集全部 12 份 folded 到 out/，并逐条校验
 ./run.sh ../ufg-linux-arm64 5
 # 任意平台：把 folded 渲染为 SVG
 ufg render --type offwake -o wakepair-offwake.svg out/wakepair-offwake.folded
@@ -269,6 +272,8 @@ SVG 可交互：点击方块放大该层，点 `all` 复原；`Ctrl-F` 或右上
 | `offwake.svg`<br>`wakepair-offwake.svg` | `wake_demo`<br>`wakepair_demo` | 下半截蓝色是阻塞侧（`reader_x_wait → … → pipe_read → schedule`），中间灰色 `--` 为分隔，上半截青色是倒置的唤醒侧（`try_to_wake_up` 在下，唤醒者 comm 在塔顶）；`reader_a_wait` 上方只有 `pr-waker-a`，`reader_b_wait` 上方只有 `pr-waker-b` |
 | `pagefault-minor.svg` | `pagefault_demo` | 缺页落在 `minor_a_touch` / `minor_b_touch`，宽度 2:1 |
 | `pagefault-major.svg` | `pagefault_demo` | 只有一座塔 `main → major_outer → major_read`，匿名内存路径不出现 |
+| `mutex-wakeup.svg`<br>`mutex-offwake.svg` | `mutex_demo` | 唤醒者是 `holder_unlock_a/b` 里的 `pthread_mutex_unlock → futex_wake`，约 2:1；offwake 阻塞侧为 `waiter_lock → pthread_mutex_lock → futex_wait → schedule`。libc 内部函数显示为 `[libc.so.6]`，装上 `libc6-dbg` 后显示真实函数名 |
+| `oncpu-stripped.svg`<br>`oncpu-stripped-nodebug.svg` | `oncpu_demo_stripped` | 前者与 `oncpu.svg` 相同（符号来自调试文件）；后者是移走调试文件后的对照，演示函数全部变成 `[oncpu_demo_stripped]` |
 
 **读图时容易误解的两点**（以 `wakepair-offwake.svg` 为例，均非缺陷）：
 
@@ -331,7 +336,7 @@ type Symbolizer interface {
 |---|---|
 | 内核 | 解析 `/proc/kallsyms`，排序后二分查找；包括模块符号 `[mod]` |
 | 用户 ELF | 读 `/proc/<pid>/maps` 找到映射；通过 `/proc/<pid>/root/<path>` 打开 ELF，这样容器内的二进制也能读到；file offset 经 PT_LOAD 换算成 vaddr；在 `.symtab` 和 `.dynsym` 中二分查找；按 build-id 缓存 |
-| 调试信息 | 二进制被 strip 时，按 `.gnu_debuglink` 和 build-id 查找 `/usr/lib/debug` |
+| 调试信息 | 文件没有 `.symtab`（被 strip）时查找单独的调试文件并合并其 `.symtab`，规则与 GDB 一致：先按 build-id 找 `<debug-dir>/.build-id/xx/yyyy.debug`（校验文件内 build-id），再按 `.gnu_debuglink` 找 `<二进制目录>/<名字>`、`<二进制目录>/.debug/<名字>`、`<debug-dir>/<二进制目录>/<名字>`（校验 CRC32）。每个路径先在 `/proc/<pid>/root` 下找，再在宿主机上找。`debug-dir` 默认 `/usr/lib/debug`，可用 `--debug-dir` 修改。Ubuntu 上装 `libc6-dbg` 等 `*-dbg`/`*-dbgsym` 包即可还原 libc 内部函数名 |
 | JIT | 读取 `/tmp/perf-<pid>.map`（Java 的 perf-map-agent、Node 的 `--perf-basic-prof`、.NET 等） |
 | C++/Rust | demangle（v1 可选，依赖 `github.com/ianlancetaylor/demangle`） |
 | 失败 | 输出 `[unknown]` 或 `module+0xoff` |
@@ -371,6 +376,7 @@ ufg render -i in.folded --type offcpu -o out.svg   # 离线渲染（跨平台）
   -d, --duration 10s   采集时长（Ctrl-C 可提前结束）
   -o, --output FILE    按扩展名推断格式（.svg/.html/.folded），或用 --format 指定
   --user-only / --kernel-only / --include-idle
+  --debug-dir /usr/lib/debug   调试文件根目录，逗号分隔（build-id 与 .gnu_debuglink 查找）
   --title, --width 1200, --min-width 0.1, --inverted
 
 oncpu:      -F, --freq 99

@@ -190,6 +190,7 @@ func runRecord(args []string) error {
 		fault       = fs.String("fault", def.Fault, "pagefault: all|major|minor")
 		period      = fs.Uint64("period", def.Period, "pagefault: record one stack every N faults")
 		stackStore  = fs.Uint("stack-storage", uint(def.StackStorage), "stack table entries (~1KB kernel memory each); the aggregation map gets 4x as many keys. Raise it if events are lost")
+		debugDirs   = fs.String("debug-dir", strings.Join(symbolize.DefaultDebugDirs, ","), "comma-separated roots searched for separate debug files of stripped binaries (by build-id and .gnu_debuglink)")
 	)
 	out.register(fs, "")
 	fs.Usage = func() {
@@ -251,6 +252,12 @@ func runRecord(args []string) error {
 	sym, err := symbolize.NewDefault()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "ufg: warning:", err)
+	}
+	sym.DebugDirs = []string{}
+	for _, d := range strings.Split(*debugDirs, ",") {
+		if d = strings.TrimSpace(d); d != "" {
+			sym.DebugDirs = append(sym.DebugDirs, d)
+		}
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

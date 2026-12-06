@@ -58,9 +58,14 @@ $(SYSROOT)/usr/include/stdio.h:
 	scripts/fetch-sysroot.sh $(SYSROOT)
 cdemo: $(SYSROOT)/usr/include/stdio.h
 	@mkdir -p bin/cdemo
-	for d in oncpu_demo offcpu_demo wake_demo wakepair_demo pagefault_demo; do \
+	for d in oncpu_demo offcpu_demo wake_demo wakepair_demo pagefault_demo mutex_demo; do \
 		$(LLVM)/clang $(CDEMO_CFLAGS) -o bin/cdemo/$$d test/cdemo/$$d.c || exit 1; \
 	done
+	# 调试文件验证：去掉符号表的 oncpu_demo，符号放在 .debug/ 下，经 .gnu_debuglink 关联
+	@mkdir -p bin/cdemo/.debug
+	$(LLVM)/llvm-objcopy --only-keep-debug bin/cdemo/oncpu_demo bin/cdemo/.debug/oncpu_demo_stripped.debug
+	$(LLVM)/llvm-objcopy --strip-all --add-gnu-debuglink=bin/cdemo/.debug/oncpu_demo_stripped.debug \
+		bin/cdemo/oncpu_demo bin/cdemo/oncpu_demo_stripped
 	install -m 755 test/cdemo/run.sh test/cdemo/verify.py bin/cdemo/
 
 # CO-RE 用的内核类型头文件，只能在带 BTF 的 Linux 上生成（M2 起需要）

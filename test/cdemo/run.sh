@@ -5,7 +5,13 @@
 # 用法（Linux，root）：./run.sh <ufg 二进制> [每项采集秒数，默认 5]
 set -euo pipefail
 cd "$(dirname "$0")"
-trap 'for d in oncpu_demo offcpu_demo wake_demo wakepair_demo pagefault_demo; do pkill -x "$d"; done; true' EXIT
+cleanup() {
+	for d in oncpu_demo offcpu_demo wake_demo wakepair_demo pagefault_demo mutex_demo oncpu_demo_stri; do
+		pkill -x "$d" || true
+	done
+	if [ -d .debug.off ]; then mv .debug.off .debug; fi
+}
+trap cleanup EXIT
 UFG=$(realpath "$1")
 D=${2:-5}
 OUT=out
@@ -42,6 +48,13 @@ record wakepair_demo  wakeup    wakepair-wakeup
 record wakepair_demo  offwake   wakepair-offwake
 record pagefault_demo pagefault pagefault-minor --fault minor
 record pagefault_demo pagefault pagefault-major --fault major
+record mutex_demo     wakeup    mutex-wakeup
+record mutex_demo     offwake   mutex-offwake
+# 调试文件：符号只在 .debug/oncpu_demo_stripped.debug 中；再把它移走做一次对照
+record oncpu_demo_stripped oncpu oncpu-stripped
+mv .debug .debug.off
+record oncpu_demo_stripped oncpu oncpu-stripped-nodebug
+mv .debug.off .debug
 [ -f "$OUT/perf.data" ] && perf script -i "$OUT/perf.data" > "$OUT/perf.txt" 2>>"$OUT/perf.log"
 
 python3 verify.py "$OUT" "$D"

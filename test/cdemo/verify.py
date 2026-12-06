@@ -60,16 +60,26 @@ def in_order(names, wanted):
     return i == len(wanted)
 
 
-def segment_ok(frames, chain, kernel_path, kernel_leaf=None):
-    """frames 为一段「用户帧 + 内核帧」（根 → 叶）。返回 (是否正确, 原因)。"""
+def is_libc(name):
+    return name == "[libc.so.6]" or name.startswith(("pthread_", "__pthread_", "__lll_", "lll_", "__GI_"))
+
+
+def segment_ok(frames, chain, kernel_path, kernel_leaf=None, libc_tail=False):
+    """frames 为一段「用户帧 + 内核帧」（根 → 叶）。返回 (是否正确, 原因)。
+
+    libc_tail：允许演示函数之后还有 libc 内部的帧（例如经 pthread_mutex_lock 进入 futex）。"""
     user = [f.name for f in frames if not f.kernel]
     kern = [f.name for f in frames if f.kernel]
     first_kernel = next((i for i, f in enumerate(frames) if f.kernel), len(frames))
     if any(not f.kernel for f in frames[first_kernel:]):
         return False, "user frame after kernel frame"
-    if find_contiguous(user, chain) < 0:
+    at = find_contiguous(user, chain)
+    if at < 0:
         return False, "user chain broken: " + ";".join(user[-len(chain) - 2:])
-    if user[-1] != chain[-1]:
+    tail = user[at + len(chain):]
+    if libc_tail and not all(is_libc(n) for n in tail):
+        return False, "non-libc frames after %s: %s" % (chain[-1], ";".join(tail))
+    if not libc_tail and user[-1] != chain[-1]:
         return False, "user leaf is %s, want %s" % (user[-1], chain[-1])
     if kernel_path and not in_order(kern, kernel_path):
         return False, "kernel path missing/out of order: " + ";".join(kern)
@@ -348,11 +358,96 @@ def verify_pagefault_major(out, secs):
     show(samples, lambda fr: any(f.name == "major_read" for f in fr))
 
 
+FUTEX_WAKE = ["*sys_futex", "do_futex", "futex_wake", "wake_up_q", "try_to_wake_up"]
+FUTEX_WAIT = ["*sys_futex", "do_futex", "futex_wait", "schedule"]
+
+
+def verify_mutex_wakeup(out, secs):
+    print("[wakeup] mutex_demo: mx-waiter woken by pthread_mutex_unlock in holder_unlock_a (60ms hold) / holder_unlock_b (30ms hold)")
+    samples = load(os.path.join(out, "mutex-wakeup.folded"))
+    weights = {}
+    for k, other in (("a", "b"), ("b", "a")):
+        chain = ["holder_loop", "hold_" + k, "holder_unlock_" + k]
+
+        def valid(fr, chain=chain, other=other):
+            if fr[0].name != "mx-waiter" or len(fr) < 2 or fr[1].name != "mx-holder":
+                return False, "root is %s;%s, want mx-waiter;mx-holder" % (fr[0].name, fr[1].name if len(fr) > 1 else "-")
+            if any(f.name.endswith("_" + other) and f.name.startswith("hold") for f in fr):
+                return False, "frames of path %s mixed in" % other
+            return segment_ok(fr[2:], chain, FUTEX_WAKE, ("try_to_wake_up",), libc_tail=True)
+
+        t, g, bad = integrity(samples, chain[-1], valid)
+        weights[k] = g
+        check(t > 0 and g == t, "%.3fs/%.3fs: mx-waiter <- mx-holder via %s, kernel %s%s"
+              % (g / 1e9, t / 1e9, " -> ".join(chain), " -> ".join(FUTEX_WAKE), "" if bad is None else " (first bad: %s)" % bad))
+    ratio = weights["a"] / max(weights["b"], 1)
+    check(1.7 <= ratio <= 2.3, "holder_unlock_a/holder_unlock_b = %.2f (want about 2)" % ratio)
+    total = (weights["a"] + weights["b"]) / 1e9
+    check(total >= 0.85 * secs, "waiter's blocked time attributed to the two unlocks: %.3fs (want >= %.2fs)" % (total, 0.85 * secs))
+    show(samples, lambda fr: any(f.name == "holder_unlock_a" for f in fr))
+
+
+def verify_mutex_offwake(out, secs):
+    print("[offwake] mutex_demo: waiter blocked in pthread_mutex_lock -- holder in pthread_mutex_unlock")
+    samples = load(os.path.join(out, "mutex-offwake.folded"))
+    weights = {"a": 0, "b": 0}
+
+    def valid(fr):
+        if fr[0].name != "mx-waiter":
+            return False, "root is %s" % fr[0].name
+        sep = next((i for i, f in enumerate(fr) if f.name == "--"), -1)
+        if sep < 0:
+            return False, "no separator"
+        ok, why = segment_ok(fr[1:sep], ["waiter_loop", "waiter_lock"], FUTEX_WAIT, ("__schedule", "schedule"), libc_tail=True)
+        if not ok:
+            return False, "blocked side: " + why
+        waker = fr[sep + 1:]
+        if not waker or waker[-1].name != "mx-holder" or not all(f.waker for f in waker):
+            return False, "waker side is %s, want mx-holder" % (waker[-1].name if waker else "-")
+        side = list(reversed(waker[:-1]))
+        k = "a" if any(f.name == "holder_unlock_a" for f in side) else "b"
+        ok, why = segment_ok(side, ["holder_loop", "hold_" + k, "holder_unlock_" + k], FUTEX_WAKE, ("try_to_wake_up",), libc_tail=True)
+        return ok, ("waker side: " + why) if not ok else ""
+
+    t, g, bad = integrity(samples, "waiter_lock", valid)
+    for fr, v in samples:
+        if any(f.name == "waiter_lock" for f in fr) and valid(fr)[0]:
+            weights["a" if any(f.name == "holder_unlock_a" for f in fr) else "b"] += v
+    check(t > 0 and g == t, "%.3fs/%.3fs of waiter stacks are well-formed on both sides of --%s"
+          % (g / 1e9, t / 1e9, "" if bad is None else " (first bad: %s)" % bad))
+    ratio = weights["a"] / max(weights["b"], 1)
+    check(1.7 <= ratio <= 2.3, "paired with holder_unlock_a/holder_unlock_b = %.2f (want about 2)" % ratio)
+    check(g / 1e9 >= 0.85 * secs, "waiter -- holder pairs: %.3fs (want >= %.2fs)" % (g / 1e9, 0.85 * secs))
+    show(samples, lambda fr: any(f.name == "waiter_lock" for f in fr) and any(f.name == "holder_unlock_a" for f in fr))
+
+
+def verify_debuginfo(out, secs):
+    print("[debug file] oncpu_demo_stripped: symbols only in .debug/oncpu_demo_stripped.debug (.gnu_debuglink)")
+    comm = "oncpu_demo_stri"  # comm 最长 15 字节
+    samples = [s for s in load(os.path.join(out, "oncpu-stripped.folded")) if s[0][0].name == comm]
+    total = sum(v for _, v in samples)
+    good = 0
+    for k in ("a", "b"):
+        chain = ["main", "path_%s_outer" % k, "path_%s_middle" % k, "path_%s_leaf" % k]
+        t, g, bad = integrity(samples, chain[-1], lambda fr, c=chain: segment_ok(fr[1:], c, None))
+        good += g
+        check(t > 0 and g == t, "path_%s: %d/%d samples resolved to %s%s"
+              % (k, g, t, " -> ".join(chain), "" if bad is None else " (first bad: %s)" % bad))
+    check(total > 0 and good / total >= 0.9, "resolved chains cover %.1f%% of %d samples" % (100 * good / max(total, 1), total))
+    ctrl = [s for s in load(os.path.join(out, "oncpu-stripped-nodebug.folded")) if s[0][0].name == comm]
+    leaked = sum(v for fr, v in ctrl if any(f.name.startswith("path_") for f in fr))
+    unresolved = sum(v for fr, v in ctrl if fr[-1].name == "[oncpu_demo_stripped]")
+    ctotal = sum(v for _, v in ctrl)
+    check(ctotal > 0 and leaked == 0 and unresolved / ctotal >= 0.9,
+          "control without the debug file: %d/%d samples end in [oncpu_demo_stripped], %d named path_* (want 0)" % (unresolved, ctotal, leaked))
+
+
 def main():
     out, secs = sys.argv[1], int(sys.argv[2])
     for fn in (verify_oncpu, verify_offcpu, verify_wakeup, verify_offwake,
                verify_wakepair_wakeup, verify_wakepair_offwake,
-               verify_pagefault_minor, verify_pagefault_major):
+               verify_pagefault_minor, verify_pagefault_major,
+               verify_mutex_wakeup, verify_mutex_offwake, verify_debuginfo):
         try:
             fn(out, secs)
         except FileNotFoundError as e:

@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""校验 ufg 对 C 演示程序采集到的栈是否正确。
+
+用法: verify.py <输出目录> <每项采集秒数>
+
+核心判据（每种图都检查）：凡是包含演示程序叶子函数的栈，必须
+  1. 带有完整、连续、顺序正确的用户态调用链，且叶子就是该函数；
+  2. 用户帧全部位于内核帧之前（或在唤醒者一侧整体倒置）；
+  3. 内核路径按预期顺序出现。
+另外核对两条路径的权重比例、总量，以及 on-cpu 与 perf 的一致性。
+"""
+import os
+import sys
+
+failures = 0
+
+
+def check(ok, msg):
+    global failures
+    print(("  PASS  " if ok else "  FAIL  ") + msg)
+    if not ok:
+        failures += 1
+
+
+class Frame:
+    def __init__(self, raw):
+        self.waker = raw.endswith("_[w]")
+        if self.waker:
+            raw = raw[:-4]
+        self.kernel = raw.endswith("_[k]")
+        if self.kernel:
+            raw = raw[:-4]
+        self.name = raw
+
+
+def load(path):
+    samples = []
+    for line in open(path):
+        line = line.rstrip("\n")
+        if " " not in line:
+            continue
+        stack, value = line.rsplit(" ", 1)
+        samples.append(([Frame(f) for f in stack.split(";")], int(value)))
+    return samples
+
+
+def find_contiguous(names, chain):
+    for i in range(len(names) - len(chain) + 1):
+        if names[i:i + len(chain)] == chain:
+            return i
+    return -1
+
+
+def in_order(names, wanted):
+    """wanted 中的名字按顺序（不要求相邻）出现在 names 中；以 * 开头表示后缀匹配。"""
+    i = 0
+    for n in names:
+        if i < len(wanted) and (n == wanted[i] or (wanted[i].startswith("*") and n.endswith(wanted[i][1:]))):
+            i += 1
+    return i == len(wanted)
+
+
+def segment_ok(frames, chain, kernel_path, kernel_leaf=None):
+    """frames 为一段「用户帧 + 内核帧」（根 → 叶）。返回 (是否正确, 原因)。"""
+    user = [f.name for f in frames if not f.kernel]
+    kern = [f.name for f in frames if f.kernel]
+    first_kernel = next((i for i, f in enumerate(frames) if f.kernel), len(frames))
+    if any(not f.kernel for f in frames[first_kernel:]):
+        return False, "user frame after kernel frame"
+    if find_contiguous(user, chain) < 0:
+        return False, "user chain broken: " + ";".join(user[-len(chain) - 2:])
+    if user[-1] != chain[-1]:
+        return False, "user leaf is %s, want %s" % (user[-1], chain[-1])
+    if kernel_path and not in_order(kern, kernel_path):
+        return False, "kernel path missing/out of order: " + ";".join(kern)
+    if kernel_leaf and (not kern or kern[-1] not in kernel_leaf):
+        return False, "kernel leaf is %s" % (kern[-1] if kern else "-")
+    return True, ""
+
+
+def integrity(samples, leaf, validate):
+    """包含 leaf 的样本中，栈完全正确的权重占比；同时返回第一个错误样本。"""
+    total = good = 0
+    bad = None
+    for frames, v in samples:
+        if not any(f.name == leaf for f in frames):
+            continue
+        total += v
+        ok, why = validate(frames)
+        if ok:
+            good += v
+        elif bad is None:
+            bad = why
+    return total, good, bad
+
+
+def show(samples, pred):
+    best = max((s for s in samples if pred(s[0])), key=lambda s: s[1], default=None)
+    if best:
+        print("    heaviest: " + ";".join(f.name + ("_[k]" if f.kernel else "") for f in best[0]) + " %d" % best[1])
+
+
+def verify_oncpu(out, secs):
+    print("[oncpu] oncpu_demo: path_a (2 units) vs path_b (1 unit)")
+    samples = [s for s in load(os.path.join(out, "oncpu.folded")) if s[0][0].name == "oncpu_demo"]
+    total = sum(v for _, v in samples)
+    chains = {
+        "a": ["main", "path_a_outer", "path_a_middle", "path_a_leaf"],
+        "b": ["main", "path_b_outer", "path_b_middle", "path_b_leaf"],
+    }
+    weights = {}
+    for k, chain in chains.items():
+        t, g, bad = integrity(samples, chain[-1], lambda fr, c=chain: segment_ok(fr[1:], c, None))
+        weights[k] = g
+        check(t > 0 and g == t, "path_%s: %d/%d samples have the exact chain %s%s"
+              % (k, g, t, " -> ".join(chain), "" if bad is None else " (first bad: %s)" % bad))
+    check(total > 0 and (weights["a"] + weights["b"]) / total >= 0.9,
+          "chains cover %.1f%% of %d samples (want >= 90%%)" % (100 * (weights["a"] + weights["b"]) / max(total, 1), total))
+    ratio = weights["a"] / max(weights["b"], 1)
+    check(1.6 <= ratio <= 2.5, "path_a/path_b = %.2f (want about 2)" % ratio)
+    show(samples, lambda fr: any(f.name == "path_a_leaf" for f in fr))
+    verify_perf(out, ratio)
+
+
+def verify_perf(out, ufg_ratio):
+    path = os.path.join(out, "perf.txt")
+    if not os.path.exists(path):
+        print("  SKIP  perf not available")
+        return
+    # perf script：每个样本一行表头，随后每行一帧（叶子在前），空行分隔。
+    stacks, cur = [], None
+    for line in open(path):
+        if not line.strip():
+            if cur:
+                stacks.append(list(reversed(cur)))
+            cur = None
+        elif not line[0].isspace():
+            cur = []
+        elif cur is not None:
+            parts = line.split()
+            if len(parts) >= 2:
+                cur.append(parts[1].split("+0x")[0])
+    if cur:
+        stacks.append(list(reversed(cur)))
+    # perf 在 arm64 上用帧指针展开时，会把采样时的 LR 作为一帧补进去（为没有帧记录的叶子函数
+    # 补上调用者）。演示程序的叶子函数有帧记录，于是调用者会出现两次：一次是帧链中的返回地址，
+    # 一次是 LR 减 1 的地址（如 path_a_middle+0xc 与 path_a_middle+0xb）。演示程序没有递归，
+    # 因此合并相邻的同名帧即可还原真实调用链。
+    stacks = [[f for i, f in enumerate(st) if i == 0 or f != st[i - 1]] for st in stacks]
+    counts = {"a": 0, "b": 0}
+    chains = {}
+    for st in stacks:
+        for k in counts:
+            leaf = "path_%s_leaf" % k
+            if leaf in st:
+                counts[k] += 1
+                i = st.index("main") if "main" in st else 0
+                chains.setdefault(k, set()).add(" -> ".join(st[i:st.index(leaf) + 1]))
+    perf_ratio = counts["a"] / max(counts["b"], 1)
+    print("[oncpu vs perf] perf: %d samples, path_a/path_b = %.2f" % (len(stacks), perf_ratio))
+    check(abs(ufg_ratio - perf_ratio) / perf_ratio < 0.15, "ufg ratio %.2f vs perf ratio %.2f (within 15%%)" % (ufg_ratio, perf_ratio))
+    for k in ("a", "b"):
+        want = " -> ".join(["main", "path_%s_outer" % k, "path_%s_middle" % k, "path_%s_leaf" % k])
+        check(chains.get(k) == {want}, "perf sees the same chain for path_%s: %s" % (k, sorted(chains.get(k, []))))
+
+
+def verify_offcpu(out, secs):
+    print("[offcpu] offcpu_demo: sleep_a (60ms) vs sleep_b (30ms)")
+    samples = [s for s in load(os.path.join(out, "offcpu.folded")) if s[0][0].name == "offcpu_demo"]
+    kpath = ["*sys_nanosleep", "hrtimer_nanosleep", "do_nanosleep", "schedule"]
+    weights = {}
+    for k in ("a", "b"):
+        chain = ["main", "sleep_%s_outer" % k, "sleep_%s_inner" % k]
+        t, g, bad = integrity(samples, chain[-1], lambda fr, c=chain: segment_ok(fr[1:], c, kpath, ("__schedule", "schedule")))
+        weights[k] = g
+        check(t > 0 and g == t, "sleep_%s: %.3fs/%.3fs has chain %s, then kernel %s%s"
+              % (k, g / 1e9, t / 1e9, " -> ".join(chain), " -> ".join(kpath), "" if bad is None else " (first bad: %s)" % bad))
+    ratio = weights["a"] / max(weights["b"], 1)
+    check(1.7 <= ratio <= 2.3, "sleep_a/sleep_b = %.2f (want about 2)" % ratio)
+    blocked = (weights["a"] + weights["b"]) / 1e9
+    check(0.9 * secs <= blocked <= 1.05 * secs, "blocked %.3fs in a %ds window (want 90%%-105%%)" % (blocked, secs))
+    show(samples, lambda fr: any(f.name == "sleep_a_inner" for f in fr))
+
+
+WRITE_PATH = ["*sys_write", "vfs_write", "pipe_write"]
+READ_PATH = ["*sys_read", "vfs_read", "pipe_read", "schedule"]
+
+
+def verify_wakeup(out, secs):
+    print("[wakeup] wake_demo: ufg-reader woken by ufg-writer via pipe")
+    samples = load(os.path.join(out, "wakeup.folded"))
+    chain = ["writer_outer", "writer_notify"]
+
+    def valid(fr):
+        if fr[0].name != "ufg-reader" or len(fr) < 2 or fr[1].name != "ufg-writer":
+            return False, "root is %s;%s, want ufg-reader;ufg-writer" % (fr[0].name, fr[1].name if len(fr) > 1 else "-")
+        return segment_ok(fr[2:], chain, WRITE_PATH, ("try_to_wake_up",))
+
+    t, g, bad = integrity(samples, "writer_notify", valid)
+    check(t > 0 and g == t, "%.3fs/%.3fs: ufg-reader <- ufg-writer, chain %s, kernel %s, leaf try_to_wake_up%s"
+          % (g / 1e9, t / 1e9, " -> ".join(chain), " -> ".join(WRITE_PATH), "" if bad is None else " (first bad: %s)" % bad))
+    check(g / 1e9 >= 0.85 * secs, "reader's blocked time attributed to writer_notify: %.3fs (want >= %.2fs)" % (g / 1e9, 0.85 * secs))
+    show(samples, lambda fr: any(f.name == "writer_notify" for f in fr))
+
+
+def verify_offwake(out, secs):
+    print("[offwake] wake_demo: blocked reader stack -- waker writer stack")
+    samples = load(os.path.join(out, "offwake.folded"))
+
+    def valid(fr):
+        if fr[0].name != "ufg-reader":
+            return False, "root is %s" % fr[0].name
+        sep = next((i for i, f in enumerate(fr) if f.name == "--"), -1)
+        if sep < 0:
+            return False, "no separator"
+        ok, why = segment_ok(fr[1:sep], ["reader_outer", "reader_inner"], READ_PATH, ("__schedule", "schedule"))
+        if not ok:
+            return False, "blocked side: " + why
+        waker = fr[sep + 1:]
+        if not waker or not all(f.waker for f in waker):
+            return False, "waker side frames missing waker role"
+        if waker[-1].name != "ufg-writer":
+            return False, "waker comm is %s" % waker[-1].name
+        # 唤醒者一侧是倒置的：叶子在前。翻转回根 → 叶后用同样的规则检查。
+        ok, why = segment_ok(list(reversed(waker[:-1])), ["writer_outer", "writer_notify"], WRITE_PATH, ("try_to_wake_up",))
+        return ok, ("waker side: " + why) if not ok else ""
+
+    t, g, bad = integrity(samples, "reader_inner", lambda fr: valid(fr) if any(f.name == "writer_notify" for f in fr) else (True, ""))
+    paired = sum(v for fr, v in samples if any(f.name == "reader_inner" for f in fr) and any(f.name == "writer_notify" for f in fr) and valid(fr)[0])
+    check(t > 0 and g == t, "%.3fs/%.3fs of reader stacks are well-formed on both sides of --%s"
+          % (g / 1e9, t / 1e9, "" if bad is None else " (first bad: %s)" % bad))
+    check(paired / 1e9 >= 0.85 * secs, "reader_inner -- writer_notify pairs: %.3fs (want >= %.2fs)" % (paired / 1e9, 0.85 * secs))
+    show(samples, lambda fr: any(f.name == "writer_notify" for f in fr) and any(f.name == "reader_inner" for f in fr))
+
+
+def main():
+    out, secs = sys.argv[1], int(sys.argv[2])
+    for fn in (verify_oncpu, verify_offcpu, verify_wakeup, verify_offwake):
+        try:
+            fn(out, secs)
+        except FileNotFoundError as e:
+            check(False, "missing output: %s" % e.filename)
+    print("\n%s: %d failure(s)" % ("FAILED" if failures else "ALL PASSED", failures))
+    sys.exit(1 if failures else 0)
+
+
+if __name__ == "__main__":
+    main()

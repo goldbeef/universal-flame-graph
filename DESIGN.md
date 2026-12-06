@@ -92,6 +92,11 @@
 - **M3 已完成**：`wakeup`、`offwake`、`pagefault`（`--fault all|major|minor`、`--period`）采集器；剥离内核栈叶子端的跟踪框架帧；聚合 map 容量随 `--stack-storage` 放大。集成测试用已知答案验证：
   - pagefault：触碰 5000 个新页，all/minor 计为 5000、major 为 0，`--period 10` 换算后仍为 5000；
   - wakeup / offwake：管道读写的唤醒链路，唤醒者栈中的 `pipeWriter` 与 `pipe_write`、阻塞栈中的 `pipeReader` 均被正确关联，阻塞时长与理论值一致。
+- **栈正确性验证（`test/cdemo/`）**：用 C 编写的演示程序，每个都有固定的调用链和 2:1 的时间比例，交叉编译后在 Linux 上由 `run.sh` 采集、`verify.py` 逐条核对。核心判据：凡是包含演示叶子函数的栈，必须带有完整、连续、顺序正确的用户态调用链，用户帧位于内核帧之前，内核路径按序出现；offwake 的唤醒者一侧要整体倒置。结果：
+  - oncpu：450 个样本 100% 链完整，两条路径之比 2.10，perf 为 2.09，调用链与 perf 逐帧一致（perf 在 arm64 上会用 LR 补帧，导致调用者重复一次，比较前已合并）；
+  - offcpu：用户链之后接 `__arm64_sys_nanosleep → hrtimer_nanosleep → do_nanosleep → schedule`，比例 1.94，5 秒窗口内计入 4.88 秒；
+  - wakeup：`ufg-reader ← ufg-writer`，唤醒者栈 `writer_outer → writer_notify → … → vfs_write → pipe_write → … → try_to_wake_up`，计入 4.92 秒；
+  - offwake：阻塞侧 `reader_outer → reader_inner → … → pipe_read → schedule`，`--` 之后是倒置的完整写路径，最后是 `ufg-writer`，计入 4.93 秒。
 - 以上均在 Ubuntu 22.04 / 内核 6.8 / arm64 上验证。
 - **已知限制**：短命进程在被预取前退出时无法符号化（v2 用 exec/exit 钩子解决）；进程频繁创建时栈表冲突较多，可用 `--stack-storage` 缓解。
 - **未写**：`probe.bpf.c` 及 spec、recipe、planner（M5 起）；交互式 HTML、JIT map、demangle（M4）。
@@ -632,6 +637,8 @@ universal-flame-graph/
 │   ├── probe.bpf.c          # 通用 kprobe/uprobe/tracepoint 程序（§9.3）
 │   └── vmlinux.h            # 生成，不入库
 ├── recipes/                 # 内置配方 *.yaml（go:embed）
+├── scripts/fetch-sysroot.sh # 下载 Ubuntu 22.04 arm64 glibc sysroot，供交叉编译 C 演示程序
+├── test/cdemo/              # C 演示程序 + run.sh（采集）+ verify.py（逐条核对栈）
 ├── cmd/ufg/main.go          # CLI
 └── internal/
     ├── profile/             # 数据模型、调用树、folded 读写（跨平台）

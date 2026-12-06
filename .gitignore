@@ -6,3 +6,4 @@ bpf/vmlinux.h
 
 # 本地登录脚本，含明文密码
 login.ex
+__pycache__/

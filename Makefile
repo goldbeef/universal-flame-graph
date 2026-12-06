@@ -2,7 +2,7 @@ GO      ?= go
 BIN     := bin/ufg
 BPFTOOL ?= bpftool
 
-.PHONY: all build build-linux test-linux-bin test vet fmt check demo generate vmlinux clean
+.PHONY: all build build-linux test-linux-bin cdemo test vet fmt check demo generate vmlinux clean
 
 all: check build
 
@@ -47,6 +47,21 @@ test-linux-bin:
 	for p in collector symbolize; do \
 		GOOS=linux GOARCH=$(GOARCH_LINUX) CGO_ENABLED=0 $(GO) test -c -o bin/linux/$$p.test ./internal/$$p || exit 1; \
 	done
+
+# 交叉编译 C 演示程序（test/cdemo），用于验证栈的正确性；需要 lld 与 Ubuntu 22.04 arm64 sysroot
+SYSROOT ?= bin/sysroot
+LLD     ?= $(shell brew --prefix lld 2>/dev/null)/bin/ld.lld
+CDEMO_CFLAGS := --target=aarch64-linux-gnu --sysroot=$(SYSROOT) --ld-path=$(LLD) \
+	-O2 -g -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer -fno-optimize-sibling-calls \
+	-fPIE -pie -pthread -Wall -Werror
+$(SYSROOT)/usr/include/stdio.h:
+	scripts/fetch-sysroot.sh $(SYSROOT)
+cdemo: $(SYSROOT)/usr/include/stdio.h
+	@mkdir -p bin/cdemo
+	for d in oncpu_demo offcpu_demo wake_demo; do \
+		$(LLVM)/clang $(CDEMO_CFLAGS) -o bin/cdemo/$$d test/cdemo/$$d.c || exit 1; \
+	done
+	install -m 755 test/cdemo/run.sh test/cdemo/verify.py bin/cdemo/
 
 # CO-RE 用的内核类型头文件，只能在带 BTF 的 Linux 上生成（M2 起需要）
 vmlinux: bpf/vmlinux.h

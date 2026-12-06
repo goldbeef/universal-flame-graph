@@ -233,9 +233,126 @@ def verify_offwake(out, secs):
     show(samples, lambda fr: any(f.name == "writer_notify" for f in fr) and any(f.name == "reader_inner" for f in fr))
 
 
+def verify_wakepair_wakeup(out, secs):
+    print("[wakeup] wakepair_demo: pr-reader woken by pr-waker-a (60ms) and pr-waker-b (30ms)")
+    samples = load(os.path.join(out, "wakepair-wakeup.folded"))
+    weights = {}
+    for k, other in (("a", "b"), ("b", "a")):
+        comm, chain = "pr-waker-" + k, ["waker_%s_outer" % k, "waker_%s_notify" % k]
+
+        def valid(fr, comm=comm, chain=chain, other=other):
+            if fr[0].name != "pr-reader" or len(fr) < 2 or fr[1].name != comm:
+                return False, "root is %s;%s, want pr-reader;%s" % (fr[0].name, fr[1].name if len(fr) > 1 else "-", comm)
+            if any(f.name.startswith("waker_%s_" % other) for f in fr):
+                return False, "frames of waker_%s under %s" % (other, comm)
+            return segment_ok(fr[2:], chain, WRITE_PATH, ("try_to_wake_up",))
+
+        t, g, bad = integrity(samples, chain[-1], valid)
+        weights[k] = g
+        check(t > 0 and g == t, "%.3fs/%.3fs: pr-reader <- %s, chain %s, kernel write path, leaf try_to_wake_up%s"
+              % (g / 1e9, t / 1e9, comm, " -> ".join(chain), "" if bad is None else " (first bad: %s)" % bad))
+    ratio = weights["a"] / max(weights["b"], 1)
+    check(1.7 <= ratio <= 2.3, "waker_a/waker_b = %.2f (want about 2)" % ratio)
+    total = (weights["a"] + weights["b"]) / 1e9
+    check(total >= 0.85 * secs, "reader's blocked time attributed to the two wakers: %.3fs (want >= %.2fs)" % (total, 0.85 * secs))
+    show(samples, lambda fr: any(f.name == "waker_b_notify" for f in fr))
+
+
+def verify_wakepair_offwake(out, secs):
+    print("[offwake] wakepair_demo: reader_a_wait must pair only with waker_a_notify, reader_b_wait with waker_b_notify")
+    samples = load(os.path.join(out, "wakepair-offwake.folded"))
+    weights, crossed = {"a": 0, "b": 0}, 0
+    for k, other in (("a", "b"), ("b", "a")):
+        def valid(fr, k=k):
+            if fr[0].name != "pr-reader":
+                return False, "root is %s" % fr[0].name
+            sep = next((i for i, f in enumerate(fr) if f.name == "--"), -1)
+            if sep < 0:
+                return False, "no separator"
+            ok, why = segment_ok(fr[1:sep], ["reader_loop", "reader_%s_wait" % k], READ_PATH, ("__schedule", "schedule"))
+            if not ok:
+                return False, "blocked side: " + why
+            waker = fr[sep + 1:]
+            if not waker or waker[-1].name != "pr-waker-" + k or not all(f.waker for f in waker):
+                return False, "waker side is %s, want pr-waker-%s" % (waker[-1].name if waker else "-", k)
+            ok, why = segment_ok(list(reversed(waker[:-1])), ["waker_%s_outer" % k, "waker_%s_notify" % k], WRITE_PATH, ("try_to_wake_up",))
+            return ok, ("waker side: " + why) if not ok else ""
+
+        t, g, bad = integrity(samples, "reader_%s_wait" % k, valid)
+        weights[k] = g
+        crossed += sum(v for fr, v in samples
+                       if any(f.name == "reader_%s_wait" % k for f in fr) and any(f.name == "waker_%s_notify" % other for f in fr))
+        check(t > 0 and g == t, "reader_%s_wait: %.3fs/%.3fs paired with waker_%s_notify, both sides well-formed%s"
+              % (k, g / 1e9, t / 1e9, k, "" if bad is None else " (first bad: %s)" % bad))
+    check(crossed == 0, "crossed pairs (reader_a -- waker_b or reader_b -- waker_a): %.3fs (want 0)" % (crossed / 1e9))
+    ratio = weights["a"] / max(weights["b"], 1)
+    check(1.7 <= ratio <= 2.3, "reader_a/reader_b blocked time = %.2f (want about 2)" % ratio)
+    total = (weights["a"] + weights["b"]) / 1e9
+    check(total >= 0.85 * secs, "paired blocked time %.3fs (want >= %.2fs)" % (total, 0.85 * secs))
+    show(samples, lambda fr: any(f.name == "reader_b_wait" for f in fr))
+
+
+def pagefault_samples(out, name):
+    return [s for s in load(os.path.join(out, name)) if s[0][0].name == "pagefault_demo"]
+
+
+def perf_stat(out, name, event):
+    """读取 perf stat -x, 的计数；不可用时返回 None。"""
+    path = os.path.join(out, name + ".stat")
+    if not os.path.exists(path):
+        return None
+    for line in open(path):
+        parts = line.strip().split(",")
+        if len(parts) >= 3 and parts[2] == event and parts[0].isdigit():
+            return int(parts[0])
+    return None
+
+
+def check_against_perf(out, name, event, ufg_total):
+    want = perf_stat(out, name, event)
+    if want is None:
+        print("  SKIP  perf stat not available")
+        return
+    check(want > 0 and abs(ufg_total - want) / want <= 0.1,
+          "ufg counted %d %s, perf stat counted %d (within 10%%)" % (ufg_total, event, want))
+
+
+def verify_pagefault_minor(out, secs):
+    print("[pagefault --fault minor] pagefault_demo: minor_a (2N pages) vs minor_b (N pages)")
+    samples = pagefault_samples(out, "pagefault-minor.folded")
+    weights = {}
+    for k in ("a", "b"):
+        chain = ["main", "minor_%s_outer" % k, "minor_%s_touch" % k]
+        t, g, bad = integrity(samples, chain[-1], lambda fr, c=chain: segment_ok(fr[1:], c, None))
+        weights[k] = g
+        check(t > 0 and g == t, "minor_%s: %d/%d faults have the exact chain %s%s"
+              % (k, g, t, " -> ".join(chain), "" if bad is None else " (first bad: %s)" % bad))
+    ratio = weights["a"] / max(weights["b"], 1)
+    check(1.8 <= ratio <= 2.2, "minor_a/minor_b = %.2f (want 2)" % ratio)
+    check_against_perf(out, "pagefault-minor", "minor-faults", sum(v for _, v in samples))
+    show(samples, lambda fr: any(f.name == "minor_a_touch" for f in fr))
+
+
+def verify_pagefault_major(out, secs):
+    print("[pagefault --fault major] pagefault_demo: major faults belong to major_read only")
+    samples = pagefault_samples(out, "pagefault-major.folded")
+    total = sum(v for _, v in samples)
+    chain = ["main", "major_outer", "major_read"]
+    t, g, bad = integrity(samples, chain[-1], lambda fr: segment_ok(fr[1:], chain, None))
+    check(t > 0 and g == t, "major_read: %d/%d faults have the exact chain %s%s"
+          % (g, t, " -> ".join(chain), "" if bad is None else " (first bad: %s)" % bad))
+    check(total > 0 and g / total >= 0.9, "major_read holds %.1f%% of %d major faults (want >= 90%%)" % (100 * g / max(total, 1), total))
+    minor = sum(v for fr, v in samples if any(f.name.startswith("minor_") for f in fr))
+    check(minor == 0, "anonymous-memory paths have %d major faults (want 0)" % minor)
+    check_against_perf(out, "pagefault-major", "major-faults", total)
+    show(samples, lambda fr: any(f.name == "major_read" for f in fr))
+
+
 def main():
     out, secs = sys.argv[1], int(sys.argv[2])
-    for fn in (verify_oncpu, verify_offcpu, verify_wakeup, verify_offwake):
+    for fn in (verify_oncpu, verify_offcpu, verify_wakeup, verify_offwake,
+               verify_wakepair_wakeup, verify_wakepair_offwake,
+               verify_pagefault_minor, verify_pagefault_major):
         try:
             fn(out, secs)
         except FileNotFoundError as e:

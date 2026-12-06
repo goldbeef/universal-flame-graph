@@ -96,7 +96,9 @@
   - oncpu：450 个样本 100% 链完整，两条路径之比 2.10，perf 为 2.09，调用链与 perf 逐帧一致（perf 在 arm64 上会用 LR 补帧，导致调用者重复一次，比较前已合并）；
   - offcpu：用户链之后接 `__arm64_sys_nanosleep → hrtimer_nanosleep → do_nanosleep → schedule`，比例 1.94，5 秒窗口内计入 4.88 秒；
   - wakeup：`ufg-reader ← ufg-writer`，唤醒者栈 `writer_outer → writer_notify → … → vfs_write → pipe_write → … → try_to_wake_up`，计入 4.92 秒；
-  - offwake：阻塞侧 `reader_outer → reader_inner → … → pipe_read → schedule`，`--` 之后是倒置的完整写路径，最后是 `ufg-writer`，计入 4.93 秒。
+  - offwake：阻塞侧 `reader_outer → reader_inner → … → pipe_read → schedule`，`--` 之后是倒置的完整写路径，最后是 `ufg-writer`，计入 4.93 秒；
+  - wakeup/offwake 配对（`wakepair_demo`）：一个 reader 交替被两个 waker 唤醒，wakeup 中两个唤醒者的栈互不混杂，比例 2.01；offwake 中 `reader_a_wait` 只与 `waker_a_notify` 配对、`reader_b_wait` 只与 `waker_b_notify` 配对，交叉配对权重为 0；
+  - pagefault（`pagefault_demo`）：minor 两条路径 100% 链完整，比例 2.00，总数与 `perf stat` 完全相同（67584）；major 缺页 100% 落在 `major_outer → major_read`（解除映射 + `fadvise(DONTNEED)` + `MADV_RANDOM` 制造），匿名内存路径为 0，总数 87844，perf stat 为 87912。
 - 以上均在 Ubuntu 22.04 / 内核 6.8 / arm64 上验证。
 - **已知限制**：短命进程在被预取前退出时无法符号化（v2 用 exec/exit 钩子解决）；进程频繁创建时栈表冲突较多，可用 `--stack-storage` 缓解。
 - **未写**：`probe.bpf.c` 及 spec、recipe、planner（M5 起）；交互式 HTML、JIT map、demangle（M4）。

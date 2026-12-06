@@ -58,7 +58,7 @@ $(SYSROOT)/usr/include/stdio.h:
 	scripts/fetch-sysroot.sh $(SYSROOT)
 cdemo: $(SYSROOT)/usr/include/stdio.h
 	@mkdir -p bin/cdemo
-	for d in oncpu_demo offcpu_demo wake_demo; do \
+	for d in oncpu_demo offcpu_demo wake_demo wakepair_demo pagefault_demo; do \
 		$(LLVM)/clang $(CDEMO_CFLAGS) -o bin/cdemo/$$d test/cdemo/$$d.c || exit 1; \
 	done
 	install -m 755 test/cdemo/run.sh test/cdemo/verify.py bin/cdemo/

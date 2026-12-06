@@ -1,3 +1,6 @@
 bin/
 bpf/vmlinux.h
 *.o
+
+# 本地登录脚本，含明文密码
+login.ex

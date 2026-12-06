@@ -31,6 +31,7 @@ type stackKey struct {
 	UserStackID int32
 	KernStackID int32
 	Comm        [16]byte
+	UserLR      uint64 // 用户态链接寄存器，见 insertLeafCaller
 }
 
 func (k *stackKey) comm() string { return cString(k.Comm[:]) }
@@ -259,7 +260,7 @@ func (s *bpfSession) lost(meta map[string]string) uint64 {
 // frames 把一段「线程 + 栈」展开为根 → 叶的帧序列：
 // comm ; user[n-1] … user[0] ; kern[m-1] … kern[0]
 func (s *bpfSession) frames(sym symbolize.Symbolizer, k *stackKey) []profile.Frame {
-	user := s.stack(k.UserStackID)
+	user := insertLeafCaller(s.stack(k.UserStackID), k.UserLR, func(ip uint64) profile.Frame { return sym.User(k.TGID, ip) })
 	kern := s.stack(k.KernStackID)
 	out := make([]profile.Frame, 0, 1+len(user)+len(kern))
 	out = append(out, profile.Frame{Name: k.comm(), Kind: profile.KindProcess})

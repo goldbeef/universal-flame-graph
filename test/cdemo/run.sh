@@ -6,7 +6,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 cleanup() {
-	for d in oncpu_demo offcpu_demo wake_demo wakepair_demo pagefault_demo mutex_demo oncpu_demo_stri; do
+	for d in oncpu_demo offcpu_demo wake_demo wakepair_demo pagefault_demo mutex_demo leaf_demo oncpu_demo_stri; do
 		pkill -x "$d" || true
 	done
 	if [ -d .debug.off ]; then mv .debug.off .debug; fi
@@ -50,6 +50,8 @@ record pagefault_demo pagefault pagefault-minor --fault minor
 record pagefault_demo pagefault pagefault-major --fault major
 record mutex_demo     wakeup    mutex-wakeup
 record mutex_demo     offwake   mutex-offwake
+record leaf_demo      oncpu     leaf-oncpu
+record leaf_demo      offcpu    leaf-offcpu
 # 调试文件：符号只在 .debug/oncpu_demo_stripped.debug 中；再把它移走做一次对照
 record oncpu_demo_stripped oncpu oncpu-stripped
 mv .debug .debug.off

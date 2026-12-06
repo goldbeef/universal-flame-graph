@@ -100,10 +100,12 @@
   - wakeup/offwake 配对（`wakepair_demo`）：一个 reader 交替被两个 waker 唤醒，wakeup 中两个唤醒者的栈互不混杂，比例 2.01；offwake 中 `reader_a_wait` 只与 `waker_a_notify` 配对、`reader_b_wait` 只与 `waker_b_notify` 配对，交叉配对权重为 0；
   - pagefault（`pagefault_demo`）：minor 两条路径 100% 链完整，比例 2.00，总数与 `perf stat` 完全相同（67584）；major 缺页 100% 落在 `major_outer → major_read`（解除映射 + `fadvise(DONTNEED)` + `MADV_RANDOM` 制造），匿名内存路径为 0，总数 87844，perf stat 为 87912；
   - mutex 争用（`mutex_demo`，经过真实的 glibc `pthread_mutex_lock/unlock`）：wakeup 中 `mx-waiter ← mx-holder`，唤醒者栈 `hold_x → holder_unlock_x → (libc) → __arm64_sys_futex → futex_wake → wake_up_q → try_to_wake_up`，两个解锁点之比 1.98；offwake 阻塞侧 `waiter_lock → pthread_mutex_lock → (libc) → futex_wait → futex_wait_queue → schedule`，两侧栈 100% 完整；
+  - 无帧记录叶子（`leaf_demo`，naked 函数）：on-cpu 与 off-cpu 都还原出 `main → *_outer → *_mid → naked_*`，修复前的版本缺少 `*_mid`；其余 demo 的叶子都有帧记录，校验其调用链没有出现重复帧；
   - 调试文件（`oncpu_demo_stripped`）：strip 后的 oncpu_demo，符号只在 `.debug/oncpu_demo_stripped.debug` 中，ufg 经 `.gnu_debuglink` 还原出 100% 完整的调用链；移走调试文件的对照组中样本全部只剩 `[oncpu_demo_stripped]`。
 - 以上均在 Ubuntu 22.04 / 内核 6.8 / arm64 上验证。
 - **已知限制**：短命进程在被预取前退出时无法符号化（v2 用 exec/exit 钩子解决）；进程频繁创建时栈表冲突较多，可用 `--stack-storage` 缓解。
 - **调试文件**：被 strip 的二进制按 build-id / `.gnu_debuglink` 查找调试文件并合并符号表（§5.3）。单元测试用 `internal/symbolize/testdata/debuginfo/` 中的样本覆盖全部查找位置及 CRC、build-id 不匹配时的拒绝；集成验证见下方 `oncpu_demo_stripped`。
+- **无帧记录的叶子函数（arm64）**：叶子函数没有建立帧记录时，调用者的返回地址只在 LR 中，仅靠帧指针回溯会丢掉叶子的直接调用者（例如 `__pthread_mutex_unlock_usercnt → __lll_lock_wake` 中的前者）。BPF 侧经 `bpf_task_pt_regs` 记下用户态 LR（`stack_key.user_lr`），用户态在「LR ≠ 栈中第二帧、LR 不在叶子函数内、LR 可解析」时补上这一帧（`insertLeafCaller`），因此不会像 perf 那样产生重复帧。需要 5.15+（更早的内核自动跳过）；x86 尚未支持。
 - **未写**：`probe.bpf.c` 及 spec、recipe、planner（M5 起）；交互式 HTML、JIT map、demangle（M4）。
 
 ---
@@ -253,7 +255,7 @@ offwake 采用 Brendan Gregg offwaketime 的经典布局：唤醒者的栈倒着
 
 ```bash
 make cdemo build-linux                         # Mac 上交叉编译演示程序和 ufg
-# Linux 上（root）：采集全部 12 份 folded 到 out/，并逐条校验
+# Linux 上（root）：采集全部 14 份 folded 到 out/，并逐条校验
 ./run.sh ../ufg-linux-arm64 5
 # 任意平台：把 folded 渲染为 SVG
 ufg render --type offwake -o wakepair-offwake.svg out/wakepair-offwake.folded
@@ -273,6 +275,7 @@ SVG 可交互：点击方块放大该层，点 `all` 复原；`Ctrl-F` 或右上
 | `pagefault-minor.svg` | `pagefault_demo` | 缺页落在 `minor_a_touch` / `minor_b_touch`，宽度 2:1 |
 | `pagefault-major.svg` | `pagefault_demo` | 只有一座塔 `main → major_outer → major_read`，匿名内存路径不出现 |
 | `mutex-wakeup.svg`<br>`mutex-offwake.svg` | `mutex_demo` | 唤醒者是 `holder_unlock_a/b` 里的 `pthread_mutex_unlock → futex_wake`，约 2:1；offwake 阻塞侧为 `waiter_lock → pthread_mutex_lock → futex_wait → schedule`。libc 内部函数显示为 `[libc.so.6]`，装上 `libc6-dbg` 后显示真实函数名 |
+| `leaf-oncpu.svg`<br>`leaf-offcpu.svg` | `leaf_demo` | 叶子 `naked_spin` / `naked_nanosleep` 没有帧记录，图中仍是完整的 `main → *_outer → *_mid → naked_*`（`*_mid` 由 LR 补回） |
 | `oncpu-stripped.svg`<br>`oncpu-stripped-nodebug.svg` | `oncpu_demo_stripped` | 前者与 `oncpu.svg` 相同（符号来自调试文件）；后者是移走调试文件后的对照，演示函数全部变成 `[oncpu_demo_stripped]` |
 
 **读图时容易误解的两点**（以 `wakepair-offwake.svg` 为例，均非缺陷）：
@@ -409,6 +412,7 @@ ufg render -i offwaketime.folded --type offwake -o ow.svg     # 渲染 BCC 的�
 | `tp_btf` | 5.5 |
 | `sched_waking` tracepoint | 4.3 |
 | CAP_BPF / CAP_PERFMON 拆分 | 5.8 |
+| `bpf_task_pt_regs`（补回无帧记录叶子函数的调用者，可选） | 5.15 |
 
 **结论**：最低 5.5，推荐 5.8 及以上。主流发行版（Ubuntu 20.10+、RHEL 8.2+、Debian 11+）都满足。
 
@@ -425,6 +429,7 @@ ufg render -i offwaketime.folded --type offwake -o ow.svg     # 渲染 BCC 的�
 - Ubuntu 24.04 和 Fedora 38 起，发行版默认开启 `-fno-omit-frame-pointer`。
 - Go 默认保留帧指针。
 - Java 需要 `-XX:+PreserveFramePointer`；Node 需要 `--perf-basic-prof` 生成 JIT map。
+- 叶子函数没有帧记录时，它的直接调用者只在 LR 中。arm64 上 ufg 记录 LR 并在需要时补帧（§2.5）；x86 上返回地址位于栈顶，尚未处理，这一层仍会丢失。
 - v2 考虑基于 `.eh_frame` 的 BPF 栈展开，参考 opentelemetry-ebpf-profiler 和 parca-agent。
 
 ---

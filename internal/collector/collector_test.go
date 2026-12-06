@@ -2,6 +2,7 @@ package collector
 
 import (
 	"reflect"
+	"slices"
 	"testing"
 
 	"ufg/internal/profile"
@@ -66,5 +67,49 @@ func TestTrimTracingLeaf(t *testing.T) {
 	}
 	if got := trimTracingLeaf(nil); len(got) != 0 {
 		t.Errorf("nil input: %+v", got)
+	}
+}
+
+func TestInsertLeafCaller(t *testing.T) {
+	// 地址空间：0x1000 leaf，0x2000 caller，0x3000 grand，0x4000 另一个模块中未解析的函数。
+	resolve := func(ip uint64) profile.Frame {
+		switch ip &^ 0xfff {
+		case 0x1000:
+			return profile.Frame{Name: "leaf", Kind: profile.KindUser}
+		case 0x2000:
+			return profile.Frame{Name: "caller", Kind: profile.KindUser}
+		case 0x3000:
+			return profile.Frame{Name: "grand", Kind: profile.KindUser}
+		case 0x4000, 0x5000:
+			return profile.Frame{Name: "[lib.so]", Kind: profile.KindUnknown}
+		}
+		return profile.Frame{Name: "[unknown]", Kind: profile.KindUnknown}
+	}
+	pac := uint64(0x0055) << 48 // arm64 指针认证签名位
+	cases := []struct {
+		name string
+		user []uint64
+		lr   uint64
+		want []uint64
+	}{
+		{"frameless leaf: caller restored", []uint64{0x1010, 0x3020}, 0x2030, []uint64{0x1010, 0x2030, 0x3020}},
+		{"signed LR is stripped", []uint64{0x1010, 0x3020}, 0x2030 | pac, []uint64{0x1010, 0x2030, 0x3020}},
+		{"leaf with frame record: LR equals user[1]", []uint64{0x1010, 0x2030, 0x3020}, 0x2030, []uint64{0x1010, 0x2030, 0x3020}},
+		{"LR inside the leaf (stale)", []uint64{0x1010, 0x2030, 0x3020}, 0x1008, []uint64{0x1010, 0x2030, 0x3020}},
+		{"LR outside any mapping", []uint64{0x1010, 0x3020}, 0x9000, []uint64{0x1010, 0x3020}},
+		{"same unresolved module: ambiguous", []uint64{0x4010, 0x3020}, 0x5030, []uint64{0x4010, 0x3020}},
+		{"no LR", []uint64{0x1010, 0x3020}, 0, []uint64{0x1010, 0x3020}},
+		{"single-frame stack", []uint64{0x1010}, 0x2030, []uint64{0x1010, 0x2030}},
+		{"no user stack", nil, 0x2030, nil},
+	}
+	for _, c := range cases {
+		in := append([]uint64(nil), c.user...)
+		got := insertLeafCaller(in, c.lr, resolve)
+		if !slices.Equal(got, c.want) {
+			t.Errorf("%s: got %#x, want %#x", c.name, got, c.want)
+		}
+		if !slices.Equal(in, c.user) {
+			t.Errorf("%s: input modified to %#x", c.name, in)
+		}
 	}
 }

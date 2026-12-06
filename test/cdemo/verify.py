@@ -442,12 +442,24 @@ def verify_debuginfo(out, secs):
           "control without the debug file: %d/%d samples end in [oncpu_demo_stripped], %d named path_* (want 0)" % (unresolved, ctotal, leaked))
 
 
+def verify_leaf(out, secs):
+    print("[frameless leaf] leaf_demo: callers of naked (frame-record-less) leaf functions must not be dropped")
+    for name, mid, leaf, kpath in (("leaf-oncpu", "spin_mid", "naked_spin", None),
+                                   ("leaf-offcpu", "sleep_mid", "naked_nanosleep", ["*sys_nanosleep", "hrtimer_nanosleep", "do_nanosleep", "schedule"])):
+        samples = [s for s in load(os.path.join(out, name + ".folded")) if s[0][0].name == "leaf_demo"]
+        outer = mid.replace("_mid", "_outer")
+        chain = ["main", outer, mid, leaf]
+        t, g, bad = integrity(samples, leaf, lambda fr, c=chain: segment_ok(fr[1:], c, kpath))
+        check(t > 0 and g == t, "%s: %d/%d of the weight has the exact chain %s%s"
+              % (name, g, t, " -> ".join(chain), "" if bad is None else " (first bad: %s)" % bad))
+
+
 def main():
     out, secs = sys.argv[1], int(sys.argv[2])
     for fn in (verify_oncpu, verify_offcpu, verify_wakeup, verify_offwake,
                verify_wakepair_wakeup, verify_wakepair_offwake,
                verify_pagefault_minor, verify_pagefault_major,
-               verify_mutex_wakeup, verify_mutex_offwake, verify_debuginfo):
+               verify_mutex_wakeup, verify_mutex_offwake, verify_debuginfo, verify_leaf):
         try:
             fn(out, secs)
         except FileNotFoundError as e:

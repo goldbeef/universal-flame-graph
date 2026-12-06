@@ -46,3 +46,34 @@ func trimTracingLeaf(kern []profile.Frame) []profile.Frame {
 	}
 	return kern[:cut]
 }
+
+// userAddrMask 去掉 arm64 指针认证（PAC）与地址标签占用的高位：用户态地址不超过 48 位。
+// 内核在回溯帧记录时已对栈中的返回地址做了同样的处理，寄存器里的 LR 则可能仍带签名。
+const userAddrMask = 1<<48 - 1
+
+// insertLeafCaller 在需要时把链接寄存器补成用户栈的第二帧。user 以叶子为首，lr 为 0 表示没有取得。
+//
+// 内核沿帧指针回溯用户栈：user[0] 是 PC，其后是各帧记录中的返回地址。叶子函数若没有建立
+// 帧记录（libc 中的 __lll_lock_wake 这类小函数、手写汇编，或处在序言/尾声中），它的调用者
+// 只出现在 LR 里，回溯结果会直接从叶子跳到调用者的调用者。判断规则：
+//   - lr 等于 user[1]：叶子有帧记录且 LR 未变，user[1] 就是调用者，不补（否则会重复一帧）；
+//   - lr 落在叶子函数自身：叶子有帧记录并且调用过别的函数，LR 已是陈旧值，不补；
+//   - lr 不在任何映射中：不可信，不补。
+//
+// 叶子与 lr 都只能解析成同一个 [模块] 时无法区分前两种情况，保守起见也不补。
+func insertLeafCaller(user []uint64, lr uint64, resolve func(uint64) profile.Frame) []uint64 {
+	lr &= userAddrMask
+	if lr == 0 || len(user) == 0 || (len(user) > 1 && user[1] == lr) {
+		return user
+	}
+	caller := resolve(lr)
+	if caller.Kind == profile.KindUnknown && caller.Name == "[unknown]" {
+		return user
+	}
+	if caller.Name == resolve(user[0]).Name {
+		return user
+	}
+	out := make([]uint64, 0, len(user)+1)
+	out = append(out, user[0], lr)
+	return append(out, user[1:]...)
+}

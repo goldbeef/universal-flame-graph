@@ -20,6 +20,7 @@ type samplerStackKey struct {
 	UserStackId int32
 	KernStackId int32
 	Comm        [16]int8
+	UserLr      uint64
 }
 
 // Names of all BPF objects in the ELF.

@@ -20,13 +20,14 @@
 #define EFAULT	14
 #define EEXIST	17
 
-/* 与 internal/collector/types_linux.go 中的 stackKey 严格保持相同布局。 */
+/* 与 internal/collector/bpf_linux.go 中的 stackKey 严格保持相同布局。 */
 struct stack_key {
 	__u32 tgid;
 	__u32 tid;
 	__s32 user_stack_id;	/* <0 表示无用户栈 */
 	__s32 kern_stack_id;	/* <0 表示无内核栈 */
 	char comm[TASK_COMM_LEN];
+	__u64 user_lr;		/* 用户态链接寄存器（arm64 x30）；0 表示未取得。见 current_user_lr */
 };
 
 /* ---- 由用户态在加载前写入 .rodata，校验器会据此做死代码消除 ---- */
@@ -77,6 +78,34 @@ static __always_inline bool task_allowed(__u32 tgid, __u32 tid)
 	return true;
 }
 
+/*
+ * 当前任务的用户态链接寄存器。
+ *
+ * 内核沿帧指针回溯用户栈：第一帧是 PC，之后依次是各帧记录里保存的返回地址。若叶子函数
+ * 没有建立帧记录（小的 libc 系统调用包装、手写汇编等），它的调用者的返回地址只在 LR 中，
+ * 不在任何帧记录里，于是叶子的直接调用者会从栈中消失。这里把 LR 一并记下，由用户态判断
+ * 是否需要补上这一帧（internal/collector/frames.go 的 insertLeafCaller）。
+ *
+ * task_pt_regs 保存的是任务最近一次从用户态进入内核时的寄存器：对系统调用、缺页、
+ * 用户态被时钟中断打断都适用。bpf_task_pt_regs 需要 5.15+，旧内核上返回 0（不补帧）。
+ * x86 的返回地址在栈顶而非寄存器中，暂不支持。
+ */
+static __always_inline __u64 current_user_lr(void)
+{
+#if defined(__TARGET_ARCH_arm64)
+	if (!bpf_core_enum_value_exists(enum bpf_func_id, BPF_FUNC_task_pt_regs))
+		return 0;
+	/* arm64 的 pt_regs 以 user_pt_regs 开头；不用 PT_REGS_RET_CORE，它的 const 转换会触发新版 clang 的告警 */
+	struct user_pt_regs *regs = (struct user_pt_regs *)bpf_task_pt_regs(bpf_get_current_task_btf());
+
+	if (!regs)
+		return 0;
+	return BPF_CORE_READ(regs, regs[30]);
+#else
+	return 0;
+#endif
+}
+
 /* 采集「当前任务」的栈：只能在当前任务上下文中调用。 */
 static __always_inline void fill_current_key(void *ctx, struct stack_key *key)
 {
@@ -94,6 +123,8 @@ static __always_inline void fill_current_key(void *ctx, struct stack_key *key)
 		/* -EFAULT 表示没有用户栈（内核线程），属正常情况 */
 		if (ret == -EEXIST)
 			count_err(ERR_STACK_COLLISION);
+		if (ret >= 0)
+			key->user_lr = current_user_lr();
 	}
 
 	key->kern_stack_id = -1;

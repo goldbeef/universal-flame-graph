@@ -242,6 +242,39 @@ offwake 采用 Brendan Gregg offwaketime 的经典布局：唤醒者的栈倒着
 | offwake | sched_switch + sched_waking | offwake | ns | offwake |
 | pagefault | perf SW PAGE_FAULTS | sampler | faults | mem |
 
+### 4.7 示例：用 C 演示程序生成并读图
+
+`test/cdemo/` 中的演示程序有固定的调用链和已知的比例，适合拿来熟悉每种图的样子（程序说明与校验结果见 §2.5）。
+
+**生成**
+
+```bash
+make cdemo build-linux                         # Mac 上交叉编译演示程序和 ufg
+# Linux 上（root）：采集全部 8 份 folded 到 out/，并逐条校验
+./run.sh ../ufg-linux-arm64 5
+# 任意平台：把 folded 渲染为 SVG
+ufg render --type offwake -o wakepair-offwake.svg out/wakepair-offwake.folded
+open *.svg                                     # macOS，用浏览器查看
+```
+
+SVG 可交互：点击方块放大该层，点 `all` 复原；`Ctrl-F` 或右上角搜索按函数名高亮。
+
+**各图的样子**
+
+| 文件 | 演示程序 | 能看到什么 |
+|---|---|---|
+| `oncpu.svg` | `oncpu_demo` | `path_a` / `path_b` 两座塔，宽度约 2:1；每座塔自下而上为 `oncpu_demo → _start → __libc_start_main → main → path_x_outer → path_x_middle → path_x_leaf` |
+| `offcpu.svg` | `offcpu_demo` | 两条睡眠路径，宽度约 2:1；用户帧 `sleep_x_inner` 之上接内核路径 `__arm64_sys_nanosleep → hrtimer_nanosleep → do_nanosleep → schedule` |
+| `wakeup.svg`<br>`wakepair-wakeup.svg` | `wake_demo`<br>`wakepair_demo` | 底部是被唤醒线程（`ufg-reader` / `pr-reader`），其上是唤醒者的 comm 和栈：`writer_notify → … → pipe_write → … → try_to_wake_up`；wakepair 中 `pr-waker-a` 与 `pr-waker-b` 两座塔约 2:1，互不混杂 |
+| `offwake.svg`<br>`wakepair-offwake.svg` | `wake_demo`<br>`wakepair_demo` | 下半截蓝色是阻塞侧（`reader_x_wait → … → pipe_read → schedule`），中间灰色 `--` 为分隔，上半截青色是倒置的唤醒侧（`try_to_wake_up` 在下，唤醒者 comm 在塔顶）；`reader_a_wait` 上方只有 `pr-waker-a`，`reader_b_wait` 上方只有 `pr-waker-b` |
+| `pagefault-minor.svg` | `pagefault_demo` | 缺页落在 `minor_a_touch` / `minor_b_touch`，宽度 2:1 |
+| `pagefault-major.svg` | `pagefault_demo` | 只有一座塔 `main → major_outer → major_read`，匿名内存路径不出现 |
+
+**读图时容易误解的两点**（以 `wakepair-offwake.svg` 为例，均非缺陷）：
+
+- **图中不止 reader 的塔**：按进程（`-p`）采集时，进程内每个线程的阻塞都会出现。例如 `pr-waker-a` 每次 `sleep 60ms` 后被时钟中断唤醒，它的塔是阻塞侧 `waker_a_outer → nanosleep → schedule`、唤醒侧 hrtimer 中断路径。因此总量约为「线程数 × 采集时长」（3 个线程 × 5 秒 ≈ 14.8 秒），而不是 5 秒。
+- **唤醒者 comm 为 `swapper/N`**：唤醒发生在空闲 CPU 的中断上下文中，当前任务是该 CPU 的 idle 任务，内核把它命名为 `swapper/N`，因此显示正确。
+
 ---
 
 ## 5. Go 侧模块设计

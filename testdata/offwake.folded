@@ -1,0 +1,4 @@
+# off-wake sample in BCC offwaketime -f format (no _[w] annotations): blocked stack;--;waker stack (reversed);waker comm
+postgres;__libc_start_main;PostmasterMain;ServerLoop;BackendRun;PostgresMain;exec_simple_query;LockAcquireExtended;ProcSleep;WaitLatch;epoll_wait;do_syscall_64_[k];schedule_[k];--;try_to_wake_up_[k];futex_wake_[k];do_syscall_64_[k];LWLockRelease;LockRelease;CommitTransaction;postgres 830000000
+postgres;__libc_start_main;PostmasterMain;ServerLoop;BackendRun;PostgresMain;exec_simple_query;XLogFlush;XLogWrite;issue_xlog_fsync;fdatasync;do_syscall_64_[k];io_schedule_[k];schedule_[k];--;try_to_wake_up_[k];blk_mq_end_request_[k];nvme_irq_[k];swapper 420000000
+postgres;__libc_start_main;PostmasterMain;ServerLoop;BackendRun;PostgresMain;pq_getbyte;secure_read;recv;do_syscall_64_[k];schedule_[k];-- 150000000

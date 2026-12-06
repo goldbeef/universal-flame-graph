@@ -1,0 +1,666 @@
+# ufg — 通用火焰图生成器 设计文档
+
+> 状态：草案 v0.1 · 2026-12-05
+> 技术栈：Go + cilium/ebpf（BPF 程序用 C 编写、CO-RE、bpf2go 嵌入）
+
+---
+
+## 1. 目标与非目标
+
+### 目标
+
+1. **一个二进制，五种火焰图**：内置 `oncpu`、`offcpu`、`wakeup`、`offwake`、`pagefault`，一条命令完成「采集 → 符号化 → 渲染」。
+2. **通用**：五种图共用一套数据模型、符号化器和渲染器。新增一种火焰图时，只需要写一个 BPF 程序和一个很薄的 Go 采集器。
+3. **低开销**：在内核里按栈聚合，用户态只在采集结束时读一次 map，不逐事件上报。
+4. **兼容生态**：可以导出标准 folded 格式，给 flamegraph.pl、inferno、speedscope 用。也可以读入 folded 文件离线渲染，例如来自 BCC 或 perf 的数据。
+5. **部署简单**：静态链接的单个二进制。依赖 CO-RE，目标机不需要编译器和内核头文件。
+6. **可扩展到任意探针**：用户可以用声明式的 ProbeSpec 把任意 kprobe、uprobe、tracepoint 或 perf 事件关联到栈。也可以用自然语言描述问题，由配方库或可选的大模型规划器生成 ProbeSpec，见 §9。
+
+### 非目标（v1）
+
+- 不支持 macOS/Windows 上的采集，但 `ufg render` 离线渲染跨平台可用。
+- 不做持续 profiling 服务（Parca/Pyroscope 那类），只做一次性采集。
+- 不做基于 DWARF 的用户栈展开，v1 依赖帧指针，见 §7.3。
+
+---
+
+## 2. 总体架构
+
+### 2.1 总览
+
+```
+                          ┌──────────── 输入 ────────────┐
+   ufg record <内置类型>   ufg record -f spec.yaml / --recipe   ufg plan "描述"   ufg render -i x.folded
+          │                       │                              │                   │
+          │                       │                ┌─────────────┴────────────┐      │
+          │                       │                │ Planner                  │      │
+          │                       │                │  RecipePlanner（关键词）  │      │
+          │                       │                │  LLMPlanner（可选，工具）  │      │
+          │                       │                └─────────────┬────────────┘      │
+          │                       ▼                              ▼                   │
+          │                  ProbeSpec ◄─────────────────────────┘                   │
+          │                       │                                                  │
+          │                 Validator + 预探测（符号存在、黑名单、内联、开销）              │
+          ▼                       ▼                                                  │
+   ┌──────────────── Collector（Go，cilium/ebpf）────────────────┐                   │
+   │ 设置 .rodata 参数 → 加载预编译 BPF → attach → 等待 → 读 map    │                   │
+   └──────────────────────────────┬──────────────────────────────┘                   │
+                                  │ RawSample{栈段[], value}                          │
+                                  ▼                                                  │
+                    Symbolizer（kallsyms / ELF / perf-PID.map）                       │
+                                  ▼                                                  │
+                    profile.Profile{Type, Unit, Samples[]} ◄────── ReadFolded ───────┘
+                                  ▼
+                     Render：folded / SVG / HTML
+```
+
+### 2.2 内核侧（全部预编译，CO-RE）
+
+| BPF 程序 | 挂载点 | 用途 |
+|---|---|---|
+| `sampler.bpf.c` | perf_event（CPU_CLOCK / PAGE_FAULTS） | on-cpu、pagefault |
+| `offcpu.bpf.c` | `tp_btf/sched_switch` | off-cpu |
+| `wakeup.bpf.c` | `sched_switch` + `sched_waking` | wakeup |
+| `offwake.bpf.c` | `sched_switch` + `sched_waking` | offwake |
+| `probe.bpf.c` | 任意 kprobe、uprobe、tracepoint | 自定义探针（ProbeSpec，§9） |
+
+共同约定：输出都是 `counts: key → u64`，key 里含若干个 `stack_id`；栈存在 `stacks`（STACK_TRACE map）；丢失计数存在 `errors`。用户态的差别只在于一个 key 里有几段栈、怎样拼接。
+
+### 2.3 用户侧模块
+
+| 模块 | 职责 |
+|---|---|
+| `internal/profile` | 统一数据模型（Frame/Sample/Profile）、调用树、folded 读写 |
+| `internal/collector` | Collector 接口与注册表：五种内置图 + 通用探针 |
+| `internal/spec` | ProbeSpec 解析、Validator、预探测 |
+| `internal/recipe` | 内置配方（`recipes/*.yaml`）、关键词匹配 |
+| `internal/planner` | RecipePlanner、LLMPlanner（可选，只输出 ProbeSpec） |
+| `internal/envprobe` | 查内核函数、tracepoint、ELF 符号（CLI 和大模型共用） |
+| `internal/symbolize` | 内核与用户态符号化 |
+| `internal/render` | folded、SVG、HTML，按类型配色 |
+
+### 2.4 核心设计原则
+
+1. **统一模型**：所有火焰图都规约为「根 → 叶的帧序列 + 数值」。采集和渲染之间只通过 `Profile` 交互。
+2. **零运行时编译**：BPF 全部预编译。ProbeSpec 只通过 `.rodata` 参数和挂载位置来定制程序（见 §9.3）。
+3. **大模型可选**：核心不依赖大模型。大模型只是 ProbeSpec 的生成者之一，产出要经过同样的校验。
+
+### 2.5 实现状态（2026-12-06）
+
+- **M1 已完成**（macOS 上 `make check` 通过）：`internal/profile`（数据模型、调用树、folded 读写）、`internal/render`（可交互 SVG：悬停、点击缩放、Ctrl-F 搜索；五种配色）、`internal/symbolize`（kallsyms）、CLI 的 `ufg list` / `ufg render`。
+- **已写，尚未编译**：`bpf/common.h`、`sampler.bpf.c`、`offcpu.bpf.c`、`wakeup.bpf.c`、`offwake.bpf.c`。需要先在 Linux 上生成 `vmlinux.h`（`make vmlinux`）。
+- **未写**：collector 与 `ufg record`、用户态符号化（M2）、`probe.bpf.c` 及 spec、recipe、planner（M5 起）。
+
+---
+
+## 3. 统一数据模型
+
+### 3.1 内核侧 key
+
+```c
+struct stack_key {            // 一段「线程 + 栈」
+    __u32 tgid, tid;
+    __s32 user_stack_id;      // <0: 无用户栈
+    __s32 kern_stack_id;      // <0: 无内核栈
+    char  comm[16];
+};
+```
+
+| 类型 | counts 的 key | value |
+|---|---|---|
+| oncpu / pagefault | `stack_key` | 命中次数 |
+| offcpu | `stack_key`（阻塞线程） | 阻塞纳秒 |
+| wakeup | `{stack_key waker; char target_comm[16]}` | 被唤醒者的阻塞纳秒 |
+| offwake | `{stack_key target; stack_key waker}` | 阻塞纳秒 |
+
+Go 侧用布局相同的 struct 直接解码，不依赖 bpf2go 生成的类型名，这样四个程序可以共用一套读取代码。
+
+### 3.2 用户侧模型（`internal/profile`）
+
+```go
+type Frame   struct { Name string; Kind FrameKind; Role Role }
+type Sample  struct { Stack []Frame /* 根 → 叶 */; Value uint64 }
+type Profile struct { Type string; Unit Unit; Samples []Sample; Meta map[string]string; Lost uint64 }
+```
+
+- `FrameKind`：`User` / `Kernel` / `JIT` / `Process`（合成的进程名帧）/ `Separator`（`--`）/ `Unknown`。
+- `Role`：`Primary` / `Waker`。off-wake 图的同一条栈里有两种角色，渲染器按角色选色系。
+- `Unit`：`samples` / `ns` / `faults`，tooltip 和标题据此格式化。
+
+### 3.3 段（segment）拼接规则
+
+每段栈展开成「根 → 叶」的顺序：
+
+```
+[comm] ; user[n-1] … user[0] ; kern[m-1] … kern[0]
+```
+
+内核返回的 IP 数组以叶子为首，所以要反转。用户栈在前、内核栈在后，因为调用方向是 syscall 从用户态进入内核。
+
+| 类型 | 一条样本的帧序列 |
+|---|---|
+| oncpu / offcpu / pagefault | `seg(self)` |
+| wakeup | `target_comm` → `seg(waker)` |
+| offwake | `seg(target)` → `--` → `reverse(seg(waker))` |
+
+offwake 采用 Brendan Gregg offwaketime 的经典布局：唤醒者的栈倒着叠在阻塞栈上方，两段的叶子在 `--` 处相接。下半部分回答「在等什么」，上半部分回答「是谁、从哪条路径解除了等待」。
+
+### 3.4 folded 格式与注解
+
+输出格式为 `a;b;c 123`，沿用 flamegraph.pl 的后缀约定，并做了一处扩展：
+
+| 后缀 | 含义 |
+|---|---|
+| `_[k]` | 内核帧 |
+| `_[j]` | JIT 帧 |
+| `_[w]` | 唤醒者一侧（本项目扩展） |
+
+读入时，`--` 之后的帧自动视为唤醒者，所以 BCC `offwaketime -f` 的输出不带注解也能正确着色。
+
+---
+
+## 4. 五种火焰图
+
+### 4.1 On-CPU
+
+| 项 | 设计 |
+|---|---|
+| 问题 | CPU 时间花在哪些代码路径上 |
+| 挂载点 | 每个在线 CPU 打开一个 `PERF_TYPE_SOFTWARE / PERF_COUNT_SW_CPU_CLOCK` 事件，按频率采样，用 `PERF_EVENT_IOC_SET_BPF` 挂上 `sampler.bpf.c` |
+| key / value | `stack_key` → 次数 |
+| 默认参数 | `-F 99`。用 99 而不是 100，是为了避免和定时任务同步造成采样偏差 |
+| 过滤 | `-p/-t`、`--user-only/--kernel-only`、`--include-idle`（默认丢弃 tid 0 的 idle） |
+| 配色 | `hot`：用户态红黄，内核橙色 |
+| 说明 | 使用软件时钟，因此在虚拟机和容器里也可用；硬件 cycles 事件放到路线图 |
+
+### 4.2 Off-CPU
+
+| 项 | 设计 |
+|---|---|
+| 问题 | 线程不在 CPU 上时在等什么：锁、I/O、sleep、调度延迟 |
+| 挂载点 | `tp_btf/sched_switch` |
+| 算法 | 触发时 `current == prev`。① prev 换下 CPU 时，在它自己的上下文里抓栈并记录 `start[prev.tid] = {ts, key}`。② next 换上 CPU 时，取出 `start[next.tid]`，累加 `now - ts` |
+| key / value | `stack_key` → 纳秒 |
+| 过滤 | `--state R,S,D`（默认三种都统计；`R` 表示被抢占，反映的是 CPU 争用），`--min-block 1us`，`--max-block` |
+| 配色 | `io`：蓝色系 |
+| 坑 | ① 栈要在 prev 换下时抓，换上时 current 已经变了。② 5.14 起 `task_struct::state` 改名为 `__state`，用 CO-RE 的 `bpf_core_field_exists` 兼容。③ 开销与调度频率成正比，繁忙机器上可能达到每秒几十万次，需在文档中提示 |
+
+### 4.3 Wakeup
+
+| 项 | 设计 |
+|---|---|
+| 问题 | 我关心的线程是被谁、从哪条代码路径唤醒的 |
+| 挂载点 | `tp_btf/sched_switch`（记录 wakee 开始阻塞的时刻）+ `tp_btf/sched_waking`（在唤醒者上下文中抓栈） |
+| 为何用 sched_waking | 它在 `try_to_wake_up` 入口、唤醒者上下文中触发。`sched_wakeup` 在远程唤醒（ttwu_queue）时可能运行在目标 CPU 上，此时 current 不再是真正的唤醒者 |
+| key / value | `{waker stack_key, target_comm}` → wakee 的阻塞纳秒 |
+| 过滤语义 | `-p/-t/--state` 作用于 **wakee**；唤醒者不过滤，它可能是中断上下文里被打断的任意任务 |
+| 帧序列 | `target_comm` → waker comm → waker 栈 |
+| 配色 | `wakeup`：青色系 |
+
+### 4.4 Off-Wake
+
+| 项 | 设计 |
+|---|---|
+| 问题 | 把 off-cpu 和 wakeup 合在一张图里：阻塞路径与解除阻塞的路径 |
+| 挂载点 | 同 wakeup，外加一个 `wakers` map |
+| 算法 | prev 阻塞：`start[tid] = {ts, 阻塞栈}`，并清除残留的 `wakers[tid]`。sched_waking(p)：若 p 在 start 中，`wakers[p] = 唤醒者栈`。next 恢复：组合 `{阻塞栈, 唤醒者栈}`，累加阻塞时长 |
+| 无唤醒者 | 例如被抢占的情况，没有经过 ttwu。此时唤醒者栈 id 为 -1，渲染时只显示阻塞栈和 `--` |
+| key / value | `{target stack_key, waker stack_key}` → 纳秒（80 字节 key） |
+| 配色 | `offwake`：下半部分蓝色，`--` 灰色，上半部分青色 |
+| 限制 | 只追溯**一层**唤醒者。A 被 B 唤醒，B 又在等 C，这种多层链（chain graph）放到路线图 |
+
+### 4.5 Page Fault
+
+| 项 | 设计 |
+|---|---|
+| 问题 | 哪些代码路径在触碰新内存，导致 RSS 增长或 major fault |
+| 挂载点 | 复用 `sampler.bpf.c`，perf 事件换成 `PERF_COUNT_SW_PAGE_FAULTS`，`--fault=major` 和 `--fault=minor` 分别对应 `_MAJ` / `_MIN` |
+| 为何不用 `exceptions:page_fault_user` | 那个 tracepoint 只在 x86 上有；软件 perf 事件在所有架构上都有 |
+| key / value | `stack_key` → 次数 × 采样周期 |
+| 默认参数 | `--period 1`，即每次缺页都记录。缺页风暴时可以调大以降低开销 |
+| 配色 | `mem`：绿色系 |
+
+### 4.6 小结
+
+| 类型 | 挂载点 | BPF 程序 | 单位 | 配色 |
+|---|---|---|---|---|
+| oncpu | perf SW CPU_CLOCK | sampler | samples | hot |
+| offcpu | tp_btf/sched_switch | offcpu | ns | io |
+| wakeup | sched_switch + sched_waking | wakeup | ns | wakeup |
+| offwake | sched_switch + sched_waking | offwake | ns | offwake |
+| pagefault | perf SW PAGE_FAULTS | sampler | faults | mem |
+
+---
+
+## 5. Go 侧模块设计
+
+### 5.1 Collector 接口
+
+```go
+type Options struct {
+    PID, TID       uint32
+    Duration       time.Duration
+    UserStacks     bool
+    KernelStacks   bool
+    IncludeIdle    bool
+    Frequency      uint64        // oncpu
+    Period         uint64        // pagefault
+    Fault          string        // all|major|minor
+    StateMask      uint32        // offcpu/wakeup/offwake
+    MinBlock       time.Duration
+    MaxBlock       time.Duration
+}
+
+type Collector interface {
+    Type() profile.Type
+    Start(opts Options) error                               // 加载并挂载
+    Collect(sym symbolize.Symbolizer) (*profile.Profile, error) // 读 map、符号化、组装
+    Close() error
+}
+
+func Register(name string, f func() Collector)
+func New(name string) (Collector, error)
+```
+
+- `collector_linux.go`：五个实现。`collector_other.go`：非 Linux 平台返回 “only supported on Linux”。
+- 公共 helper 有三个：`openPerfEvents(attr, cpus)`、`attachTracing(prog)`、`readStack(stacks, id)`。
+- 读 map 统一用 `Map.Iterate()`；栈通过 `stacks.Lookup(id, &[127]uint64{})` 取出，遇到 0 截断。
+- 读取 `errors`（per-CPU 数组）后求和，写入 `Profile.Lost`。不为 0 时提示用户调大 map。
+
+### 5.2 加载与配置
+
+- 用 bpf2go 为每个 `.bpf.c` 生成 `loadXxx()`，得到 `CollectionSpec`。
+- 过滤参数写进 `.rodata`：`spec.Variables["targ_tgid"].Set(...)`。校验器会把它们当常量处理，裁掉无用分支，过滤几乎零开销。
+- 统一按名称访问：`coll.Maps["counts"|"stacks"|"errors"]` 和 `coll.Programs[...]`。
+
+### 5.3 符号化（`internal/symbolize`）
+
+```go
+type Symbolizer interface {
+    Kernel(ip uint64) profile.Frame
+    User(tgid uint32, ip uint64) profile.Frame
+}
+```
+
+| 来源 | 做法 |
+|---|---|
+| 内核 | 解析 `/proc/kallsyms`，排序后二分查找；包括模块符号 `[mod]` |
+| 用户 ELF | 读 `/proc/<pid>/maps` 找到映射；通过 `/proc/<pid>/root/<path>` 打开 ELF，这样容器内的二进制也能读到；file offset 经 PT_LOAD 换算成 vaddr；在 `.symtab` 和 `.dynsym` 中二分查找；按 build-id 缓存 |
+| 调试信息 | 二进制被 strip 时，按 `.gnu_debuglink` 和 build-id 查找 `/usr/lib/debug` |
+| JIT | 读取 `/tmp/perf-<pid>.map`（Java 的 perf-map-agent、Node 的 `--perf-basic-prof`、.NET 等） |
+| C++/Rust | demangle（v1 可选，依赖 `github.com/ianlancetaylor/demangle`） |
+| 失败 | 输出 `[unknown]` 或 `module+0xoff` |
+
+**进程提前退出**：off-cpu 场景下短命进程很常见，采集结束时 `/proc/<pid>` 可能已经不在了。v1 的缓解办法是在采集过程中周期性（例如每秒）对新出现的 tgid 快照一次 maps。v2 改为挂 `sched_process_exec/exit`，在进程退出前完成快照。
+
+### 5.4 渲染（`internal/render`）
+
+| 格式 | 说明 |
+|---|---|
+| `folded` | 见 §3.4 |
+| `svg` | 自己实现 flamegraph.pl 的布局：子节点按字母序排列，宽度与 Total 成比例，宽度小于 0.1px 的节点裁掉；每个矩形带 `<title>` tooltip（名称、值、百分比）；内嵌少量 JS 实现点击缩放和搜索 |
+| `html` | 嵌入 JSON 树和一个 JS 视图，支持缩放、搜索、icicle/倒置切换、按 Role 和 Kind 高亮 |
+| `pprof`（路线图） | 可以导入 Go 生态和 Grafana 等工具 |
+
+配色确定性：同一函数名在多次运行中保持同一颜色，颜色由「名称哈希 → 色系内偏移」得到，便于多张图对比。
+
+| Palette | 用户帧 | 内核帧 | 唤醒者 | 合成帧 |
+|---|---|---|---|---|
+| hot | 红→黄 | 橙 | — | 灰 |
+| io | 蓝 | 深蓝 | — | 灰 |
+| wakeup | 青 | 深青 | — | 灰 |
+| offwake | 蓝 | 深蓝 | 青 | 灰 |
+| mem | 绿 | 深绿 | — | 灰 |
+
+---
+
+## 6. CLI
+
+```
+ufg list                                    # 列出内置火焰图类型
+ufg record <type> [flags] -o out.svg        # 采集并渲染
+ufg render -i in.folded --type offcpu -o out.svg   # 离线渲染（跨平台）
+
+通用 flags:
+  -p, --pid N          只看某进程          -t, --tid N        只看某线程
+  -d, --duration 10s   采集时长（Ctrl-C 可提前结束）
+  -o, --output FILE    按扩展名推断格式（.svg/.html/.folded），或用 --format 指定
+  --user-only / --kernel-only / --include-idle
+  --title, --width 1200, --min-width 0.1, --inverted
+
+oncpu:      -F, --freq 99
+pagefault:  --fault all|major|minor   --period 1
+offcpu/wakeup/offwake:
+            --state R,S,D   --min-block 1us   --max-block 0(不限)
+```
+
+示例：
+
+```bash
+sudo ufg record oncpu   -p $(pgrep nginx) -d 30s -o nginx-cpu.svg
+sudo ufg record offcpu  --state D -d 10s -o io-wait.svg
+sudo ufg record offwake -p 1234 --min-block 1ms -o lock.html
+sudo ufg record pagefault -p 1234 -o mem.svg
+ufg render -i offwaketime.folded --type offwake -o ow.svg     # 渲染 BCC 的输出
+```
+
+自定义探针与规划相关的命令见 §9.7。
+
+---
+
+## 7. 运行环境与约束
+
+### 7.1 内核要求
+
+| 能力 | 最低内核 |
+|---|---|
+| BTF（`/sys/kernel/btf/vmlinux`）+ CO-RE | 5.2，需要 `CONFIG_DEBUG_INFO_BTF=y` |
+| `tp_btf` | 5.5 |
+| `sched_waking` tracepoint | 4.3 |
+| CAP_BPF / CAP_PERFMON 拆分 | 5.8 |
+
+**结论**：最低 5.5，推荐 5.8 及以上。主流发行版（Ubuntu 20.10+、RHEL 8.2+、Debian 11+）都满足。
+
+**降级方案**（路线图）：没有 BTF 的内核用 `raw_tp/sched_switch` 配合外置 BTF（BTFHub）。
+
+### 7.2 权限
+
+需要 root，或者 `CAP_BPF + CAP_PERFMON`（pagefault 和 oncpu 还需要 perf_event 权限）。启动时检查并给出明确报错。
+
+### 7.3 用户栈与帧指针
+
+`bpf_get_stackid(BPF_F_USER_STACK)` 依赖帧指针。没有帧指针的程序，用户栈只剩一两层。
+
+- Ubuntu 24.04 和 Fedora 38 起，发行版默认开启 `-fno-omit-frame-pointer`。
+- Go 默认保留帧指针。
+- Java 需要 `-XX:+PreserveFramePointer`；Node 需要 `--perf-basic-prof` 生成 JIT map。
+- v2 考虑基于 `.eh_frame` 的 BPF 栈展开，参考 opentelemetry-ebpf-profiler 和 parca-agent。
+
+---
+
+## 8. 开销与正确性
+
+| 风险 | 对策 |
+|---|---|
+| 栈表哈希冲突（`-EEXIST`） | 计入 `errors[ERR_STACK_COLLISION]`；`MAX_STACKS` 可配置，默认 16384 |
+| counts map 已满 | 计入 `ERR_COUNTS_FULL`，结束时报告丢失比例 |
+| start map 满（线程很多） | 计入 `ERR_START_FULL`；`MAX_THREADS` 默认 65536 |
+| sched_switch 高频 | 过滤放在 `.rodata` 中零开销；文档中给出预估：每次切换约 1–2µs |
+| 采集窗口边界 | 采集开始前已经阻塞、在窗口内被唤醒的线程不会被统计，窗口结束时仍在阻塞的也不会。属于已知偏差，在 Meta 中注明 |
+| PID 命名空间 | key 中是 init ns 的 pid，`-p` 也按 init ns 解释；容器场景后续支持 `--cgroup` |
+| 多次运行间 key 复用 | 每次 record 都重新加载 BPF object，map 是新的 |
+
+---
+
+## 9. 自定义探针与智能规划
+
+### 9.1 动机与分层
+
+五种内置图解决的是通用问题。实际排障往往需要「把某个具体事件关联到栈」，例如「谁在触发 TCP 重传」「哪条路径的 fsync 慢」「谁在大量调用 malloc 申请大块内存」。
+
+这类需求分两层处理：
+
+| 层 | 职责 | 是否需要大模型 |
+|---|---|---|
+| **ProbeSpec + 通用采集器** | 把任意事件 → 栈 → 数值表达出来并执行 | 不需要，这是核心 |
+| **规划器（Planner）** | 把自然语言描述翻译成 ProbeSpec | 可选：配方库覆盖常见场景，大模型覆盖开放式描述 |
+
+**原则：核心永远不依赖大模型。** 大模型只是 ProbeSpec 的一个生成者，和用户手写、配方库处于同等地位。它的输出必须经过与手写 spec 相同的校验。
+
+```
+自然语言描述 ──► RecipePlanner ──命中──┐
+          └───► LLMPlanner（+工具） ───┴──► ProbeSpec ──► Validator ──► 预探测 ──► 用户确认
+                                          ▲                                       │
+           ufg record -f spec.yaml ───────┘ (手写/复用)                           ▼
+                                                              通用采集器 ──► Profile ──► 渲染
+```
+
+### 9.2 ProbeSpec
+
+```yaml
+apiVersion: ufg/v1
+name: fsync-latency
+title: "fsync latency by stack"
+probes:                                 # 可以有多个，每个探针在图中有自己的合成根帧
+  - name: fsync
+    entry: kprobe:vfs_fsync_range       # 单点探针只写 entry
+    exit:  kretprobe:vfs_fsync_range    # 有 exit 时才能用 latency 模式
+value:
+  mode: latency                         # count | latency | arg | retval | field
+  # arg: 2                              # mode=arg：用第 N 个参数（从 1 开始）加权
+  # field: bytes                        # mode=field：tracepoint 字段
+unit: ns                                # 省略时按 mode 推断
+stack: user+kernel                      # user | kernel | user+kernel
+filter:
+  pid: 0
+  comm: ""
+  min: 1ms                              # 小于该值的不计
+sampling:
+  every: 1                              # 每 N 次事件记录一次，热点函数可以调大
+palette: io
+```
+
+**探针类型**
+
+| 写法 | 例子 | 说明 |
+|---|---|---|
+| `kprobe:FUNC` / `kretprobe:FUNC` | `kprobe:tcp_retransmit_skb` | 函数可能被内联，校验阶段会检查 |
+| `uprobe:PATH:SYM` / `uretprobe:PATH:SYM` | `uprobe:/lib/x86_64-linux-gnu/libc.so.6:malloc` | PATH 可写成 `pid:1234`，表示该进程的主程序 |
+| `tracepoint:CAT:NAME` | `tracepoint:block:block_rq_issue` | ABI 稳定，跨内核版本时优先选用 |
+| `perf:TYPE:EVENT` | `perf:sw:page-faults`、`perf:hw:cache-misses` | 复用 `sampler.bpf.c` |
+| `usdt:PATH:PROVIDER:NAME` | — | 路线图 |
+| `builtin:NAME` | `builtin:offcpu` | 引用五种内置图，它们的逻辑特殊，保留专用程序 |
+
+**取值模式**
+
+| mode | 含义 | 适用探针 |
+|---|---|---|
+| `count` | 事件次数 × `sampling.every` | 全部 |
+| `latency` | 入口到返回的耗时，**栈在入口时抓取** | entry + exit 成对 |
+| `arg` | 第 N 个参数的值（例如 malloc 的 size） | kprobe / uprobe |
+| `retval` | 返回值（例如 read 读到的字节数） | kretprobe / uretprobe |
+| `field` | tracepoint 字段（例如 `bytes`） | tracepoint |
+
+### 9.3 通用 BPF 程序（`bpf/probe.bpf.c`）
+
+用一组**预编译**的通用程序覆盖所有 ProbeSpec，不在目标机上编译，保住单二进制和 CO-RE。
+
+| 程序 | 段 | 作用 |
+|---|---|---|
+| `kp_event` | `kprobe` | count / arg 模式：抓栈并累加 |
+| `kp_entry` / `kp_exit` | `kprobe` / `kretprobe` | latency / retval：入口把 `{ts, stack_key}` 存入 `start[tid]`，返回时取出并累加 |
+| `up_event` / `up_entry` / `up_exit` | `uprobe` / `uretprobe` | 同上，用于用户态 |
+| `tp_event` | `tracepoint` | count / field 模式 |
+
+关键实现点：
+
+- **挂载位置在运行时决定**：同一个 kprobe 程序可以用 `link.Kprobe(sym, prog)` 挂到任意函数上；uprobe 用 `link.OpenExecutable(path).Uprobe(sym, prog)`。
+- **多个探针共用一个程序**：用 attach cookie（5.15+ 的 `bpf_get_attach_cookie`）区分探针下标。cookie 写入 key 的 `probe_id`，渲染时转成合成根帧 `[probe:fsync]`。低于 5.15 的内核，为每个探针单独加载一份程序，下标写在 `.rodata`。
+- **参数读取**：`arg_index` 写在 `.rodata`，程序内 `switch` 到 `PT_REGS_PARMn`，被校验器裁剪成单一分支。`PT_REGS` 与架构相关，因此 bpf2go 按 `-target amd64,arm64` 分别生成。
+- **tracepoint 字段**：用户态解析 `/sys/kernel/tracing/events/CAT/NAME/format`，得到字段的偏移和大小，写进 `.rodata`；程序内用 `bpf_probe_read_kernel(ctx + off)` 读取，宽度限定为 1/2/4/8 字节。
+- **采样**：`sampling.every > 1` 时用 per-CPU 计数器，每 N 次才抓一次栈，用来压低热点函数的开销。
+- **key**：在 `stack_key` 基础上加一个 `__u32 probe_id`，Go 侧仍走统一的读取和符号化流程。
+
+迁移收益：`pagefault` 等价于 `perf:sw:page-faults` + count 模式，可以改写成一个内置配方。`oncpu` 同理。
+
+### 9.4 配方库（`recipes/*.yaml`，go:embed 内置）
+
+配方是带元数据和参数的 ProbeSpec 模板：
+
+```yaml
+apiVersion: ufg/v1
+kind: Recipe
+name: tcp-retransmit
+summary: "哪些代码路径触发了 TCP 重传"
+keywords: [tcp, 重传, retransmit, 丢包, 网络抖动]
+requires: { kernel: ">=4.16" }
+params:
+  pid: { type: int, default: 0 }
+spec:
+  probes: [{ name: retransmit, entry: "tracepoint:tcp:tcp_retransmit_skb" }]
+  value: { mode: count }
+  stack: kernel
+  filter: { pid: "{{ .pid }}" }
+  palette: io
+```
+
+首批配方：
+
+| 配方 | 探针 | 取值 |
+|---|---|---|
+| tcp-retransmit | `tracepoint:tcp:tcp_retransmit_skb` | count |
+| block-io-latency | `block_rq_issue` → `block_rq_complete`（按 request 指针配对） | latency |
+| fsync-latency | `vfs_fsync_range` | latency |
+| syscall-latency | `raw_syscalls:sys_enter` / `sys_exit` | latency |
+| malloc-bytes | `uprobe:libc:malloc` | arg 1 |
+| mmap-growth | `syscalls:sys_enter_mmap`、`sys_enter_brk` | field len |
+| futex-contention | `futex_wait` 系列 | latency |
+| oom-kill / page-reclaim | `vmscan:mm_vmscan_direct_reclaim_begin` / `end` | latency |
+| 五种内置图 | `builtin:*`、`perf:*` | — |
+
+> block-io-latency 的入口和出口不在同一个线程上，需要「按指定字段配对」，而不是按 tid 配对。ProbeSpec 预留 `match: field:rq` 来表达这一点，作为通用程序的扩展点。
+
+`RecipePlanner` 做关键词与同义词打分（中英文分词），命中分数高于阈值时直接返回配方，不调用大模型。
+
+### 9.5 大模型规划器（`LLMPlanner`，可选）
+
+**大模型真正发挥作用的地方**：把模糊的症状映射到具体的内核或应用函数，例如「写文件偶尔卡 200ms」→ `vfs_fsync_range` / `jbd2` / `blk_mq`；判断该测计数、延迟还是参数；知道函数在不同内核版本中的名称变化。这些是规则覆盖不全的领域知识。
+
+```go
+type Planner interface {
+    Plan(ctx context.Context, req PlanRequest) (*Plan, error)
+}
+type PlanRequest struct {
+    Description string        // 用户的自然语言描述
+    Target      TargetInfo    // pid、comm、主程序路径（可选）
+    Env         EnvInfo       // 内核版本、架构、BTF 是否可用、权限
+}
+type Plan struct {
+    Spec         spec.ProbeSpec
+    Rationale    string        // 为什么选这些探针
+    Alternatives []spec.ProbeSpec
+    Source       string        // "recipe:tcp-retransmit" | "llm:<model>"
+}
+```
+
+**约束大模型的四条硬规则**
+
+1. **只输出 ProbeSpec**，用 JSON Schema 约束输出。**绝不生成 BPF C 代码**，执行能力完全由预编译的通用程序决定。
+2. **通过工具查询真实环境，不凭记忆猜符号：**
+
+   | 工具 | 数据来源 |
+   |---|---|
+   | `list_kernel_functions(pattern)` | `available_filter_functions` ∩ BTF |
+   | `list_tracepoints(pattern)` | `/sys/kernel/tracing/events` |
+   | `get_tracepoint_format(cat, name)` | format 文件 |
+   | `get_function_signature(func)` | BTF（内核）或 DWARF（用户态） |
+   | `list_binary_symbols(path or pid, pattern)` | ELF `.symtab` / `.dynsym` |
+   | `list_process_libs(pid)` | `/proc/<pid>/maps` |
+   | `search_recipes(query)` | 配方库，优先复用已有配方 |
+
+   每个工具都有结果条数上限和模式匹配，避免把几万个符号塞进上下文。
+3. **输出照常校验**：与手写 spec 走同一个 Validator（§9.6）。校验失败时，把错误信息回传给模型重试，最多 3 轮。
+4. **人在回路**：默认展示 Plan（探针、取值模式、理由、预估开销），用户确认后才挂载。`--yes` 跳过确认。
+
+**提供方与隐私**
+
+- 提供方可插拔：Claude API（工具调用），或任意 OpenAI 兼容接口（可指向本地模型）。
+- `--llm=off|local|cloud`，默认 `off`，需显式开启。
+- 发送给模型的内容（描述、符号名、进程名、内核版本）先经过脱敏：默认去掉主机名、路径中的用户名和命令行参数。`--show-prompt` 可以查看实际发送了什么。
+
+**可复现**：每次规划都把 Plan 保存成 `plan-<时间>.yaml`。之后用 `ufg record -f` 直接复用，不再经过模型。
+
+**附加能力（路线图）**：`ufg explain out.folded`，把最热的若干条路径和元数据交给模型解读。这比生成探针风险更低，见效更快。
+
+### 9.6 Validator 与预探测
+
+| 检查 | 处理 |
+|---|---|
+| Schema / 模式与探针组合是否合法 | 拒绝，例如 latency 缺少 exit |
+| 符号是否存在 | kprobe 查 `available_filter_functions`；uprobe 查 ELF；tracepoint 查 events 目录 |
+| 是否禁止挂探针 | `/sys/kernel/debug/kprobes/blacklist`、`notrace` 函数 → 拒绝 |
+| 可能被内联 | 符号在 BTF 中但不在 `available_filter_functions` 中 → 警告，并建议改用调用方或 tracepoint |
+| 剥离了符号的二进制 | uprobe 找不到符号 → 提示安装调试符号，或改用地址 |
+| 参数类型 | `arg` 模式从 BTF/DWARF 检查第 N 个参数是否为整数 |
+| 内核版本 | 配方的 `requires` 与 cookie 等特性 |
+| **预探测** | 先用 count 模式、不抓栈挂 1 秒，测出事件频率 |
+| **开销预估** | 频率 × 单次成本（kprobe 约 0.1–1µs，抓栈另计；uprobe 约 1–5µs，因为要陷入内核）。超过阈值（默认占单核 5%）时，警告并自动建议 `sampling.every` |
+
+### 9.7 CLI 扩展
+
+```
+ufg record -f spec.yaml [flags]                  # 执行 ProbeSpec
+ufg record --recipe tcp-retransmit [--set pid=1234]
+ufg recipes [search <关键词>]                      # 列出 / 搜索配方
+ufg probe ls kernel|tracepoint|user <pattern> [--pid N]   # 查探针（也是给大模型的工具）
+ufg plan "<描述>" [--pid N] [--llm cloud|local] [-o spec.yaml] [--run]
+ufg explain out.folded                           # 路线图
+```
+
+示例：
+
+```bash
+# 配方直接命中，不调用大模型
+sudo ufg plan "看看是谁在触发 TCP 重传" --run -o retrans.svg
+
+# 开放式描述，交给大模型规划；确认后执行
+sudo ufg plan "mysqld 写 binlog 偶尔卡几百毫秒" --pid $(pgrep mysqld) --llm cloud -o spec.yaml
+sudo ufg record -f spec.yaml -d 60s -o binlog.svg
+```
+
+---
+
+## 10. 目录结构
+
+```
+universal-flame-graph/
+├── DESIGN.md
+├── Makefile                 # vmlinux.h 生成、go generate、在 Docker 中构建
+├── go.mod
+├── bpf/
+│   ├── common.h             # stack_key、过滤配置、stacks/errors map、辅助函数
+│   ├── sampler.bpf.c        # oncpu + pagefault
+│   ├── offcpu.bpf.c
+│   ├── wakeup.bpf.c
+│   ├── offwake.bpf.c
+│   ├── probe.bpf.c          # 通用 kprobe/uprobe/tracepoint 程序（§9.3）
+│   └── vmlinux.h            # 生成，不入库
+├── recipes/                 # 内置配方 *.yaml（go:embed）
+├── cmd/ufg/main.go          # CLI
+└── internal/
+    ├── profile/             # 数据模型、调用树、folded 读写（跨平台）
+    ├── collector/           # Collector 接口、注册表；*_linux.go 为 BPF 实现
+    ├── spec/                # ProbeSpec 定义、解析、Validator、预探测
+    ├── recipe/              # 配方加载、参数渲染、关键词匹配
+    ├── planner/             # Planner 接口；recipe / llm 两种实现；工具定义
+    ├── envprobe/            # 查询内核函数、tracepoint、ELF 符号（CLI 与大模型共用）
+    ├── symbolize/           # kallsyms、ELF、perf-map
+    └── render/              # svg、html、palettes（跨平台）
+```
+
+---
+
+## 11. 里程碑
+
+| 阶段 | 内容 | 验收 |
+|---|---|---|
+| **M1 骨架** | 数据模型、folded 读写、SVG 渲染、`ufg render`、内核符号化 | 能离线渲染 BCC/perf 的 folded 输出 |
+| **M2 on-cpu / off-cpu** | sampler、offcpu、用户态 ELF 符号化 | 与 `perf record -g` 和 BCC offcputime 的结果趋势一致 |
+| **M3 wakeup / offwake / pagefault** | 剩余三种类型、offwake 双色布局 | 用合成负载验证：管道读写、mutex 争用、mmap 大量触页 |
+| **M4 体验** | 交互式 HTML、JIT map、demangle、进程退出前快照 | — |
+| **M5 ProbeSpec** | `probe.bpf.c`、spec 解析与 Validator、预探测、`ufg probe ls`、`ufg record -f` | 手写 spec 能跑通 count / latency / arg 三种模式，覆盖 kprobe、uprobe、tracepoint |
+| **M6 配方库** | 首批约 10 个配方、`ufg recipes`、RecipePlanner；pagefault 和 oncpu 迁移为配方 | 常见描述无需大模型即可命中 |
+| **M7 大模型规划器（可选）** | LLMPlanner、工具集、脱敏、Plan 保存与确认流程 | 一组评测描述的规划成功率（符号真实且通过校验）达到目标 |
+| **路线图** | 差分火焰图、chain graph（多层唤醒）、`.eh_frame` 展开、cgroup 过滤、pprof 导出、USDT、按字段配对（`match`）、`ufg explain` | — |
+
+---
+
+## 12. 开放问题
+
+1. **wakeup 图的方向**：目前是 `target → waker 栈（根 → 叶）`。是否改成像 Brendan 原版那样倒置（icicle）显示？
+2. **oncpu 的值是否换算成时间**：样本数 × (1/freq) 得到的 CPU 时间更直观，但不同 freq 之间不能直接比较。
+3. **线程名还是进程名**：`comm` 是线程名，多线程程序会分散成很多根节点。是否默认合并成进程名，再提供 `--per-thread`？
+4. **offwake 在无唤醒者时**：是否保留 `--` 分隔帧，让被抢占的那部分在图中可见？当前设计是保留。
+5. **ProbeSpec 格式**：用 YAML 便于手写；还是同时支持一行式写法（类似 bpftrace，例如 `ufg record 'uprobe:libc:malloc' --value arg1`），方便临时使用？
+6. **大模型是否允许探针组合**：例如一次规划同时挂入口探针和「中间关键点」探针，生成多根火焰图。这样能力更强，但校验和开销预估更复杂。
+7. **大模型规划成功率的评测集**：需要准备一批真实排障描述和期望探针，作为 M7 的验收依据。

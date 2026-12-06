@@ -58,7 +58,11 @@ const (
 func (u Unit) Format(v uint64) string {
 	switch u {
 	case UnitNanoseconds:
-		return time.Duration(v).Round(time.Microsecond).String()
+		d := time.Duration(v)
+		if d >= time.Second {
+			return d.Round(time.Millisecond).String()
+		}
+		return d.Round(time.Microsecond).String()
 	case UnitSamples:
 		return fmt.Sprintf("%d samples", v)
 	case UnitFaults:

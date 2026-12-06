@@ -2,7 +2,7 @@ GO      ?= go
 BIN     := bin/ufg
 BPFTOOL ?= bpftool
 
-.PHONY: all build test vet fmt check demo vmlinux clean
+.PHONY: all build build-linux test-linux-bin test vet fmt check demo generate vmlinux clean
 
 all: check build
 
@@ -30,6 +30,23 @@ demo: build
 	$(BIN) render --type oncpu   -o bin/demo/oncpu.svg   testdata/oncpu.folded
 	$(BIN) render --type offwake -o bin/demo/offwake.svg testdata/offwake.folded
 	@echo "open bin/demo/*.svg in a browser"
+
+# 编译 BPF 程序并生成 Go 加载代码（需要支持 BPF 目标的 clang 与 bpf/vmlinux.h）
+LLVM ?= $(shell brew --prefix llvm 2>/dev/null)/bin
+generate: bpf/vmlinux.h
+	BPF2GO_CC=$(LLVM)/clang BPF2GO_STRIP=$(LLVM)/llvm-strip $(GO) generate ./internal/collector/
+
+# 交叉编译 Linux 二进制（默认 arm64，可用 GOARCH=amd64 覆盖）
+GOARCH_LINUX ?= arm64
+build-linux:
+	GOOS=linux GOARCH=$(GOARCH_LINUX) CGO_ENABLED=0 $(GO) build -o bin/ufg-linux-$(GOARCH_LINUX) ./cmd/ufg
+
+# 交叉编译 Linux 集成测试（在 Linux 上以 root 运行：sudo ./collector.test -test.v）
+test-linux-bin:
+	@mkdir -p bin/linux
+	for p in collector symbolize; do \
+		GOOS=linux GOARCH=$(GOARCH_LINUX) CGO_ENABLED=0 $(GO) test -c -o bin/linux/$$p.test ./internal/$$p || exit 1; \
+	done
 
 # CO-RE 用的内核类型头文件，只能在带 BTF 的 Linux 上生成（M2 起需要）
 vmlinux: bpf/vmlinux.h

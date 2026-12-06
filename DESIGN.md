@@ -87,9 +87,13 @@
 
 ### 2.5 实现状态（2026-12-06）
 
-- **M1 已完成**（macOS 上 `make check` 通过）：`internal/profile`（数据模型、调用树、folded 读写）、`internal/render`（可交互 SVG：悬停、点击缩放、Ctrl-F 搜索；五种配色）、`internal/symbolize`（kallsyms）、CLI 的 `ufg list` / `ufg render`。
-- **已写，尚未编译**：`bpf/common.h`、`sampler.bpf.c`、`offcpu.bpf.c`、`wakeup.bpf.c`、`offwake.bpf.c`。需要先在 Linux 上生成 `vmlinux.h`（`make vmlinux`）。
-- **未写**：collector 与 `ufg record`、用户态符号化（M2）、`probe.bpf.c` 及 spec、recipe、planner（M5 起）。
+- **M1 已完成**：`internal/profile`（数据模型、调用树、folded 读写）、`internal/render`（可交互 SVG：悬停、点击缩放、Ctrl-F 搜索；五种配色）、kallsyms 符号化、`ufg list` / `ufg render`。
+- **M2 已完成**：
+  - `oncpu`、`offcpu` 采集器（`internal/collector`，BPF 由 bpf2go 预编译入库）、`ufg record`、用户态 ELF 符号化（`/proc/<pid>/maps` + `.symtab`/`.dynsym`，经由 `map_files` 和 `/proc/<pid>/root` 定位文件）、采集期间每 200ms 预取进程映射、丢失事件分类统计、`--stack-storage`。
+  - 在 Ubuntu 22.04 / 内核 6.8 / arm64 上验证：集成测试通过；与 BCC `profile` 对比，on-cpu 各进程占比相差 ≤2 个百分点；与 bpftrace 对比，off-cpu 各进程占比相差 ≤0.6 个百分点。
+  - 已知限制：短命进程在被预取前退出时无法符号化（BCC 同样如此，v2 用 exec/exit 钩子解决）；进程频繁创建时栈表冲突较多，可用 `--stack-storage` 缓解；BCC 0.18 的 offcputime 在 6.x 内核上因 `finish_task_switch.isra.0` 改名无法挂载，ufg 使用 `tp_btf/sched_switch` 不受影响。
+- **已写，尚未编译**：`wakeup.bpf.c`、`offwake.bpf.c`（M3）。
+- **未写**：pagefault 采集器（M3）、`probe.bpf.c` 及 spec、recipe、planner（M5 起）。
 
 ---
 

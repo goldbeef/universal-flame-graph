@@ -108,7 +108,7 @@ static __always_inline void fill_current_key(void *ctx, struct stack_key *key)
 /* 在 map 中对 key 累加 delta，map 满时计入统计。 */
 static __always_inline void add_value(void *map, const void *key, __u64 delta)
 {
-	static const __u64 zero;
+	__u64 zero = 0;
 	__u64 *val;
 
 	val = bpf_map_lookup_elem(map, key);

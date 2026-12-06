@@ -59,7 +59,8 @@ func TestDefaultSymbolizer(t *testing.T) {
 	if f := (&Default{}).Kernel(0x10); f.Name != "0x10" {
 		t.Errorf("Kernel without kallsyms = %+v", f)
 	}
-	if f := d.User(1, 0x400000); f.Name != "0x400000" {
-		t.Errorf("User = %+v", f)
+	d.ProcRoot = t.TempDir() // 不存在的进程
+	if f := d.User(1, 0x400000); f != unknown {
+		t.Errorf("User of missing process = %+v", f)
 	}
 }

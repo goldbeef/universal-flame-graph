@@ -127,9 +127,11 @@ func TestBuildTreeKeepsRolesApart(t *testing.T) {
 
 func TestUnitFormat(t *testing.T) {
 	cases := map[string]string{
-		UnitNanoseconds.Format(1_500_000): "1.5ms",
-		UnitSamples.Format(3):             "3 samples",
-		UnitFaults.Format(1):              "1 faults",
+		UnitNanoseconds.Format(1_500_000):       "1.5ms",
+		UnitNanoseconds.Format(415_016_440_000): "6m55.016s",
+		UnitNanoseconds.Format(1_234):           "1µs",
+		UnitSamples.Format(3):                   "3 samples",
+		UnitFaults.Format(1):                    "1 faults",
 	}
 	for got, want := range cases {
 		if got != want {

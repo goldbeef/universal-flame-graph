@@ -88,12 +88,13 @@
 ### 2.5 实现状态（2026-12-06）
 
 - **M1 已完成**：`internal/profile`（数据模型、调用树、folded 读写）、`internal/render`（可交互 SVG：悬停、点击缩放、Ctrl-F 搜索；五种配色）、kallsyms 符号化、`ufg list` / `ufg render`。
-- **M2 已完成**：
-  - `oncpu`、`offcpu` 采集器（`internal/collector`，BPF 由 bpf2go 预编译入库）、`ufg record`、用户态 ELF 符号化（`/proc/<pid>/maps` + `.symtab`/`.dynsym`，经由 `map_files` 和 `/proc/<pid>/root` 定位文件）、采集期间每 200ms 预取进程映射、丢失事件分类统计、`--stack-storage`。
-  - 在 Ubuntu 22.04 / 内核 6.8 / arm64 上验证：集成测试通过；与 BCC `profile` 对比，on-cpu 各进程占比相差 ≤2 个百分点；与 bpftrace 对比，off-cpu 各进程占比相差 ≤0.6 个百分点。
-  - 已知限制：短命进程在被预取前退出时无法符号化（BCC 同样如此，v2 用 exec/exit 钩子解决）；进程频繁创建时栈表冲突较多，可用 `--stack-storage` 缓解；BCC 0.18 的 offcputime 在 6.x 内核上因 `finish_task_switch.isra.0` 改名无法挂载，ufg 使用 `tp_btf/sched_switch` 不受影响。
-- **已写，尚未编译**：`wakeup.bpf.c`、`offwake.bpf.c`（M3）。
-- **未写**：pagefault 采集器（M3）、`probe.bpf.c` 及 spec、recipe、planner（M5 起）。
+- **M2 已完成**：`oncpu`、`offcpu` 采集器、`ufg record`、用户态 ELF 符号化、采集期间每 200ms 预取进程映射、丢失事件分类统计、`--stack-storage`。与 BCC `profile` 对比，on-cpu 各进程占比相差 ≤2 个百分点；与 bpftrace 对比，off-cpu 各进程占比相差 ≤0.6 个百分点。
+- **M3 已完成**：`wakeup`、`offwake`、`pagefault`（`--fault all|major|minor`、`--period`）采集器；剥离内核栈叶子端的跟踪框架帧；聚合 map 容量随 `--stack-storage` 放大。集成测试用已知答案验证：
+  - pagefault：触碰 5000 个新页，all/minor 计为 5000、major 为 0，`--period 10` 换算后仍为 5000；
+  - wakeup / offwake：管道读写的唤醒链路，唤醒者栈中的 `pipeWriter` 与 `pipe_write`、阻塞栈中的 `pipeReader` 均被正确关联，阻塞时长与理论值一致。
+- 以上均在 Ubuntu 22.04 / 内核 6.8 / arm64 上验证。
+- **已知限制**：短命进程在被预取前退出时无法符号化（v2 用 exec/exit 钩子解决）；进程频繁创建时栈表冲突较多，可用 `--stack-storage` 缓解。
+- **未写**：`probe.bpf.c` 及 spec、recipe、planner（M5 起）；交互式 HTML、JIT map、demangle（M4）。
 
 ---
 
@@ -386,8 +387,9 @@ ufg render -i offwaketime.folded --type offwake -o ow.svg     # 渲染 BCC 的�
 
 | 风险 | 对策 |
 |---|---|
-| 栈表哈希冲突（`-EEXIST`） | 计入 `errors[ERR_STACK_COLLISION]`；`MAX_STACKS` 可配置，默认 16384 |
-| counts map 已满 | 计入 `ERR_COUNTS_FULL`，结束时报告丢失比例 |
+| 栈表哈希冲突（`-EEXIST`） | 计入 `errors[ERR_STACK_COLLISION]`：只丢栈，权重照常计入；`--stack-storage` 可调，默认 16384 |
+| counts map 已满 | 计入 `ERR_COUNTS_FULL`：样本整条丢失。容量随 `--stack-storage` 设为其 4 倍（默认 65536） |
+| 内核栈叶子端混入跟踪框架帧 | tp_btf 程序抓到的内核栈末尾带有 `__bpf_trace_*`、`bpf_trace_run*`、`bpf_prog_*` 等采集器自身的帧。符号化后，在叶子端 8 帧内找到离根最近的框架帧，将其及之后的帧全部去掉（JIT 地址可能被解析成别的名字，所以不能只按名字剥离） |
 | start map 满（线程很多） | 计入 `ERR_START_FULL`；`MAX_THREADS` 默认 65536 |
 | sched_switch 高频 | 过滤放在 `.rodata` 中零开销；文档中给出预估：每次切换约 1–2µs |
 | 采集窗口边界 | 采集开始前已经阻塞、在窗口内被唤醒的线程不会被统计，窗口结束时仍在阻塞的也不会。属于已知偏差，在 Meta 中注明 |

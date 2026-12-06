@@ -181,13 +181,15 @@ func runRecord(args []string) error {
 		tid         = fs.Uint("t", 0, "only this thread (tid)")
 		duration    = fs.Duration("d", 10*time.Second, "how long to record (0: until Ctrl-C)")
 		freq        = fs.Uint64("F", def.Frequency, "oncpu: sampling frequency in Hz")
-		states      = fs.String("state", "R,S,D", "offcpu: thread states to count: R (preempted), S (sleep), D (uninterruptible)")
-		minBlock    = fs.Duration("min-block", def.MinBlock, "offcpu: ignore blocks shorter than this")
-		maxBlock    = fs.Duration("max-block", 0, "offcpu: ignore blocks longer than this (0: no limit)")
+		states      = fs.String("state", "R,S,D", "offcpu/wakeup/offwake: blocked-thread states to count: R (preempted), S (sleep), D (uninterruptible)")
+		minBlock    = fs.Duration("min-block", def.MinBlock, "offcpu/wakeup/offwake: ignore blocks shorter than this")
+		maxBlock    = fs.Duration("max-block", 0, "offcpu/wakeup/offwake: ignore blocks longer than this (0: no limit)")
 		userOnly    = fs.Bool("user-only", false, "user-space stacks only")
 		kernelOnly  = fs.Bool("kernel-only", false, "kernel stacks only")
 		includeIdle = fs.Bool("include-idle", false, "include the idle task (tid 0)")
-		stackStore  = fs.Uint("stack-storage", uint(def.StackStorage), "stack table entries (~1KB kernel memory each); raise it if stacks are lost to collisions")
+		fault       = fs.String("fault", def.Fault, "pagefault: all|major|minor")
+		period      = fs.Uint64("period", def.Period, "pagefault: record one stack every N faults")
+		stackStore  = fs.Uint("stack-storage", uint(def.StackStorage), "stack table entries (~1KB kernel memory each); the aggregation map gets 4x as many keys. Raise it if events are lost")
 	)
 	out.register(fs, "")
 	fs.Usage = func() {
@@ -231,6 +233,7 @@ func runRecord(args []string) error {
 	opts := def
 	opts.PID, opts.TID = uint32(*pid), uint32(*tid)
 	opts.Frequency = *freq
+	opts.Fault, opts.Period = *fault, *period
 	opts.MinBlock, opts.MaxBlock = *minBlock, *maxBlock
 	opts.UserStacks, opts.KernelStacks = !*kernelOnly, !*userOnly
 	opts.IncludeIdle = *includeIdle
@@ -283,8 +286,13 @@ func runRecord(args []string) error {
 		}
 		sort.Strings(reasons)
 		fmt.Fprintf(os.Stderr, "Warning: %d events lost (%s)\n", p.Lost, strings.Join(reasons, ", "))
-		if _, ok := p.Meta["lost.stack_collision"]; ok {
-			fmt.Fprintf(os.Stderr, "  Stack collisions drop stacks, not time; try --stack-storage %d\n", 4*opts.StackStorage)
+		_, collision := p.Meta["lost.stack_collision"]
+		_, full := p.Meta["lost.counts_full"]
+		switch {
+		case full:
+			fmt.Fprintf(os.Stderr, "  The aggregation map filled up and samples were dropped; try --stack-storage %d\n", 4*opts.StackStorage)
+		case collision:
+			fmt.Fprintf(os.Stderr, "  Collisions dropped some stacks but kept their weight; try --stack-storage %d\n", 4*opts.StackStorage)
 		}
 	}
 	return nil

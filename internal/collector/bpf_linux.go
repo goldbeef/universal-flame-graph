@@ -21,6 +21,9 @@ import (
 
 const maxStackDepth = 127 // 与 bpf/common.h 的 MAX_STACK_DEPTH 一致
 
+// countsPerStack 是聚合 map 容量与栈表容量之比。
+const countsPerStack = 4
+
 // stackKey 与 bpf/common.h 中的 struct stack_key 布局一致。
 type stackKey struct {
 	TGID        uint32
@@ -30,12 +33,16 @@ type stackKey struct {
 	Comm        [16]byte
 }
 
-func (k *stackKey) comm() string {
-	n := 0
-	for n < len(k.Comm) && k.Comm[n] != 0 {
-		n++
+func (k *stackKey) comm() string { return cString(k.Comm[:]) }
+
+// cString 截取到第一个 NUL 为止。
+func cString(b []byte) string {
+	for i, c := range b {
+		if c == 0 {
+			return string(b[:i])
+		}
 	}
-	return string(k.Comm[:n])
+	return string(b)
 }
 
 // bpfSession 持有一次采集用到的 BPF 对象、挂载点和读取时的缓存。
@@ -72,8 +79,14 @@ func schedVars(o Options) map[string]any {
 
 // load 写入 .rodata 参数、调整栈表容量并加载 BPF 对象。
 func load(spec *ebpf.CollectionSpec, vars map[string]any, o Options) (*bpfSession, error) {
-	if ms, ok := spec.Maps["stacks"]; ok && o.StackStorage > 0 {
-		ms.MaxEntries = o.StackStorage
+	if o.StackStorage > 0 {
+		if ms, ok := spec.Maps["stacks"]; ok {
+			ms.MaxEntries = o.StackStorage
+		}
+		// 聚合 map 的 key 引用栈 id，不同的 key 通常多于不同的栈（同一栈对应多个线程或唤醒者）。
+		if ms, ok := spec.Maps["counts"]; ok {
+			ms.MaxEntries = countsPerStack * o.StackStorage
+		}
 	}
 	// 5.11 以前的内核用 RLIMIT_MEMLOCK 计算 BPF 内存，新内核上这是空操作。
 	if err := rlimit.RemoveMemlock(); err != nil {
@@ -253,10 +266,11 @@ func (s *bpfSession) frames(sym symbolize.Symbolizer, k *stackKey) []profile.Fra
 	for i := len(user) - 1; i >= 0; i-- {
 		out = append(out, sym.User(k.TGID, user[i]))
 	}
+	start := len(out)
 	for i := len(kern) - 1; i >= 0; i-- {
 		out = append(out, sym.Kernel(kern[i]))
 	}
-	return out
+	return append(out[:start], trimTracingLeaf(out[start:])...)
 }
 
 // stackCounts 读取以 stack_key 为键的 counts map，value 乘以 scale。

@@ -133,3 +133,182 @@ func TestOffCPUStateFilter(t *testing.T) {
 		t.Errorf("state D filter still recorded %s of nanosleep", time.Duration(got))
 	}
 }
+
+//go:noinline
+func touchPages(n int) error {
+	const page = 4096
+	mem, err := unix.Mmap(-1, 0, n*page, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANON)
+	if err != nil {
+		return err
+	}
+	for i := 0; i < n; i++ {
+		mem[i*page] = 1 // 每页首次写入触发一次 minor fault
+	}
+	return unix.Munmap(mem)
+}
+
+func TestPageFault(t *testing.T) {
+	requireRoot(t)
+	const pages = 5000
+	for _, tc := range []struct {
+		fault   string
+		minWant uint64
+		maxWant uint64
+	}{
+		{"all", pages * 9 / 10, pages * 2},
+		{"minor", pages * 9 / 10, pages * 2},
+		{"major", 0, pages / 100}, // 匿名内存只产生 minor fault
+	} {
+		t.Run(tc.fault, func(t *testing.T) {
+			opts := DefaultOptions()
+			opts.PID = uint32(os.Getpid())
+			opts.Fault = tc.fault
+			errc := make(chan error)
+			go func() {
+				runtime.LockOSThread()
+				defer runtime.UnlockOSThread()
+				time.Sleep(200 * time.Millisecond) // 等待探针挂好
+				errc <- touchPages(pages)
+			}()
+			p := record(t, &pageFault{}, opts, 800*time.Millisecond)
+			if err := <-errc; err != nil {
+				t.Fatal(err)
+			}
+			got := weightOf(p, "collector.touchPages", profile.KindUser)
+			t.Logf("%s: total %d faults, touchPages %d, lost %d", tc.fault, p.Total(), got, p.Lost)
+			if got < tc.minWant || got > tc.maxWant {
+				t.Errorf("touchPages faults = %d, want [%d, %d]", got, tc.minWant, tc.maxWant)
+			}
+		})
+	}
+}
+
+func TestPageFaultPeriod(t *testing.T) {
+	requireRoot(t)
+	const pages = 5000
+	opts := DefaultOptions()
+	opts.PID = uint32(os.Getpid())
+	opts.Period = 10
+	errc := make(chan error)
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		time.Sleep(200 * time.Millisecond)
+		errc <- touchPages(pages)
+	}()
+	p := record(t, &pageFault{}, opts, 800*time.Millisecond)
+	if err := <-errc; err != nil {
+		t.Fatal(err)
+	}
+	got := weightOf(p, "collector.touchPages", profile.KindUser)
+	t.Logf("period 10: touchPages %d faults (scaled)", got)
+	if got < pages*8/10 || got > pages*2 {
+		t.Errorf("scaled faults = %d, want about %d", got, pages)
+	}
+}
+
+// pipePingPong 让 reader 线程在阻塞管道上反复等待，writer 线程每隔 gap 写一个字节唤醒它。
+func pipePingPong(t *testing.T, rounds int, gap time.Duration) {
+	t.Helper()
+	var fds [2]int
+	if err := unix.Pipe2(fds[:], unix.O_CLOEXEC); err != nil { // 阻塞模式
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go pipeReader(fds[0], rounds, done)
+	go func() {
+		time.Sleep(300 * time.Millisecond) // 等待探针挂好再开始唤醒
+		pipeWriter(fds[1], rounds, gap)
+	}()
+	t.Cleanup(func() {
+		<-done
+		unix.Close(fds[0])
+		unix.Close(fds[1])
+	})
+}
+
+//go:noinline
+func pipeReader(fd, rounds int, done chan struct{}) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	buf := make([]byte, 1)
+	for i := 0; i < rounds; i++ {
+		unix.Read(fd, buf)
+	}
+	close(done)
+}
+
+//go:noinline
+func pipeWriter(fd, rounds int, gap time.Duration) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	for i := 0; i < rounds; i++ {
+		time.Sleep(gap)
+		unix.Write(fd, []byte{1})
+	}
+}
+
+func TestWakeup(t *testing.T) {
+	requireRoot(t)
+	opts := DefaultOptions()
+	opts.PID = uint32(os.Getpid()) // 过滤作用于被唤醒者：本进程
+	pipePingPong(t, 10, 50*time.Millisecond)
+	p := record(t, &wakeUp{}, opts, 1500*time.Millisecond)
+
+	user := weightOf(p, "collector.pipeWriter", profile.KindUser)
+	kern := weightOf(p, "pipe_write", profile.KindKernel)
+	t.Logf("total %s, waker pipeWriter %s, kernel pipe_write %s, lost %d",
+		p.Unit.Format(p.Total()), time.Duration(user), time.Duration(kern), p.Lost)
+	// reader 每轮阻塞约 50ms，10 轮；第一轮还包含 300ms 的启动等待。
+	if user < uint64(400*time.Millisecond) {
+		t.Errorf("waker pipeWriter weight %s, want >= 400ms", time.Duration(user))
+	}
+	if kern < uint64(400*time.Millisecond) {
+		t.Errorf("kernel pipe_write weight %s, want >= 400ms", time.Duration(kern))
+	}
+	for _, s := range p.Samples {
+		if s.Stack[0].Kind != profile.KindProcess || s.Stack[1].Kind != profile.KindProcess {
+			t.Fatalf("stack should start with wakee comm then waker comm: %+v", s.Stack[:2])
+		}
+	}
+}
+
+func TestOffWake(t *testing.T) {
+	requireRoot(t)
+	opts := DefaultOptions()
+	opts.PID = uint32(os.Getpid())
+	pipePingPong(t, 10, 50*time.Millisecond)
+	p := record(t, &offWake{}, opts, 1500*time.Millisecond)
+
+	var paired uint64
+	for _, s := range p.Samples {
+		sep := -1
+		for i, f := range s.Stack {
+			if f.Kind == profile.KindSeparator {
+				sep = i
+				break
+			}
+		}
+		if sep < 0 {
+			t.Fatalf("offwake stack without separator: %+v", s.Stack)
+		}
+		var reader, writer bool
+		for i, f := range s.Stack {
+			switch {
+			case i < sep && f.Role != profile.RolePrimary, i > sep && f.Role != profile.RoleWaker:
+				t.Fatalf("frame %d %q has wrong role %d (separator at %d)", i, f.Name, f.Role, sep)
+			case i < sep && strings.Contains(f.Name, "collector.pipeReader"):
+				reader = true
+			case i > sep && strings.Contains(f.Name, "collector.pipeWriter"):
+				writer = true
+			}
+		}
+		if reader && writer {
+			paired += s.Value
+		}
+	}
+	t.Logf("total %s, pipeReader -- pipeWriter %s, lost %d", p.Unit.Format(p.Total()), time.Duration(paired), p.Lost)
+	if paired < uint64(400*time.Millisecond) {
+		t.Errorf("reader/writer pair weight %s, want >= 400ms", time.Duration(paired))
+	}
+}

@@ -32,9 +32,12 @@ type Options struct {
 	UserStacks   bool
 	KernelStacks bool
 	IncludeIdle  bool   // 是否包含 idle（tid 0）
-	StackStorage uint32 // 栈表容量（条目数，每条约 1KB 内核内存）；越大哈希冲突越少
+	StackStorage uint32 // 栈表容量（条目数，每条约 1KB 内核内存），聚合 map 容量为其 4 倍；越大冲突与丢失越少
 
 	Frequency uint64 // oncpu：采样频率（Hz）
+
+	Fault  string // pagefault：all | major | minor
+	Period uint64 // pagefault：每 N 次缺页记录一次
 
 	StateMask uint32        // offcpu 等：StateR|StateS|StateD 的组合
 	MinBlock  time.Duration // offcpu 等：短于此的阻塞不计
@@ -48,6 +51,8 @@ func DefaultOptions() Options {
 		KernelStacks: true,
 		StackStorage: 16384,
 		Frequency:    99,
+		Fault:        "all",
+		Period:       1,
 		StateMask:    StateAll,
 		MinBlock:     time.Microsecond,
 	}

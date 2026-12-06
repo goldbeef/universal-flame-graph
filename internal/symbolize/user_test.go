@@ -111,3 +111,36 @@ func TestResolveSpecialAndMissing(t *testing.T) {
 		t.Errorf("missing pid = %+v", got)
 	}
 }
+
+// TestAliasChoice 用 glibc 中真实存在的别名组合验证显示名的选择，并且与符号读入顺序无关。
+func TestAliasChoice(t *testing.T) {
+	g, w, l := elf.STB_GLOBAL, elf.STB_WEAK, elf.STB_LOCAL
+	cases := []struct {
+		want  string
+		alias []usym
+	}{
+		{"read", []usym{{name: "__libc_read", bind: g}, {name: "read", bind: w}, {name: "__read", bind: w}, {name: "__GI___libc_read", bind: l}}},
+		{"pthread_mutex_lock", []usym{{name: "__pthread_mutex_lock", bind: g}, {name: "pthread_mutex_lock", bind: g}, {name: "__GI___pthread_mutex_lock", bind: l}}},
+		{"__pthread_mutex_unlock_usercnt", []usym{{name: "__GI___pthread_mutex_unlock_usercnt", bind: l}, {name: "__pthread_mutex_unlock_usercnt", bind: g}}},
+		{"__lll_lock_wake", []usym{{name: "__GI___lll_lock_wake", bind: l}, {name: "__lll_lock_wake", bind: g}}},
+		{"local_fn", []usym{{name: "local_fn", bind: l}, {name: "__local_fn", bind: g}}},
+		{"_ZN3FooC1Ev", []usym{{name: "_ZN3FooC2Ev", bind: w}, {name: "_ZN3FooC1Ev", bind: w}}}, // 构造函数 C1/C2 同址：按字典序
+		{"sized", []usym{{name: "a", bind: g}, {name: "sized", bind: l, size: 8}}},              // 有大小者优先
+	}
+	for _, c := range cases {
+		for i := range c.alias {
+			c.alias[i].addr = 0x1000
+			if c.alias[i].size == 0 && c.want != "sized" {
+				c.alias[i].size = 16
+			}
+		}
+		// 每一种读入顺序（轮转）都应选出同一个名字。
+		for r := range c.alias {
+			ef := &elfFile{syms: append(append([]usym(nil), c.alias[r:]...), c.alias[:r]...)}
+			ef.finish()
+			if len(ef.syms) != 1 || ef.syms[0].name != c.want {
+				t.Errorf("rotation %d of %v: got %+v, want %s", r, c.alias, ef.syms, c.want)
+			}
+		}
+	}
+}

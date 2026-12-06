@@ -340,6 +340,7 @@ type Symbolizer interface {
 | 内核 | 解析 `/proc/kallsyms`，排序后二分查找；包括模块符号 `[mod]` |
 | 用户 ELF | 读 `/proc/<pid>/maps` 找到映射；通过 `/proc/<pid>/root/<path>` 打开 ELF，这样容器内的二进制也能读到；file offset 经 PT_LOAD 换算成 vaddr；在 `.symtab` 和 `.dynsym` 中二分查找；按 build-id 缓存 |
 | 调试信息 | 文件没有 `.symtab`（被 strip）时查找单独的调试文件并合并其 `.symtab`，规则与 GDB 一致：先按 build-id 找 `<debug-dir>/.build-id/xx/yyyy.debug`（校验文件内 build-id），再按 `.gnu_debuglink` 找 `<二进制目录>/<名字>`、`<二进制目录>/.debug/<名字>`、`<debug-dir>/<二进制目录>/<名字>`（校验 CRC32）。每个路径先在 `/proc/<pid>/root` 下找，再在宿主机上找。`debug-dir` 默认 `/usr/lib/debug`，可用 `--debug-dir` 修改。Ubuntu 上装 `libc6-dbg` 等 `*-dbg`/`*-dbgsym` 包即可还原 libc 内部函数名 |
+| 同址别名 | 同一地址常有多个名字（glibc 的 `read` / `__libc_read` / `__GI___libc_read`），按固定规则选一个，结果与符号读入顺序无关：有大小的优先 → 排除 glibc 内部别名 `__GI_`/`__EI_` → 开头下划线少的优先 → GLOBAL > WEAK > LOCAL → 名字短的优先 → 字典序。下划线规则先于绑定规则，因此显示 `read` 而非 `__libc_read`（perf 先比绑定，常显示后者） |
 | JIT | 读取 `/tmp/perf-<pid>.map`（Java 的 perf-map-agent、Node 的 `--perf-basic-prof`、.NET 等） |
 | C++/Rust | demangle（v1 可选，依赖 `github.com/ianlancetaylor/demangle`） |
 | 失败 | 输出 `[unknown]` 或 `module+0xoff` |

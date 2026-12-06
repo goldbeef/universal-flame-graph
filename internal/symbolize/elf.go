@@ -3,12 +3,14 @@ package symbolize
 import (
 	"debug/elf"
 	"sort"
+	"strings"
 )
 
 // usym 是 ELF 中的一个函数符号。
 type usym struct {
 	addr, size uint64
 	name       string
+	bind       elf.SymBind
 }
 
 // elfFile 是一个已加载的 ELF 文件的符号表与可加载段。
@@ -56,7 +58,7 @@ func (ef *elfFile) add(syms []elf.Symbol) {
 		if (t != elf.STT_FUNC && t != sttGNUIFunc) || s.Value == 0 || s.Section == elf.SHN_UNDEF || s.Name == "" {
 			continue
 		}
-		ef.syms = append(ef.syms, usym{addr: s.Value, size: s.Size, name: s.Name})
+		ef.syms = append(ef.syms, usym{addr: s.Value, size: s.Size, name: s.Name, bind: elf.ST_BIND(s.Info)})
 	}
 }
 
@@ -78,13 +80,14 @@ func (ef *elfFile) mergeDebug(p string) bool {
 	return true
 }
 
-// finish 排序并去重：同一地址的多个别名只保留一个（优先保留带大小的）。
+// finish 按地址排序，同一地址的多个别名只保留一个（见 betterAlias）。
 func (ef *elfFile) finish() {
-	sort.SliceStable(ef.syms, func(i, j int) bool {
-		if ef.syms[i].addr != ef.syms[j].addr {
-			return ef.syms[i].addr < ef.syms[j].addr
+	sort.Slice(ef.syms, func(i, j int) bool {
+		a, b := &ef.syms[i], &ef.syms[j]
+		if a.addr != b.addr {
+			return a.addr < b.addr
 		}
-		return ef.syms[i].size > ef.syms[j].size
+		return betterAlias(a, b)
 	})
 	out := ef.syms[:0]
 	for i, s := range ef.syms {
@@ -94,6 +97,61 @@ func (ef *elfFile) finish() {
 		out = append(out, s)
 	}
 	ef.syms = out
+}
+
+// internalAliasPrefixes 是 glibc 供库内部调用的局部别名前缀（__GI_ = glibc internal，
+// __EI_ = exported internal）。带这些前缀的符号一定还有一个正式名字。
+var internalAliasPrefixes = []string{"__GI_", "__EI_"}
+
+func isInternalAlias(name string) bool {
+	for _, p := range internalAliasPrefixes {
+		if strings.HasPrefix(name, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func bindRank(b elf.SymBind) int {
+	switch b {
+	case elf.STB_GLOBAL:
+		return 0
+	case elf.STB_WEAK:
+		return 1
+	}
+	return 2
+}
+
+// betterAlias 判断同一地址上 a 是否比 b 更适合作为显示名：优先显示用户在代码里会写、会搜索的名字。
+// 依次比较：
+//  1. 有大小的优先（关系到地址查找的准确性）；
+//  2. 不是 glibc 内部别名（__GI_ / __EI_）的优先；
+//  3. 开头下划线少的优先：read 优于 __libc_read，pthread_mutex_lock 优于 __pthread_mutex_lock；
+//  4. 绑定 GLOBAL > WEAK > LOCAL；
+//  5. 名字短的优先，最后按字典序，保证结果与读入顺序无关。
+//
+// 第 3 条先于第 4 条：glibc 的 read 是 WEAK、__libc_read 是 GLOBAL，用户认得的是前者。
+func betterAlias(a, b *usym) bool {
+	if (a.size > 0) != (b.size > 0) {
+		return a.size > 0
+	}
+	if ia, ib := isInternalAlias(a.name), isInternalAlias(b.name); ia != ib {
+		return !ia
+	}
+	if ua, ub := leadingUnderscores(a.name), leadingUnderscores(b.name); ua != ub {
+		return ua < ub
+	}
+	if ra, rb := bindRank(a.bind), bindRank(b.bind); ra != rb {
+		return ra < rb
+	}
+	if len(a.name) != len(b.name) {
+		return len(a.name) < len(b.name)
+	}
+	return a.name < b.name
+}
+
+func leadingUnderscores(name string) int {
+	return len(name) - len(strings.TrimLeft(name, "_"))
 }
 
 // fileOffsetToAddr 把文件偏移换算为 ELF 中的虚拟地址（符号表使用的地址）。

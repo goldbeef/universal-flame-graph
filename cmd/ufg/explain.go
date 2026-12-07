@@ -22,7 +22,7 @@ func isSVG(data []byte) bool {
 	return bytes.HasPrefix(head, []byte("<?xml")) || bytes.HasPrefix(head, []byte("<svg"))
 }
 
-// runExplain 实现 ufg explain [flags] FILE.folded：把火焰图压缩成摘要，交给大模型解读。
+// runExplain 实现 ufg explain [flags] FILE（folded，或 ufg 生成的 SVG；- 为标准输入）：把火焰图压缩成摘要，交给大模型解读。
 func runExplain(args []string) error {
 	fs := flag.NewFlagSet("explain", flag.ContinueOnError)
 	typ := fs.String("type", "", "flame graph type of the input: "+strings.Join(profile.TypeNames(), "|")+" (tells the model what the values mean)")

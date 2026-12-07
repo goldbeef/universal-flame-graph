@@ -821,7 +821,7 @@ ufg probe ls user TARGET [GLOB] [-p PID]
 ufg probe ls usdt TARGET [GLOB] [-p PID]          # USDT 探针，按 PROVIDER:NAME 匹配；位置数与信号量写到 stderr
 ufg plan --llm cloud [--pid N] [--llm-model M] [--show-prompt] [-o plan.yaml] [--run [--yes]] "<描述>" [record 参数...]
                                                  # M7：配方不命中时交给大模型（OpenAI）
-ufg explain [--type T] [-q 问题] out.folded     # 让模型解读火焰图（摘要经脱敏）
+ufg explain [--type T] [-q 问题] out.folded|out.svg  # 让模型解读火焰图（摘要经脱敏）
 ```
 
 示例：

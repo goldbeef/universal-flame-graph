@@ -41,7 +41,7 @@ Usage:
   ufg probe ls user TARGET [GLOB] [-p PID]  列出可执行文件或库中的函数
   ufg probe ls usdt TARGET [GLOB] [-p PID]  列出可执行文件或库中的 USDT 探针
   ufg render [flags] [input.folded]     把 folded 文件渲染为火焰图（跨平台）
-  ufg explain [flags] FILE.folded       让大模型解读火焰图（摘要经脱敏后发给 OPENAI_BASE_URL 的模型）
+  ufg explain [flags] FILE.folded|.svg  让大模型解读火焰图（folded 或 ufg 生成的 SVG；摘要经脱敏后发给 OPENAI_BASE_URL 的模型）
   ufg diff [flags] BEFORE AFTER         差分火焰图：比较两份 folded，红色变多、蓝色变少（跨平台）
   ufg version
 

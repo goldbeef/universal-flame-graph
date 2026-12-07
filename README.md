@@ -10,6 +10,8 @@
 | `offwake` | 在等什么 + 被谁解除等待（两段栈拼在一起） | 阻塞时长 |
 | `pagefault` | 哪条代码路径在触碰新内存 / 导致内存增长 | 缺页次数 |
 
+此外还可以把任意 kprobe、uprobe、tracepoint 关联到栈，按次数、耗时、参数、返回值或 tracepoint 字段生成火焰图，见[自定义探针](#自定义探针)。
+
 输出是可交互的 SVG（点击缩放、`Ctrl-F` 搜索），也可以输出 folded 文本，与 `flamegraph.pl`、BCC、perf 的格式互通。
 
 ![On-CPU 火焰图](docs/images/oncpu.svg)
@@ -75,6 +77,57 @@ ufg list                                                  # 列出内置类型
 | `--inverted`、`--width`、`--title`、`--palette` | 渲染选项（`--inverted` 为根在上方的 icicle 图） |
 
 完整列表见 `ufg record -h` / `ufg render -h`。
+
+## 自定义探针
+
+内置的五种图之外，可以把任意事件关联到栈。临时排查用一行式：
+
+```bash
+sudo ufg record 'uprobe:libc:malloc' --value arg1 --unit bytes -p 1234 -o malloc.svg   # 谁在申请内存，按字节数
+sudo ufg record kprobe:vfs_fsync_range --value latency --min 1ms -o fsync.svg            # 哪条路径的 fsync 慢
+sudo ufg record tracepoint:tcp:tcp_retransmit_skb -o retrans.svg                         # 谁在触发 TCP 重传
+sudo ufg record tracepoint:syscalls:sys_enter_write --value field:count -p 1234 -o w.svg # 按写入字节数
+```
+
+| `--value` | 含义 | 探针 |
+|---|---|---|
+| `count`（默认） | 事件次数 | 全部 |
+| `latency` | 入口到返回的耗时，栈在入口抓取；kprobe/uprobe 省略 `--exit` 时自动配对返回探针 | 入口 + 出口 |
+| `argN` | 第 N 个参数（1–6） | kprobe / uprobe |
+| `retval` | 返回值（负值不计入） | kretprobe / uretprobe |
+| `field:NAME` | tracepoint 字段 | tracepoint |
+
+探针点的写法：`kprobe:FUNC`、`kretprobe:FUNC`、`uprobe:PATH:SYM`、`uretprobe:PATH:SYM`、`tracepoint:CAT:NAME`。uprobe 的 PATH 可以是绝对路径、库名（如 `libc`，配合 `-p` 时在该进程的映射中找）或 `pid:N`（该进程的主程序）。
+
+多个探针、复用的配置写成 YAML，每个探针在图中有自己的根 `[probe:<名字>]`：
+
+```yaml
+apiVersion: ufg/v1
+name: fsync-latency
+probes:
+  - name: fsync
+    entry: kprobe:vfs_fsync_range
+    exit:  kretprobe:vfs_fsync_range
+value: { mode: latency }      # count | latency | arg | retval | field
+stack: user+kernel            # user | kernel | user+kernel
+filter: { pid: 0, comm: "", min: 1ms }
+sampling: { every: 1 }        # count 模式下每 N 次记录一次
+```
+
+```bash
+sudo ufg record -f fsync.yaml -d 30s -o fsync.svg
+```
+
+采集前，ufg 会先检查探针点是否存在、能否挂载（拼错时给出相近的名字），再用 1 秒测出事件频率、估算开销，过高时建议 `--every N`（`--precheck 0` 跳过）。查找可用的探针点：
+
+```bash
+ufg probe ls kernel 'vfs_fsync*'            # kprobe:vfs_fsync, kprobe:vfs_fsync_range
+ufg probe ls tracepoint 'block:*'
+ufg probe ls user libc 'mallo*'             # uprobe:/lib/aarch64-linux-gnu/libc.so.6:malloc …
+ufg render --unit ns -o fsync.svg fsync.folded   # 重新渲染时用 --unit 指定单位
+```
+
+完整格式见 [DESIGN.md §9](DESIGN.md)。
 
 ## 怎么读图
 
@@ -155,7 +208,8 @@ set sudo_password "<sudo 密码>"    # 可选，不设置时要求免密 sudo
 ```
 cmd/ufg/              命令行
 bpf/                  BPF 程序（CO-RE），生成物位于 internal/collector/*_bpfel.*
-internal/collector/   加载 BPF、读取 map、组装栈
+internal/collector/   加载 BPF、读取 map、组装栈；probe 采集器与预探测
+internal/spec/        ProbeSpec：解析、校验、运行环境检查、探针列表
 internal/symbolize/   内核 / ELF / 调试文件 / JIT 符号化，demangle
 internal/profile/     统一数据模型与 folded 读写
 internal/render/      SVG 渲染与配色
@@ -165,4 +219,4 @@ DESIGN.md             设计文档：架构、数据模型、验证结果、路�
 
 ## 状态
 
-M1–M4 已完成：五种火焰图、用户态符号化（含调试文件、JIT、demangle）、栈正确性验证。下一步是自定义探针（ProbeSpec）与配方库，见 [DESIGN.md §11](DESIGN.md)。
+M1–M5 已完成：五种火焰图、用户态符号化（含调试文件、JIT、demangle）、栈正确性验证、自定义探针（ProbeSpec）。下一步是配方库：用一句描述命中常见场景（TCP 重传、块设备延迟等），见 [DESIGN.md §11](DESIGN.md)。

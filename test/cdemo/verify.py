@@ -536,13 +536,63 @@ def verify_jit(out, secs):
     check(1.6 <= ratio <= 2.5, "jit_spin_a/jit_spin_b = %.2f (want about 2)" % ratio)
 
 
+MALLOC = ("malloc", "__libc_malloc")
+
+
+def probe_samples(out, name, probe):
+    """name.folded 中以 [probe:<probe>];probe_demo 开头的样本，去掉这两层根帧。"""
+    return [(fr[2:], v) for fr, v in load(os.path.join(out, name + ".folded"))
+            if root_ok(fr, ["[probe:%s]" % probe, "probe_demo"])]
+
+
+def chain_weights(samples, chains, leaf_alts=None):
+    """按调用链汇总权重：返回 {键: 权重}、总权重和第一个不匹配的样本。
+    leaf_alts：叶子的可选名字（如 malloc 的别名），链的最后一项用其中任意一个都算。"""
+    weights = {k: 0 for k in chains}
+    bad = None
+    for fr, v in samples:
+        for k, chain in chains.items():
+            alts = [chain[:-1] + [leaf] for leaf in (leaf_alts or [chain[-1]])]
+            if any(segment_ok(fr, c, None)[0] for c in alts):
+                weights[k] += v
+                break
+        else:
+            bad = bad or ";".join(f.name for f in fr)
+    return weights, sum(v for _, v in samples), bad
+
+
+def verify_probe(out, secs):
+    print("[custom probes] probe_demo: uprobe count / arg (one-line) and uprobe+uretprobe latency (YAML spec)")
+    chains = {"big": ["main", "alloc_round", "alloc_big", "malloc"],
+              "small": ["main", "alloc_round", "alloc_small", "malloc"]}
+    for name, unit, want in (("probe-malloc-count", "calls", 0.25), ("probe-malloc-bytes", "bytes", 4.0)):
+        w, total, bad = chain_weights(probe_samples(out, name, "malloc"), chains, MALLOC)
+        check(total > 0 and w["big"] + w["small"] == total,
+              "%s: %d/%d %s have the chain main -> alloc_round -> alloc_{big,small} -> malloc%s"
+              % (name, w["big"] + w["small"], total, unit, "" if bad is None else " (first bad: %s)" % bad))
+        ratio = w["big"] / max(w["small"], 1)
+        check(abs(ratio - want) / want < 0.05, "%s: alloc_big/alloc_small = %.3f (want %.2f)" % (name, ratio, want))
+
+    w = {}
+    for probe, fn in (("slow", "slow_op"), ("fast", "fast_op")):
+        samples = probe_samples(out, "probe-latency", probe)
+        got, total, bad = chain_weights(samples, {probe: ["main", "op_round", fn]})
+        w[probe] = got[probe]
+        check(total > 0 and got[probe] == total, "probe %s: %.3fs/%.3fs of latency has the chain main -> op_round -> %s%s"
+              % (probe, got[probe] / 1e9, total / 1e9, fn, "" if bad is None else " (first bad: %s)" % bad))
+    ratio = w["slow"] / max(w["fast"], 1)
+    check(1.8 <= ratio <= 2.2, "latency slow_op/fast_op = %.2f (want about 2: 20ms vs 2 x 5ms)" % ratio)
+    busy = (w["slow"] + w["fast"]) / 1e9
+    check(0.6 * secs <= busy <= secs, "slow_op + fast_op latency %.2fs of a %ds recording (want most of it)" % (busy, secs))
+
+
 def main():
     out, secs = sys.argv[1], int(sys.argv[2])
     for fn in (verify_oncpu, verify_offcpu, verify_wakeup, verify_offwake,
                verify_wakepair_wakeup, verify_wakepair_offwake,
                verify_pagefault_minor, verify_pagefault_major,
                verify_mutex_wakeup, verify_mutex_offwake, verify_debuginfo, verify_leaf, verify_comm_modes,
-               verify_cpp, verify_jit):
+               verify_cpp, verify_jit, verify_probe):
         try:
             fn(out, secs)
         except FileNotFoundError as e:

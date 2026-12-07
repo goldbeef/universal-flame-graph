@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path"
 	"sort"
 	"strings"
 	"syscall"
@@ -17,6 +18,7 @@ import (
 	"ufg/internal/collector"
 	"ufg/internal/profile"
 	"ufg/internal/render"
+	"ufg/internal/spec"
 	"ufg/internal/symbolize"
 )
 
@@ -27,6 +29,10 @@ const usage = `ufg — universal flame graph generator
 Usage:
   ufg list                              列出内置火焰图类型
   ufg record <type> [flags]             采集并渲染（Linux，需要 root 或 CAP_BPF+CAP_PERFMON）
+  ufg record -f spec.yaml [flags]       按 ProbeSpec 采集自定义探针
+  ufg record <probe> [--value V] [flags]  一行式自定义探针，例如 'uprobe:libc:malloc' --value arg1
+  ufg probe ls kernel|tracepoint [GLOB]   列出可用的内核函数 / tracepoint
+  ufg probe ls user TARGET [GLOB] [-p PID]  列出可执行文件或库中的函数
   ufg render [flags] [input.folded]     把 folded 文件渲染为火焰图（跨平台）
   ufg version
 
@@ -46,6 +52,8 @@ func main() {
 		err = runRender(args)
 	case "record":
 		err = runRecord(args)
+	case "probe":
+		err = runProbe(args)
 	case "version", "--version":
 		fmt.Println("ufg", version)
 	case "help", "-h", "--help":
@@ -133,6 +141,7 @@ func runRender(args []string) error {
 	input := fs.String("i", "-", "input folded file (- for stdin)")
 	typ := fs.String("type", "", "flame graph type, sets title/unit/palette: "+strings.Join(profile.TypeNames(), "|"))
 	freq := fs.Uint64("freq", 0, "sampling frequency in Hz of a sample-count profile (e.g. 99), to also show estimated CPU time")
+	unit := fs.String("unit", "", "unit of the values, e.g. ns or bytes (default: from --type, else samples); for custom-probe graphs")
 	out.register(fs, "-")
 	fs.Usage = func() {
 		fmt.Fprintln(fs.Output(), "Usage: ufg render [flags] [input.folded]")
@@ -170,6 +179,12 @@ func runRender(args []string) error {
 	if err != nil {
 		return err
 	}
+	if *unit != "" {
+		if strings.ContainsAny(*unit, " \t;") {
+			return fmt.Errorf("--unit %q must be a single word", *unit)
+		}
+		p.Unit = profile.Unit(*unit)
+	}
 	if *freq > 0 {
 		if p.Unit != profile.UnitSamples {
 			return fmt.Errorf("--freq applies to sample-count profiles, not %s", p.Unit)
@@ -200,10 +215,22 @@ func runRecord(args []string) error {
 		comm        = fs.String("comm", def.Comm, "names at the root of each stack: both (process, then thread when it differs), process, or thread")
 		demangle    = fs.String("demangle", symbolize.DemangleShort, "C++/Rust symbols: short (no parameters or clone suffixes), full, or none")
 		debugDirs   = fs.String("debug-dir", strings.Join(symbolize.DefaultDebugDirs, ","), "comma-separated roots searched for separate debug files of stripped binaries (by build-id and .gnu_debuglink)")
+
+		specFile   = fs.String("f", "", "custom probes: run this ProbeSpec (YAML)")
+		probeValue = fs.String("value", "", "one-line probe: count (default), latency, argN, retval or field:NAME")
+		probeExit  = fs.String("exit", "", "one-line probe: exit probe for --value latency (default: the matching kretprobe/uretprobe)")
+		probeName  = fs.String("name", "", "one-line probe: name shown at the root (default: the symbol)")
+		probeMin   = fs.String("min", "", "custom probes: ignore values below this (a duration for latency, else an integer)")
+		probeMax   = fs.String("max", "", "custom probes: ignore values above this")
+		probeEvery = fs.Uint("every", 0, "custom probes, count mode: record one event in N")
+		probeUnit  = fs.String("unit", "", "custom probes: unit of the values, e.g. bytes")
+		precheck   = fs.Duration("precheck", time.Second, "custom probes: first attach for this long without stacks to measure event rates and estimate overhead (0: skip)")
 	)
 	out.register(fs, "")
 	fs.Usage = func() {
 		fmt.Fprintf(fs.Output(), "Usage: ufg record <%s> [flags]\n", strings.Join(profile.TypeNames(), "|"))
+		fmt.Fprintln(fs.Output(), "       ufg record -f spec.yaml [flags]")
+		fmt.Fprintln(fs.Output(), "       ufg record <kprobe:FUNC|kretprobe:FUNC|uprobe:PATH:SYM|uretprobe:PATH:SYM|tracepoint:CAT:NAME> [--value V] [flags]")
 		fs.PrintDefaults()
 	}
 
@@ -223,15 +250,60 @@ func runRecord(args []string) error {
 		}
 		rest = fs.Args()
 	}
-	if typ == "" {
-		fs.Usage()
-		return errors.New("missing flame graph type")
-	}
 	if len(rest) > 0 {
 		return fmt.Errorf("unexpected arguments: %s", strings.Join(rest, " "))
 	}
 	if *userOnly && *kernelOnly {
 		return errors.New("--user-only and --kernel-only are mutually exclusive")
+	}
+
+	// 自定义探针：-f spec.yaml，或类型位置上写的是探针点（含冒号）。
+	var ps *spec.ProbeSpec
+	switch {
+	case *specFile != "" && typ != "":
+		return fmt.Errorf("give either -f or a type/probe, not both (got %q)", typ)
+	case *specFile != "":
+		var err error
+		if ps, err = spec.Load(*specFile); err != nil {
+			return err
+		}
+		if *probeValue != "" || *probeExit != "" || *probeName != "" {
+			return errors.New("--value, --exit and --name are for one-line probes; with -f, set them in the spec")
+		}
+	case strings.Contains(typ, ":"):
+		var err error
+		if ps, err = spec.FromOneLiner(spec.OneLiner{Entry: typ, Exit: *probeExit, Value: *probeValue, Name: *probeName}); err != nil {
+			return err
+		}
+	case typ == "":
+		fs.Usage()
+		return errors.New("missing flame graph type, -f spec.yaml, or a probe")
+	default:
+		if *probeValue != "" || *probeExit != "" || *probeName != "" || *probeMin != "" || *probeMax != "" || *probeEvery != 0 || *probeUnit != "" {
+			return fmt.Errorf("--value, --exit, --name, --min, --max, --every and --unit are for custom probes, not %s", typ)
+		}
+	}
+	if ps != nil {
+		if err := applyProbeFlags(ps, fs, probeFlags{*probeMin, *probeMax, *probeEvery, *probeUnit}); err != nil {
+			return err
+		}
+		typ = ps.Name
+		if out.title == "" {
+			out.title = ps.DisplayTitle()
+		}
+		if out.palette == "" && ps.Palette != "" {
+			out.palette = ps.Palette
+		}
+		// spec 中的 pid / tid / stack 是默认值，命令行给出时以命令行为准。
+		if !flagSet(fs, "p") {
+			*pid = uint(ps.Filter.PID)
+		}
+		if !flagSet(fs, "t") {
+			*tid = uint(ps.Filter.TID)
+		}
+		if !*userOnly && !*kernelOnly {
+			*userOnly, *kernelOnly = ps.Stack == spec.StackUser, ps.Stack == spec.StackKernel
+		}
 	}
 	if out.output == "" {
 		out.output = typ + ".svg"
@@ -258,7 +330,12 @@ func runRecord(args []string) error {
 	}
 	opts.StateMask = mask
 
-	c, err := collector.New(typ)
+	var c collector.Collector
+	if ps != nil {
+		c, err = collector.NewProbe(ps)
+	} else {
+		c, err = collector.New(typ)
+	}
 	if err != nil {
 		return err
 	}
@@ -274,6 +351,12 @@ func runRecord(args []string) error {
 	for _, d := range strings.Split(*debugDirs, ",") {
 		if d = strings.TrimSpace(d); d != "" {
 			sym.DebugDirs = append(sym.DebugDirs, d)
+		}
+	}
+
+	if ps != nil {
+		if err := checkProbes(ps, opts, sym, *precheck); err != nil {
+			return err
 		}
 	}
 
@@ -320,4 +403,185 @@ func runRecord(args []string) error {
 		}
 	}
 	return nil
+}
+
+// probeFlags 是可以覆盖 ProbeSpec 中对应字段的命令行参数。
+type probeFlags struct {
+	min, max string
+	every    uint
+	unit     string
+}
+
+// applyProbeFlags 用命令行参数覆盖 spec 的字段并重新校验。
+func applyProbeFlags(ps *spec.ProbeSpec, fs *flag.FlagSet, f probeFlags) error {
+	if flagSet(fs, "min") {
+		ps.Filter.Min = f.min
+	}
+	if flagSet(fs, "max") {
+		ps.Filter.Max = f.max
+	}
+	if flagSet(fs, "every") {
+		ps.Sampling.Every = uint32(f.every)
+	}
+	if flagSet(fs, "unit") {
+		ps.Unit = f.unit
+	}
+	if ps.Palette != "" && !render.ValidPalette(ps.Palette) {
+		return fmt.Errorf("spec palette %q is unknown (known: %s)", ps.Palette, strings.Join(render.Palettes, ", "))
+	}
+	return ps.Validate()
+}
+
+// flagSet 报告命令行上是否给出了 name。
+func flagSet(fs *flag.FlagSet, name string) bool {
+	set := false
+	fs.Visit(func(f *flag.Flag) { set = set || f.Name == name })
+	return set
+}
+
+// checkProbes 在正式采集前检查探针（DESIGN §9.6）：先查符号、黑名单、tracepoint 字段等，
+// 有错误时停止；再做预探测，测出事件频率并估算开销，过高时给出建议。
+func checkProbes(ps *spec.ProbeSpec, opts collector.Options, sym symbolize.Symbolizer, precheck time.Duration) error {
+	findings := spec.DefaultEnv().Check(ps, opts.PID)
+	for _, f := range findings {
+		fmt.Fprintln(os.Stderr, "ufg:", f)
+	}
+	if spec.HasErrors(findings) {
+		return errors.New("the probe spec cannot be used as is (see the errors above)")
+	}
+	if precheck <= 0 {
+		return nil
+	}
+	fmt.Fprintf(os.Stderr, "Measuring event rates for %s (--precheck 0 to skip)...\n", precheck)
+	rates, err := collector.Precheck(ps, opts, sym, precheck)
+	if err != nil {
+		return err
+	}
+	stacks := opts.UserStacks || opts.KernelStacks
+	for _, p := range ps.Probes {
+		rate := rates[p.Name] / float64(ps.Sampling.Every) // 采样后实际抓栈的频率
+		over := spec.Overhead(p, rate, stacks)
+		fmt.Fprintf(os.Stderr, "  probe %s: %.0f events/s, estimated overhead %.1f%% of one CPU\n", p.Name, rates[p.Name], 100*over)
+		if over <= spec.OverheadLimit {
+			continue
+		}
+		if ps.Value.Mode == spec.ModeCount {
+			every := spec.SuggestEvery(spec.Overhead(p, rates[p.Name], stacks))
+			fmt.Fprintf(os.Stderr, "ufg: warning: probe %s is hot; consider --every %d (or sampling.every) to stay under %.0f%%\n", p.Name, every, 100*spec.OverheadLimit)
+		} else {
+			fmt.Fprintf(os.Stderr, "ufg: warning: probe %s is hot; narrow it with -p/-t or filter.comm, or probe a less frequent point\n", p.Name)
+		}
+	}
+	return nil
+}
+
+func runProbe(args []string) error {
+	if len(args) == 0 || args[0] != "ls" {
+		return errors.New("usage: ufg probe ls kernel|tracepoint [GLOB] | ufg probe ls user TARGET [GLOB] [-p PID]")
+	}
+	fs := flag.NewFlagSet("probe ls", flag.ContinueOnError)
+	pid := fs.Uint("p", 0, "user: resolve TARGET (a library name) in this process's mappings")
+	fs.Usage = func() {
+		fmt.Fprintln(fs.Output(), "Usage: ufg probe ls kernel [GLOB]        kernel functions (kprobe / kretprobe)")
+		fmt.Fprintln(fs.Output(), "       ufg probe ls tracepoint [GLOB]    tracepoints, matched as CATEGORY:NAME")
+		fmt.Fprintln(fs.Output(), "       ufg probe ls user TARGET [GLOB]   functions in a binary or library (uprobe / uretprobe);")
+		fmt.Fprintln(fs.Output(), "                                         TARGET is a path, a library name such as libc, or pid:N")
+		fs.PrintDefaults()
+	}
+	// flag 可以出现在位置参数之间。
+	var pos []string
+	rest := args[1:]
+	for {
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		if fs.NArg() == 0 {
+			break
+		}
+		pos = append(pos, fs.Arg(0))
+		rest = fs.Args()[1:]
+	}
+	if len(pos) == 0 {
+		fs.Usage()
+		return errors.New("missing kind: kernel, tracepoint or user")
+	}
+	env := spec.DefaultEnv()
+	var (
+		names  []string
+		prefix string
+		err    error
+	)
+	glob := "*"
+	switch kind := pos[0]; kind {
+	case "kernel", "tracepoint":
+		if len(pos) > 2 {
+			return fmt.Errorf("probe ls %s takes at most one pattern", kind)
+		}
+		if len(pos) == 2 {
+			glob = pos[1]
+		}
+		if kind == "kernel" {
+			names, err = env.KernelFunctions()
+			prefix = "kprobe:"
+		} else {
+			names, err = env.Tracepoints()
+			prefix = "tracepoint:"
+		}
+	case "user":
+		if len(pos) < 2 || len(pos) > 3 {
+			return errors.New("usage: ufg probe ls user TARGET [GLOB] [-p PID]")
+		}
+		if len(pos) == 3 {
+			glob = pos[2]
+		}
+		file, rerr := env.ResolveUprobeTarget(pos[1], uint32(*pid))
+		if rerr != nil {
+			return rerr
+		}
+		var stripped bool
+		names, stripped, err = spec.UserFunctions(file)
+		if stripped {
+			fmt.Fprintf(os.Stderr, "ufg: note: %s is stripped; only exported functions are listed\n", file)
+		}
+		prefix = "uprobe:" + hostPath(file) + ":"
+	default:
+		return fmt.Errorf("unknown kind %q: want kernel, tracepoint or user", kind)
+	}
+	if err != nil {
+		return err
+	}
+	if _, err := path.Match(glob, ""); err != nil {
+		return fmt.Errorf("bad pattern %q: %w", glob, err)
+	}
+	n := 0
+	for _, name := range names {
+		if ok, _ := path.Match(glob, name); ok {
+			fmt.Println(prefix + name)
+			n++
+		}
+	}
+	if n == 0 {
+		return fmt.Errorf("nothing matches %q", glob)
+	}
+	return nil
+}
+
+// hostPath 把 /proc/<pid>/root/<path> 换成 <path>，前提是本机同一路径上就是同一个文件：
+// 这样列出的探针点不依赖某个进程是否还活着。容器内的文件保持原样。
+func hostPath(p string) string {
+	rest, ok := strings.CutPrefix(p, "/proc/")
+	if !ok {
+		return p
+	}
+	_, inRoot, ok := strings.Cut(rest, "/root/")
+	if !ok {
+		return p
+	}
+	host := "/" + inRoot
+	a, err1 := os.Stat(p)
+	b, err2 := os.Stat(host)
+	if err1 != nil || err2 != nil || !os.SameFile(a, b) {
+		return p
+	}
+	return host
 }

@@ -13,6 +13,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"ufg/internal/profile"
+	"ufg/internal/spec"
 	"ufg/internal/symbolize"
 )
 
@@ -319,4 +320,191 @@ func TestOffWake(t *testing.T) {
 	if paired < uint64(400*time.Millisecond) {
 		t.Errorf("reader/writer pair weight %s, want >= 400ms", time.Duration(paired))
 	}
+}
+
+// probeWorkload 在一个锁定的线程上运行 work（先等 300ms 让探针挂好），返回该线程的 tid。
+func probeWorkload(t *testing.T, work func()) (tid uint32, wait func()) {
+	t.Helper()
+	tids := make(chan uint32)
+	done := make(chan struct{})
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		tids <- uint32(unix.Gettid())
+		time.Sleep(300 * time.Millisecond)
+		work()
+		close(done)
+	}()
+	return <-tids, func() { <-done }
+}
+
+// recordProbe 解析 YAML spec，只采集 work 所在的线程。
+func recordProbe(t *testing.T, yaml string, work func()) *profile.Profile {
+	t.Helper()
+	s, err := spec.Parse([]byte("apiVersion: ufg/v1\n" + yaml))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := NewProbe(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := DefaultOptions()
+	opts.PID = uint32(os.Getpid())
+	tid, wait := probeWorkload(t, work)
+	opts.TID = tid
+	p := record(t, c, opts, 1200*time.Millisecond)
+	wait()
+	return p
+}
+
+// byProbe 按根帧 [probe:NAME] 汇总权重，并检查每条栈都以它开头。
+func byProbe(t *testing.T, p *profile.Profile) map[string]uint64 {
+	t.Helper()
+	out := map[string]uint64{}
+	for _, s := range p.Samples {
+		root := s.Stack[0].Name
+		if !strings.HasPrefix(root, "[probe:") || s.Stack[1].Kind != profile.KindProcess {
+			t.Fatalf("stack should start with [probe:NAME] and the comm: %+v", s.Stack[:2])
+		}
+		out[strings.TrimSuffix(strings.TrimPrefix(root, "[probe:"), "]")] += s.Value
+	}
+	return out
+}
+
+const probeWrites, probeWriteSize = 20, 1000
+
+//go:noinline
+func probeWrite() {
+	f, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if err != nil {
+		panic(err)
+	}
+	defer f.Close()
+	buf := make([]byte, probeWriteSize)
+	for i := 0; i < probeWrites; i++ {
+		unix.Write(int(f.Fd()), buf)
+	}
+}
+
+// TestProbeModes 覆盖 count / arg / retval / field 四种单点取值，以及 kprobe、kretprobe、tracepoint。
+func TestProbeModes(t *testing.T) {
+	requireRoot(t)
+	for _, c := range []struct {
+		name, yaml string
+		want       uint64
+	}{
+		{"count tracepoint", "probes: [{name: w, entry: 'tracepoint:syscalls:sys_enter_write'}]\n", probeWrites},
+		{"count kprobe", "probes: [{name: w, entry: 'kprobe:vfs_write'}]\n", probeWrites},
+		{"arg", "probes: [{name: w, entry: 'kprobe:vfs_write'}]\nvalue: {mode: arg, arg: 3}\n", probeWrites * probeWriteSize},
+		{"retval", "probes: [{name: w, entry: 'kretprobe:vfs_write'}]\nvalue: {mode: retval}\n", probeWrites * probeWriteSize},
+		{"field", "probes: [{name: w, entry: 'tracepoint:syscalls:sys_enter_write'}]\nvalue: {mode: field, field: count}\n", probeWrites * probeWriteSize},
+		{"every", "probes: [{name: w, entry: 'kprobe:vfs_write'}]\nsampling: {every: 5}\n", probeWrites},
+		// 边界含在内：每次写 1000 字节，min 1000 / max 1000 全部保留，min 1001 / max 999 全部滤掉。
+		{"min keeps", "probes: [{name: w, entry: 'kprobe:vfs_write'}]\nvalue: {mode: arg, arg: 3}\nfilter: {min: 1000}\n", probeWrites * probeWriteSize},
+		{"min drops", "probes: [{name: w, entry: 'kprobe:vfs_write'}]\nvalue: {mode: arg, arg: 3}\nfilter: {min: 1001}\n", 0},
+		{"max keeps", "probes: [{name: w, entry: 'kprobe:vfs_write'}]\nvalue: {mode: arg, arg: 3}\nfilter: {min: 100, max: 1000}\n", probeWrites * probeWriteSize},
+		{"max drops", "probes: [{name: w, entry: 'kprobe:vfs_write'}]\nvalue: {mode: arg, arg: 3}\nfilter: {min: 100, max: 999}\n", 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			p := recordProbe(t, c.yaml, probeWrite)
+			got := byProbe(t, p)
+			w := weightOf(p, "collector.probeWrite", profile.KindUser)
+			t.Logf("total %d, by probe %v, under probeWrite %d, lost %d", p.Total(), got, w, p.Lost)
+			// probeWrite 之下必须精确相等；同一线程上 Go 运行时偶尔也有自己的 write（如唤醒 netpoll），总数允许多出一点。
+			if w != c.want {
+				t.Errorf("under probeWrite %d, want exactly %d", w, c.want)
+			}
+			if extra := got["w"] - w; got["w"] < w || extra > 3*c.want/probeWrites {
+				t.Errorf("probe w = %d, want %d plus at most a few runtime writes", got["w"], c.want)
+			}
+		})
+	}
+}
+
+// TestProbeLatency：入口 / 出口成对，kprobe + kretprobe 与 tracepoint + tracepoint 两种组合，同一 spec 中两个探针。
+func TestProbeLatency(t *testing.T) {
+	requireRoot(t)
+	const n, d = 5, 50 * time.Millisecond
+	p := recordProbe(t, `probes:
+  - {name: kp, entry: 'kprobe:hrtimer_nanosleep', exit: 'kretprobe:hrtimer_nanosleep'}
+  - {name: tp, entry: 'tracepoint:syscalls:sys_enter_nanosleep', exit: 'tracepoint:syscalls:sys_exit_nanosleep'}
+value: {mode: latency}
+filter: {min: 10ms}
+`, func() {
+		for i := 0; i < n; i++ {
+			ts := unix.NsecToTimespec(int64(d))
+			unix.Nanosleep(&ts, nil)
+		}
+	})
+	got := byProbe(t, p)
+	t.Logf("unit %s, by probe kp %s, tp %s, lost %d", p.Unit, time.Duration(got["kp"]), time.Duration(got["tp"]), p.Lost)
+	if p.Unit != profile.UnitNanoseconds {
+		t.Errorf("unit %q", p.Unit)
+	}
+	for _, name := range []string{"kp", "tp"} {
+		if v := time.Duration(got[name]); v < n*d || v > n*d+100*time.Millisecond {
+			t.Errorf("%s: total latency %s, want about %s", name, v, n*d)
+		}
+	}
+	if w := weightOf(p, "unix.Nanosleep", profile.KindUser); w != got["kp"]+got["tp"] {
+		t.Errorf("latency under unix.Nanosleep %d, want all of it (%d)", w, got["kp"]+got["tp"])
+	}
+}
+
+// TestProbePrecheck：预探测测出的频率应接近负载的实际频率（约每毫秒一次 write）。
+func TestProbePrecheck(t *testing.T) {
+	requireRoot(t)
+	s, err := spec.Parse([]byte("apiVersion: ufg/v1\nprobes: [{name: w, entry: 'kprobe:vfs_write', exit: 'kretprobe:vfs_write'}]\nvalue: {mode: latency}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := make(chan struct{})
+	tid, wait := probeWorkload(t, func() {
+		f, _ := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+		defer f.Close()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				unix.Write(int(f.Fd()), []byte{1})
+				// 直接 nanosleep：time.Sleep 唤醒时运行时会写 eventfd，同样经过 vfs_write。
+				ts := unix.NsecToTimespec(int64(time.Millisecond))
+				unix.Nanosleep(&ts, nil)
+			}
+		}
+	})
+	opts := DefaultOptions()
+	opts.PID, opts.TID = uint32(os.Getpid()), tid
+	time.Sleep(300 * time.Millisecond) // 负载先跑起来
+	sym, _ := symbolize.NewDefault()
+	rates, err := Precheck(s, opts, sym, time.Second)
+	close(stop)
+	wait()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("rates %v", rates)
+	// 每轮 1ms 睡眠加上调度延迟，约 1.05–1.2ms。
+	if r := rates["w"]; r < 500 || r > 1100 {
+		t.Errorf("precheck rate %.0f/s, want 500–1100/s (one write per ~1.2ms round)", r)
+	}
+}
+
+// TestProbeExcludesSelf：全系统采集（不指定 pid）时不记录 ufg 自己的事件。
+func TestProbeExcludesSelf(t *testing.T) {
+	requireRoot(t)
+	s, err := spec.Parse([]byte("apiVersion: ufg/v1\nprobes: [{name: w, entry: 'kprobe:vfs_write'}]\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, _ := NewProbe(s)
+	_, wait := probeWorkload(t, probeWrite)
+	p := record(t, c, DefaultOptions(), 1200*time.Millisecond)
+	wait()
+	if w := weightOf(p, "collector.probeWrite", profile.KindUser); w != 0 {
+		t.Errorf("recorded %d writes of ufg itself in a system-wide probe, want 0", w)
+	}
+	t.Logf("system-wide vfs_write: %d events from other processes", p.Total())
 }

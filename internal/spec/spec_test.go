@@ -1,0 +1,208 @@
+package spec
+
+import (
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestParsePoint(t *testing.T) {
+	good := map[string]Point{
+		"kprobe:vfs_fsync_range":                             {Kind: KindKprobe, Symbol: "vfs_fsync_range"},
+		"kretprobe:tcp_sendmsg":                              {Kind: KindKretprobe, Symbol: "tcp_sendmsg"},
+		"kprobe:do_sys_openat2.isra.0":                       {Kind: KindKprobe, Symbol: "do_sys_openat2.isra.0"},
+		"uprobe:/usr/lib/aarch64-linux-gnu/libc.so.6:malloc": {Kind: KindUprobe, Target: "/usr/lib/aarch64-linux-gnu/libc.so.6", Symbol: "malloc"},
+		"uprobe:libc:malloc":                                 {Kind: KindUprobe, Target: "libc", Symbol: "malloc"},
+		"uretprobe:pid:1234:handle_request":                  {Kind: KindUretprobe, Target: "pid:1234", Symbol: "handle_request"},
+		"tracepoint:block:block_rq_issue":                    {Kind: KindTracepoint, Target: "block", Symbol: "block_rq_issue"},
+	}
+	for in, want := range good {
+		got, err := ParsePoint(in)
+		if err != nil || got != want {
+			t.Errorf("ParsePoint(%q) = %+v, %v; want %+v", in, got, err, want)
+		}
+		if err == nil && got.String() != in {
+			t.Errorf("%q round-trips as %q", in, got.String())
+		}
+	}
+	bad := map[string]string{
+		"vfs_read":                  "want TYPE:",
+		"kprobe:":                   "want TYPE:",
+		"kprobe:a:b":                "want kprobe:FUNC",
+		"uprobe:malloc":             "PATH:SYMBOL",
+		"uprobe:/bin/x:":            "PATH:SYMBOL",
+		"uprobe:pid:12a:f":          "bad pid",
+		"tracepoint:block":          "CATEGORY:NAME",
+		"tracepoint:a:b:c":          "CATEGORY:NAME",
+		"perf:sw:page-faults":       "not supported yet",
+		"usdt:/bin/x:p:n":           "not supported yet",
+		"fentry:vfs_read":           "unknown type",
+		"kprobe:foo;bar":            "bad name",
+		"uprobe:/a b/lib.so:malloc": "bad name",
+	}
+	for in, want := range bad {
+		if _, err := ParsePoint(in); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("ParsePoint(%q) error = %v, want it to mention %q", in, err, want)
+		}
+	}
+}
+
+func TestParseFull(t *testing.T) {
+	s, err := Parse([]byte(`
+apiVersion: ufg/v1
+name: fsync-latency
+title: "fsync latency by stack"
+probes:
+  - name: fsync
+    entry: kprobe:vfs_fsync_range
+    exit:  kretprobe:vfs_fsync_range
+value:
+  mode: latency
+stack: user+kernel
+filter:
+  pid: 42
+  comm: postgres
+  min: 1ms
+  max: 2s
+palette: io
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := s.Probes[0]
+	if p.EntryPoint.Kind != KindKprobe || p.ExitPoint.Kind != KindKretprobe || p.ExitPoint.Symbol != "vfs_fsync_range" {
+		t.Errorf("points not filled in: %+v", p)
+	}
+	if s.Filter.MinValue != uint64(time.Millisecond) || s.Filter.MaxValue != uint64(2*time.Second) {
+		t.Errorf("thresholds = %d, %d", s.Filter.MinValue, s.Filter.MaxValue)
+	}
+	if s.Unit != "ns" || s.Sampling.Every != 1 || s.Filter.PID != 42 || s.DisplayTitle() != "fsync latency by stack" {
+		t.Errorf("defaults/fields wrong: %+v", s)
+	}
+}
+
+func TestDefaults(t *testing.T) {
+	s, err := Parse([]byte("apiVersion: ufg/v1\nprobes: [{entry: 'tracepoint:tcp:tcp_retransmit_skb'}]\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Value.Mode != ModeCount || s.Unit != "events" || s.Stack != StackBoth || s.Sampling.Every != 1 {
+		t.Errorf("defaults: %+v", s)
+	}
+	if s.Probes[0].Name != "tcp_retransmit_skb" || s.Name != "tcp_retransmit_skb" {
+		t.Errorf("names default to the symbol: probe %q, spec %q", s.Probes[0].Name, s.Name)
+	}
+	if got := s.DisplayTitle(); got != "Probe tcp_retransmit_skb: count by stack" {
+		t.Errorf("title %q", got)
+	}
+	if RootFrame("fsync") != "[probe:fsync]" {
+		t.Error(RootFrame("fsync"))
+	}
+}
+
+// TestInvalid 覆盖所有静态校验规则：每条 spec 只违反一条规则，错误信息要指出它。
+func TestInvalid(t *testing.T) {
+	const head = "apiVersion: ufg/v1\n"
+	cases := []struct{ yaml, want string }{
+		{"probes: [{entry: 'kprobe:f'}]\n", "apiVersion is required"},
+		{"apiVersion: ufg/v2\nprobes: [{entry: 'kprobe:f'}]\n", "not supported"},
+		{head + "probes: [{entry: 'kprobe:f'}]\nvalu: {mode: count}\n", "field valu not found"},
+		{head + "probes: []\n", "at least one probe"},
+		{head + "probes: [{name: x}]\n", "entry is required"},
+		{head + "probes: [{entry: 'kprobe:f'}, {entry: 'kprobe:f'}]\n", "duplicate name"},
+		{head + "probes: [{name: 'a b', entry: 'kprobe:f'}]\n", "name \"a b\""},
+		{head + "name: 'x;y'\nprobes: [{entry: 'kprobe:f'}]\n", "name \"x;y\""},
+		{head + "probes: [{entry: 'kprobe:f'}]\nvalue: {mode: sum}\n", "value.mode \"sum\""},
+		// latency
+		{head + "probes: [{entry: 'kprobe:f'}]\nvalue: {mode: latency}\n", "needs an exit"},
+		{head + "probes: [{entry: 'kretprobe:f', exit: 'kretprobe:f'}]\nvalue: {mode: latency}\n", "is a return probe"},
+		{head + "probes: [{entry: 'kprobe:f', exit: 'uretprobe:/bin/x:f'}]\nvalue: {mode: latency}\n", "cannot pair with a kernel entry"},
+		{head + "probes: [{entry: 'uprobe:/bin/x:f', exit: 'kretprobe:f'}]\nvalue: {mode: latency}\n", "cannot pair with a user entry"},
+		{head + "probes: [{entry: 'kprobe:f', exit: 'kretprobe:f'}]\n", "exit is only used with mode latency"},
+		{head + "probes: [{entry: 'tracepoint:a:b', exit: 'tracepoint:a:c', match: 'field:rq'}]\nvalue: {mode: latency}\n", "match"},
+		// arg / retval / field
+		{head + "probes: [{entry: 'kprobe:f'}]\nvalue: {mode: arg}\n", "value.arg 0"},
+		{head + "probes: [{entry: 'kprobe:f'}]\nvalue: {mode: arg, arg: 7}\n", "value.arg 7"},
+		{head + "probes: [{entry: 'tracepoint:a:b'}]\nvalue: {mode: arg, arg: 1}\n", "kprobe or uprobe entry"},
+		{head + "probes: [{entry: 'kprobe:f'}]\nvalue: {mode: count, arg: 1}\n", "only used with mode arg"},
+		{head + "probes: [{entry: 'kprobe:f'}]\nvalue: {mode: retval}\n", "kretprobe or uretprobe"},
+		{head + "probes: [{entry: 'kprobe:f'}]\nvalue: {mode: field, field: bytes}\n", "tracepoint entry"},
+		{head + "probes: [{entry: 'tracepoint:a:b'}]\nvalue: {mode: field}\n", "value.field \"\""},
+		{head + "probes: [{entry: 'tracepoint:a:b'}]\nvalue: {mode: count, field: x}\n", "only used with mode field"},
+		// 其他字段
+		{head + "probes: [{entry: 'kprobe:f'}]\nstack: both\n", "stack \"both\""},
+		{head + "probes: [{entry: 'kprobe:f'}]\nunit: 'k b'\n", "single word"},
+		{head + "probes: [{entry: 'kprobe:f'}]\nfilter: {comm: abcdefghijklmnop}\n", "at most 15 bytes"},
+		{head + "probes: [{entry: 'kprobe:f'}]\nfilter: {min: 1}\n", "does not apply to mode count"},
+		{head + "probes: [{entry: 'kprobe:f', exit: 'kretprobe:f'}]\nvalue: {mode: latency}\nfilter: {min: 5}\n", "want a duration"},
+		{head + "probes: [{entry: 'kprobe:f'}]\nvalue: {mode: arg, arg: 1}\nfilter: {min: 1ms}\n", "non-negative integer"},
+		{head + "probes: [{entry: 'kprobe:f'}]\nvalue: {mode: arg, arg: 1}\nfilter: {min: 10, max: 5}\n", "below filter.min"},
+		{head + "probes: [{entry: 'kprobe:f'}]\nvalue: {mode: arg, arg: 1}\nsampling: {every: 10}\n", "only works with mode count"},
+	}
+	for _, c := range cases {
+		_, err := Parse([]byte(c.yaml))
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("spec:\n%s\nerror = %v\nwant it to mention %q", c.yaml, err, c.want)
+		}
+	}
+	// 多条错误一次报出，不必一条条改。
+	_, err := Parse([]byte(head + "probes: [{entry: 'kprobe:f'}]\nstack: x\nunit: 'a b'\n"))
+	if err == nil || !strings.Contains(err.Error(), "stack") || !strings.Contains(err.Error(), "unit") {
+		t.Errorf("want both errors reported, got %v", err)
+	}
+}
+
+func TestModesAccepted(t *testing.T) {
+	const head = "apiVersion: ufg/v1\n"
+	for _, y := range []string{
+		head + "probes: [{entry: 'uprobe:libc:malloc'}]\nvalue: {mode: arg, arg: 1}\nunit: bytes\nfilter: {min: 4096}\n",
+		head + "probes: [{entry: 'uretprobe:libc:read'}]\nvalue: {mode: retval}\n",
+		head + "probes: [{entry: 'tracepoint:syscalls:sys_enter_write'}]\nvalue: {mode: field, field: count}\n",
+		head + "probes: [{entry: 'tracepoint:raw_syscalls:sys_enter', exit: 'tracepoint:raw_syscalls:sys_exit'}]\nvalue: {mode: latency}\n",
+		head + "probes: [{entry: 'uprobe:pid:7:work', exit: 'uretprobe:pid:7:work'}]\nvalue: {mode: latency}\n",
+		head + "probes: [{name: a, entry: 'kprobe:f'}, {name: b, entry: 'tracepoint:x:y'}]\nsampling: {every: 100}\n",
+	} {
+		if _, err := Parse([]byte(y)); err != nil {
+			t.Errorf("spec:\n%s\nrejected: %v", y, err)
+		}
+	}
+}
+
+func TestOneLiner(t *testing.T) {
+	s, err := FromOneLiner(OneLiner{Entry: "uprobe:libc:malloc", Value: "arg1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Value != (Value{Mode: ModeArg, Arg: 1}) || s.Probes[0].Name != "malloc" || s.APIVersion != APIVersion {
+		t.Errorf("arg1: %+v", s)
+	}
+	// latency 省略 exit 时自动补上返回探针。
+	for entry, exit := range map[string]string{
+		"kprobe:vfs_fsync_range": "kretprobe:vfs_fsync_range",
+		"uprobe:libc:fsync":      "uretprobe:libc:fsync",
+	} {
+		s, err := FromOneLiner(OneLiner{Entry: entry, Value: "latency"})
+		if err != nil || s.Probes[0].Exit != exit {
+			t.Errorf("latency %s: exit %q, %v; want %q", entry, s.Probes[0].Exit, err, exit)
+		}
+	}
+	if s, err := FromOneLiner(OneLiner{Entry: "kprobe:f", Name: "custom"}); err != nil || s.Value.Mode != ModeCount || s.Name != "custom" {
+		t.Errorf("default count: %+v %v", s, err)
+	}
+	if s, err := FromOneLiner(OneLiner{Entry: "tracepoint:syscalls:sys_enter_write", Value: "field:count"}); err != nil || s.Value.Field != "count" {
+		t.Errorf("field: %+v %v", s, err)
+	}
+	for _, c := range []struct {
+		o    OneLiner
+		want string
+	}{
+		{OneLiner{Entry: "tracepoint:a:b", Value: "latency"}, "needs --exit"},
+		{OneLiner{Entry: "kprobe:f", Value: "argx"}, "want argN"},
+		{OneLiner{Entry: "kprobe:f", Value: "bytes"}, "want count, latency"},
+		{OneLiner{Entry: "kprobe:f", Value: "arg9"}, "value.arg 9"},
+	} {
+		if _, err := FromOneLiner(c.o); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%+v: error %v, want %q", c.o, err, c.want)
+		}
+	}
+}

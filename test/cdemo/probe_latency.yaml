@@ -1,0 +1,18 @@
+# probe_demo 的 latency 验证：同一个 spec 中两个 uprobe / uretprobe 成对的探针，
+# 程序名 probe_demo 在 -p 指定的进程的内存映射中解析。
+apiVersion: ufg/v1
+name: probe-demo-ops
+title: "probe_demo: slow_op vs fast_op latency"
+probes:
+  - name: slow
+    entry: uprobe:probe_demo:slow_op
+    exit:  uretprobe:probe_demo:slow_op
+  - name: fast
+    entry: uprobe:probe_demo:fast_op
+    exit:  uretprobe:probe_demo:fast_op
+value:
+  mode: latency
+stack: user
+filter:
+  min: 1ms
+palette: io

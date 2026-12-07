@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"strconv"
+	"strings"
 	"unsafe"
 
 	"github.com/cilium/ebpf"
@@ -55,6 +56,8 @@ type bpfSession struct {
 	perfFDs []int
 	stacks  map[int32][]uint64
 	comm    string // --comm，见 commFrames
+	// extra 是共用 coll 的 map、另行加载的 object（probe 采集器每个探针一份，见 bpf/probe.bpf.c）。
+	extra []*ebpf.Collection
 }
 
 // commonVars 返回 bpf/common.h 中所有程序共享的 .rodata 参数。
@@ -86,6 +89,30 @@ func load(spec *ebpf.CollectionSpec, vars map[string]any, o Options) (*bpfSessio
 	if err := ValidComm(o.Comm); err != nil {
 		return nil, err
 	}
+	coll, err := loadCollection(spec, vars, o, nil)
+	if err != nil {
+		return nil, err
+	}
+	return &bpfSession{coll: coll, stacks: map[int32][]uint64{}, comm: o.Comm}, nil
+}
+
+// loadShared 再加载一份 object，其中与 s.coll 同名的 map 换成 s.coll 的，结果汇总到同一处。
+func (s *bpfSession) loadShared(spec *ebpf.CollectionSpec, vars map[string]any, o Options) (*ebpf.Collection, error) {
+	repl := map[string]*ebpf.Map{}
+	for name := range spec.Maps {
+		if m, ok := s.coll.Maps[name]; ok && !strings.HasPrefix(name, ".") { // .rodata 等各自保留
+			repl[name] = m
+		}
+	}
+	coll, err := loadCollection(spec, vars, o, repl)
+	if err != nil {
+		return nil, err
+	}
+	s.extra = append(s.extra, coll)
+	return coll, nil
+}
+
+func loadCollection(spec *ebpf.CollectionSpec, vars map[string]any, o Options, repl map[string]*ebpf.Map) (*ebpf.Collection, error) {
 	if o.StackStorage > 0 {
 		if ms, ok := spec.Maps["stacks"]; ok {
 			ms.MaxEntries = o.StackStorage
@@ -108,7 +135,7 @@ func load(spec *ebpf.CollectionSpec, vars map[string]any, o Options) (*bpfSessio
 			return nil, fmt.Errorf("set %s: %w", name, err)
 		}
 	}
-	coll, err := ebpf.NewCollection(spec)
+	coll, err := ebpf.NewCollectionWithOptions(spec, ebpf.CollectionOptions{MapReplacements: repl})
 	if err != nil {
 		var ve *ebpf.VerifierError
 		if errors.As(err, &ve) {
@@ -119,7 +146,7 @@ func load(spec *ebpf.CollectionSpec, vars map[string]any, o Options) (*bpfSessio
 		}
 		return nil, err
 	}
-	return &bpfSession{coll: coll, stacks: map[int32][]uint64{}, comm: o.Comm}, nil
+	return coll, nil
 }
 
 func (s *bpfSession) program(name string) (*ebpf.Program, error) {
@@ -208,6 +235,10 @@ func (s *bpfSession) close() error {
 		return nil
 	}
 	err := s.stop()
+	for _, c := range s.extra {
+		c.Close()
+	}
+	s.extra = nil
 	if s.coll != nil {
 		s.coll.Close()
 		s.coll = nil

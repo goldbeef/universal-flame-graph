@@ -14,3 +14,4 @@ package collector
 //go:generate go tool bpf2go -tags linux -target amd64,arm64 -cflags "-O2 -g -Wall -Werror" offcpu ../../bpf/offcpu.bpf.c -- -I../../bpf/include -I../../bpf
 //go:generate go tool bpf2go -tags linux -target amd64,arm64 -cflags "-O2 -g -Wall -Werror" wakeup ../../bpf/wakeup.bpf.c -- -I../../bpf/include -I../../bpf
 //go:generate go tool bpf2go -tags linux -target amd64,arm64 -cflags "-O2 -g -Wall -Werror" offwake ../../bpf/offwake.bpf.c -- -I../../bpf/include -I../../bpf
+//go:generate go tool bpf2go -tags linux -target amd64,arm64 -cflags "-O2 -g -Wall -Werror" probe ../../bpf/probe.bpf.c -- -I../../bpf/include -I../../bpf

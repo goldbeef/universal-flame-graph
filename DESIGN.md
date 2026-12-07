@@ -72,7 +72,7 @@
 |---|---|
 | `internal/profile` | 统一数据模型（Frame/Sample/Profile）、调用树、folded 读写 |
 | `internal/collector` | Collector 接口与注册表：五种内置图 + 通用探针 |
-| `internal/spec` | ProbeSpec 解析、Validator、预探测 |
+| `internal/spec` | ProbeSpec 解析（YAML / 一行式）、静态校验、运行环境检查与探针列表、开销估算（预探测本身挂 BPF，在 `internal/collector`） |
 | `internal/recipe` | 内置配方（`recipes/*.yaml`）、关键词匹配 |
 | `internal/planner` | RecipePlanner、LLMPlanner（可选，只输出 ProbeSpec） |
 | `internal/envprobe` | 查内核函数、tracepoint、ELF 符号（CLI 和大模型共用） |
@@ -85,7 +85,7 @@
 2. **零运行时编译**：BPF 全部预编译。ProbeSpec 只通过 `.rodata` 参数和挂载位置来定制程序（见 §9.3）。
 3. **大模型可选**：核心不依赖大模型。大模型只是 ProbeSpec 的生成者之一，产出要经过同样的校验。
 
-### 2.5 实现状态（2026-12-06）
+### 2.5 实现状态（2026-12-07）
 
 - **M1 已完成**：`internal/profile`（数据模型、调用树、folded 读写）、`internal/render`（可交互 SVG：悬停、点击缩放、Ctrl-F 搜索；五种配色）、kallsyms 符号化、`ufg list` / `ufg render`。
 - **M2 已完成**：`oncpu`、`offcpu` 采集器、`ufg record`、用户态 ELF 符号化、采集期间每 200ms 预取进程映射、丢失事件分类统计、`--stack-storage`。与 BCC `profile` 对比，on-cpu 各进程占比相差 ≤2 个百分点；与 bpftrace 对比，off-cpu 各进程占比相差 ≤0.6 个百分点。
@@ -108,7 +108,10 @@
 - **无帧记录的叶子函数（arm64）**：叶子函数没有建立帧记录时，调用者的返回地址只在 LR 中，仅靠帧指针回溯会丢掉叶子的直接调用者（例如 `__pthread_mutex_unlock_usercnt → __lll_lock_wake` 中的前者）。BPF 侧经 `bpf_task_pt_regs` 记下用户态 LR（`stack_key.user_lr`），用户态在「LR ≠ 栈中第二帧、LR 不在叶子函数内、LR 可解析」时补上这一帧（`insertLeafCaller`），因此不会像 perf 那样产生重复帧。需要 5.15+（更早的内核自动跳过）；x86 尚未支持。
 - **M4 已完成**（交互式 HTML 与进程退出前快照移入路线图，见 §11）：
   - 已完成：C++ / Rust 符号还原（`--demangle short|full|none`）；JIT 符号（`/tmp/perf-<pid>.map`）。C demo 验证：`cpp_demo` 默认得到 `main → ufg::Engine::run_a → ufg::Worker<2>::spin`，`--demangle full` 得到带参数的 `ufg::Engine::run_a(long)`，均无残留的 mangled 名字；`jit_demo` 在匿名映射中生成两段相同的代码，按 perf map 区分为 `jit_spin_a` / `jit_spin_b`（比例约 2:1），JIT 帧标为 `_[j]`，其调用者 `jit_call` 由 LR 补回。
-- **未写**：`probe.bpf.c` 及 spec、recipe、planner（M5 起）。
+- **M5 已完成**：自定义探针（§9）。`internal/spec`（ProbeSpec 的 YAML 与一行式解析、静态校验、运行环境检查、开销估算）、`bpf/probe.bpf.c`（kprobe/kretprobe、uprobe/uretprobe、tracepoint；count / latency / arg / retval / field）、`ufg record -f spec.yaml` 与 `ufg record <探针点> --value …`、`ufg probe ls kernel|tracepoint|user`。验证：
+  - Go 集成测试（`TestProbe*`）：测试线程向 /dev/null 写 20 次、每次 1000 字节，tracepoint 与 kprobe 的 count 都在 `probeWrite` 下精确为 20，`kprobe:vfs_write` arg3、`kretprobe:vfs_write` retval、`sys_enter_write` 的 `count` 字段都精确为 20000；`sampling.every 5` 换算后仍为 20；min / max 过滤在边界处含 / 不含都正确。latency：5 次 50ms 的 nanosleep，`hrtimer_nanosleep` 的 kprobe+kretprobe 与 `sys_enter/exit_nanosleep` 两个 tracepoint 放在同一 spec 中，各自计入约 254ms。预探测测出的频率与负载一致（约 820 次/秒）；全系统采集时不记录 ufg 自己。
+  - C demo（`probe_demo`，经过真实的 glibc malloc）：一行式 `uprobe:libc:malloc` 的次数之比 alloc_big : alloc_small 精确为 1 : 4，`--value arg1` 的字节数之比精确为 4 : 1，100% 带有 `main → alloc_round → alloc_{big,small} → malloc`（malloc 的直接调用者由入口处的返回地址补回）；YAML spec 中两对 uprobe/uretprobe 的 latency 之比 1.88（理论 2 : 1，fast_op 的固定开销占比更大），两条链 100% 完整。
+- **未写**：配方库、RecipePlanner（M6）；大模型规划器（M7）。
 
 ---
 
@@ -454,7 +457,7 @@ ufg render -i offwaketime.folded --type offwake -o ow.svg     # 渲染 BCC 的�
 - Ubuntu 24.04 和 Fedora 38 起，发行版默认开启 `-fno-omit-frame-pointer`。
 - Go 默认保留帧指针。
 - Java 需要 `-XX:+PreserveFramePointer`；Node 需要 `--perf-basic-prof` 生成 JIT map。
-- 叶子函数没有帧记录时，它的直接调用者只在 LR 中。arm64 上 ufg 记录 LR 并在需要时补帧（§2.5）；x86 上返回地址位于栈顶，尚未处理，这一层仍会丢失。
+- 叶子函数没有帧记录时，它的直接调用者只在 LR 中。arm64 上 ufg 记录 LR 并在需要时补帧（§2.5）；x86 上返回地址位于栈顶，一般情况尚未处理，这一层仍会丢失。例外是 uprobe 入口：那一刻 `[sp]` 一定是返回地址，x86 上也能补回（§9.3）。
 - v2 考虑基于 `.eh_frame` 的 BPF 栈展开，参考 opentelemetry-ebpf-profiler 和 parca-agent。
 
 ---
@@ -557,13 +560,19 @@ palette: io
 关键实现点：
 
 - **挂载位置在运行时决定**：同一个 kprobe 程序可以用 `link.Kprobe(sym, prog)` 挂到任意函数上；uprobe 用 `link.OpenExecutable(path).Uprobe(sym, prog)`。
-- **多个探针共用一个程序**：用 attach cookie（5.15+ 的 `bpf_get_attach_cookie`）区分探针下标。cookie 写入 key 的 `probe_id`，渲染时转成合成根帧 `[probe:fsync]`。低于 5.15 的内核，为每个探针单独加载一份程序，下标写在 `.rodata`。
-- **参数读取**：`arg_index` 写在 `.rodata`，程序内 `switch` 到 `PT_REGS_PARMn`，被校验器裁剪成单一分支。`PT_REGS` 与架构相关，因此 bpf2go 按 `-target amd64,arm64` 分别生成。
+- **多个探针**：每个探针单独加载一份 object，探针下标（`probe_id`）和取值参数写在各自的 `.rodata` 中；第一份之外的 object 用 cilium/ebpf 的 `MapReplacements` 共用第一份的 map（栈表、聚合表、入口表、丢失计数），结果都在同一个 `counts` 里。渲染时 `probe_id` 转成合成根帧 `[probe:fsync]`。（实现时放弃了原定的 attach cookie：cookie 需要 5.15+，旧内核仍要走「每探针一份」的路径；统一走这一条，各探针还能有不同的 tracepoint 字段偏移。程序本身很小，多加载几份的开销可以忽略。）
+- **参数读取**：`arg_index` 写在 `.rodata`，程序内 `switch` 到第 n 个参数寄存器，用 `bpf_probe_read_kernel` 读取（直接解引用时 clang 会把 switch 合并成「ctx + 计算出的偏移」，校验器不允许）。寄存器位置与架构相关，bpf2go 按 `-target amd64,arm64` 分别生成；仓库里的 `vmlinux.h` 来自 arm64，x86_64 的 `struct pt_regs` 按内核布局自行声明。x86 的 `__x64_sys_*` 只有一个参数（指向用户态寄存器），按参数取值时应改用 `tracepoint:syscalls:sys_enter_*` 的字段，校验阶段会提示。
 - **tracepoint 字段**：用户态解析 `/sys/kernel/tracing/events/CAT/NAME/format`，得到字段的偏移和大小，写进 `.rodata`；程序内用 `bpf_probe_read_kernel(ctx + off)` 读取，宽度限定为 1/2/4/8 字节。
 - **采样**：`sampling.every > 1` 时用 per-CPU 计数器，每 N 次才抓一次栈，用来压低热点函数的开销。
 - **key**：在 `stack_key` 基础上加一个 `__u32 probe_id`，Go 侧仍走统一的读取和符号化流程。
+- **latency 配对**：入口表的键是 `{tid, probe_id}`，入口在抓栈之后才取时间戳，不把抓栈的开销算进耗时；先挂出口再挂入口。同一线程上递归或嵌套调用同一函数时，内层入口会覆盖外层。
+- **uprobe 入口的调用者**：uprobe 在函数第一条指令上触发，函数还没建立帧记录，它的调用者只在返回地址里。arm64 上就是已经记录的 LR；x86_64 上入口处的 `[sp]` 就是返回地址，BPF 读出后同样交给 `insertLeafCaller`（§7.3）。uretprobe 不做这一步。
+- **中断上下文与自身**：事件常在中断上下文中触发，当前任务可能是 idle，因此不像调度类图那样默认丢弃 tid 0。全系统采集（未指定 pid/tid）时排除 ufg 自己：它在采集期间遍历 map、读 /proc 预取符号，会大量触发 vfs_read、rcu 等常见函数。
+- **取值过滤**：`filter.min/max` 在内核侧比较（含边界）；retval 与有符号的 tracepoint 字段为负值（如 `-errno`）时不计入。
 
-迁移收益：`pagefault` 等价于 `perf:sw:page-faults` + count 模式，可以改写成一个内置配方。`oncpu` 同理。
+迁移收益：`pagefault` 等价于 `perf:sw:page-faults` + count 模式，可以改写成一个内置配方。`oncpu` 同理。（`perf:` 与 `builtin:` 探针尚未实现，留给 M6。）
+
+**uprobe 的目标（PATH）**：绝对路径；库名或程序名（如 `libc`，指定 `-p` 时在该进程的内存映射中找，否则在系统库目录和 PATH 中找，忽略单独的 `.debug` 文件）；或 `pid:N`（该进程的主程序）。uprobe 只认文件本身的符号表：被 strip 的文件只能挂导出符号，单独的调试文件帮不上忙。
 
 ### 9.4 配方库（`recipes/*.yaml`，go:embed 内置）
 
@@ -668,13 +677,19 @@ type Plan struct {
 | **预探测** | 先用 count 模式、不抓栈挂 1 秒，测出事件频率 |
 | **开销预估** | 频率 × 单次成本（kprobe 约 0.1–1µs，抓栈另计；uprobe 约 1–5µs，因为要陷入内核）。超过阈值（默认占单核 5%）时，警告并自动建议 `sampling.every` |
 
+实现状态（M5）：Schema 与组合规则（`ProbeSpec.Validate`，多条错误一次报出；未知字段视为错误）、符号是否存在（kprobe 查 `/proc/kallsyms`，tracepoint 查 events 目录，uprobe 查 ELF 的 `.symtab`/`.dynsym`；找不到时给出「did you mean」，内核函数的 `.isra.0` 等后缀排在最前）、kprobe 黑名单、不在 `available_filter_functions` 中的警告、tracepoint 字段类型（只接受 1/2/4/8 字节的整数）、预探测与开销估算都已实现（`spec.Env.Check`、`collector.Precheck`）。`ufg record` 先做检查，有错误时停止；再预探测 `--precheck`（默认 1 秒，0 跳过），打印每个探针的事件频率和估算开销，过高时 count 模式建议 `--every N`，其他模式建议缩小范围。尚未实现：从 BTF/DWARF 检查参数类型、按内核版本检查配方的 `requires`（随配方库在 M6 做）。
+
 ### 9.7 CLI 扩展
 
 ```
 ufg record -f spec.yaml [flags]                  # 执行 ProbeSpec
+ufg record <探针点> [--value count|latency|argN|retval|field:NAME] [--exit 探针点] [--name N]
+                                                 # 一行式，转换成同一个 ProbeSpec（latency 省略 --exit 时自动用对应的返回探针）
+    自定义探针共用：--min/--max（取值区间）--every N（count 采样）--unit U --precheck 1s
 ufg record --recipe tcp-retransmit [--set pid=1234]
 ufg recipes [search <关键词>]                      # 列出 / 搜索配方
-ufg probe ls kernel|tracepoint|user <pattern> [--pid N]   # 查探针（也是给大模型的工具）
+ufg probe ls kernel|tracepoint [GLOB]             # 查探针（也是给大模型的工具），每行可直接用作探针点
+ufg probe ls user TARGET [GLOB] [-p PID]
 ufg plan "<描述>" [--pid N] [--llm cloud|local] [-o spec.yaml] [--run]
 ufg explain out.folded                           # 路线图
 ```
@@ -715,7 +730,7 @@ universal-flame-graph/
 └── internal/
     ├── profile/             # 数据模型、调用树、folded 读写（跨平台）
     ├── collector/           # Collector 接口、注册表；*_linux.go 为 BPF 实现
-    ├── spec/                # ProbeSpec 定义、解析、Validator、预探测
+    ├── spec/                # ProbeSpec 定义、解析、校验、运行环境检查（预探测在 collector/probe_linux.go）
     ├── recipe/              # 配方加载、参数渲染、关键词匹配
     ├── planner/             # Planner 接口；recipe / llm 两种实现；工具定义
     ├── envprobe/            # 查询内核函数、tracepoint、ELF 符号（CLI 与大模型共用）
@@ -733,7 +748,7 @@ universal-flame-graph/
 | **M2 on-cpu / off-cpu** | sampler、offcpu、用户态 ELF 符号化 | 与 `perf record -g` 和 BCC offcputime 的结果趋势一致 |
 | **M3 wakeup / offwake / pagefault** | 剩余三种类型、offwake 双色布局 | 用合成负载验证：管道读写、mutex 争用、mmap 大量触页 |
 | **M4 体验**（已完成） | C++/Rust demangle、JIT perf map | `cpp_demo`、`jit_demo` 栈完整且名字正确 |
-| **M5 ProbeSpec** | `probe.bpf.c`、spec 解析与 Validator、预探测、`ufg probe ls`、`ufg record -f` | 手写 spec 能跑通 count / latency / arg 三种模式，覆盖 kprobe、uprobe、tracepoint |
+| **M5 ProbeSpec**（已完成） | `probe.bpf.c`、spec 解析与 Validator、预探测、`ufg probe ls`、`ufg record -f` | 手写 spec 能跑通 count / latency / arg 三种模式，覆盖 kprobe、uprobe、tracepoint |
 | **M6 配方库** | 首批约 10 个配方、`ufg recipes`、RecipePlanner；pagefault 和 oncpu 迁移为配方 | 常见描述无需大模型即可命中 |
 | **M7 大模型规划器（可选）** | LLMPlanner、工具集、脱敏、Plan 保存与确认流程 | 一组评测描述的规划成功率（符号真实且通过校验）达到目标 |
 | **路线图** | 交互式 HTML（超大图）、进程退出前快照（perf mmap 事件，见 §5.3）、差分火焰图、chain graph（多层唤醒）、`.eh_frame` 展开、cgroup 过滤、pprof 导出、USDT、按字段配对（`match`）、`ufg explain` | — |
@@ -746,6 +761,6 @@ universal-flame-graph/
 2. ~~**oncpu 的值是否换算成时间**~~：已定（2026-12-07）。数据仍存样本数，显示时附带估算的 CPU 时间，见 §5.4。（原先认为「时间在不同 freq 之间不能比较」是反的：不能直接比较的是样本数。）
 3. ~~**线程名还是进程名**~~：已定（2026-12-07）。默认「进程名 → 线程名」两层，相同时省略线程层；`--comm process|thread|both`，见 §3.3。
 4. **offwake 在无唤醒者时**：是否保留 `--` 分隔帧，让被抢占的那部分在图中可见？当前设计是保留。
-5. **ProbeSpec 格式**：用 YAML 便于手写；还是同时支持一行式写法（类似 bpftrace，例如 `ufg record 'uprobe:libc:malloc' --value arg1`），方便临时使用？
+5. ~~**ProbeSpec 格式**~~：已定（2026-12-07）。两种都支持：YAML 用于多探针和可复用的 spec，一行式（`ufg record 'uprobe:libc:malloc' --value arg1`）用于临时排查；一行式在内部转换成同一个 ProbeSpec，走同一套校验。
 6. **大模型是否允许探针组合**：例如一次规划同时挂入口探针和「中间关键点」探针，生成多根火焰图。这样能力更强，但校验和开销预估更复杂。
 7. **大模型规划成功率的评测集**：需要准备一批真实排障描述和期望探针，作为 M7 的验收依据。

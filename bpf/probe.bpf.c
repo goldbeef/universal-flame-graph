@@ -1,26 +1,28 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * 自定义探针（ProbeSpec，DESIGN §9.3）的通用程序。
+ * The generic program for custom probes (ProbeSpec, DESIGN §9.3).
  *
- * 一个 spec 可以有多个探针。每个探针单独加载一份本 object，探针编号与取值参数写在各自的
- * .rodata 中；第一份之外的 object 通过 MapReplacements 共用第一份的 map（栈表、聚合表、
- * 入口表），因此所有探针的结果都在同一个 counts 里，按 probe_id 区分。
- * 这样不依赖 5.15+ 的 attach cookie，各探针也可以有不同的 tracepoint 字段偏移。
+ * A spec may have several probes. Each probe loads its own copy of this object, with its probe id and
+ * value parameters in its own .rodata; objects after the first share the first one's maps through
+ * MapReplacements (stack table, aggregation, entry table), so all probes land in the same counts,
+ * told apart by probe_id. This avoids the 5.15+ attach cookie, and probes can have different
+ * tracepoint field offsets.
  *
- * 程序按挂载点分两组，同组内的三个程序按取值模式选用：
- *   kprobe 类型（kprobe / kretprobe / uprobe / uretprobe 都用这一类型）
- *     kp_event  单点：count / arg / retval
- *     kp_entry  latency 入口：记下 {ts, 栈} 到 start[tid, probe]
- *     kp_exit   latency 出口：取出入口记录，累加耗时
- *   tracepoint 类型
- *     tp_event / tp_entry / tp_exit  同上，单点取值为 count / field
- * latency 的入口与出口可以是不同类型（例如 tracepoint 入口 + kretprobe 出口），默认按线程配对；
- * 入口和出口不在同一线程上时（如块设备请求：提交在进程里，完成在中断里），按 spec 的 match
- * 给出的一到两个值配对（tracepoint 字段或函数参数，入口和出口各自从自己的位置读出）。
+ * The programs come in two groups by attach point, and the three in a group are picked by value mode:
+ *   kprobe type (used by kprobe / kretprobe / uprobe / uretprobe)
+ *     kp_event  single point: count / arg / retval
+ *     kp_entry  latency entry: record {ts, stack} in start[tid, probe]
+ *     kp_exit   latency exit: take the entry record and add the elapsed time
+ *   tracepoint type
+ *     tp_event / tp_entry / tp_exit  as above; single points take count / field
+ * A latency entry and exit may be of different types (a tracepoint entry with a kretprobe exit, say)
+ * and pair by thread by default; when they are not on the same thread (block requests: issued in a
+ * process, completed in an interrupt), they pair by the one or two values of the spec's match
+ * (tracepoint fields or function arguments, read at entry and exit each from its own place).
  */
 #include "common.h"
 
-/* 取值来源，与 internal/collector/probe_linux.go 一致。 */
+/* Value sources, as in internal/collector/probe_linux.go. */
 #define VAL_COUNT	0
 #define VAL_ARG		1
 #define VAL_RETVAL	2
@@ -29,24 +31,26 @@
 const volatile __u32 probe_id = 0;
 const volatile __u32 value_src = VAL_COUNT;
 const volatile __u32 arg_index = 1;		/* VAL_ARG：1..6 */
-const volatile __u32 field_offset = 0;		/* VAL_FIELD：tracepoint 记录中的偏移 */
+const volatile __u32 field_offset = 0;		/* VAL_FIELD: offset in the tracepoint record */
 const volatile __u32 field_size = 8;		/* VAL_FIELD：1 / 2 / 4 / 8 */
-const volatile bool value_signed = false;	/* 负值（如返回 -errno）不计入 */
+const volatile bool value_signed = false;	/* negative values (such as -errno returns) are not counted */
 const volatile __u64 min_value = 0;
-const volatile __u64 max_value = 0;		/* 0 = 不限 */
-const volatile __u32 sample_every = 1;		/* 每 N 次事件记录一次（仅 count） */
-const volatile char targ_comm[TASK_COMM_LEN] = {};	/* 线程名精确匹配，空串 = 不过滤 */
-const volatile __u64 event_weight = 1;		/* pe_event：每个样本代表的事件数（按周期采样时为周期） */
-const volatile bool uprobe_entry = false;	/* 挂在用户态函数入口（uprobe）上，见 entry_caller */
+const volatile __u64 max_value = 0;		/* 0 = no limit */
+const volatile __u32 sample_every = 1;		/* record one event in N (count only) */
+const volatile char targ_comm[TASK_COMM_LEN] = {};	/* exact thread name; empty = no filter */
+const volatile __u64 event_weight = 1;		/* pe_event: events per sample (the period when sampling by period) */
+const volatile bool uprobe_entry = false;	/* attached at a user function entry (uprobe), see entry_caller */
 /*
- * 全系统采集时排除 ufg 自己：它在采集期间遍历 map、读 /proc 预取符号，会大量触发
- * vfs_read、rcu 等常见内核函数，结果会被它自己淹没。指定了 pid 时为 0（不排除）。
+ * System-wide, exclude ufg itself: while recording it walks maps and reads /proc to prefetch
+ * symbols, hitting common kernel functions such as vfs_read and rcu so often that it would drown
+ * the results. 0 (no exclusion) when a pid is given.
  */
 const volatile __u32 self_tgid = 0;
 
 /*
- * 按值配对（match）：match_n 个键（0 = 按线程配对），入口和出口各有一组读取方式。
- * src 为 VAL_ARG（off 是参数序号 1..6）或 VAL_FIELD（off / size 是 tracepoint 字段的偏移与大小）。
+ * Pairing by value (match): match_n keys (0 = pair by thread), each read one way at entry and one at exit.
+ * src is VAL_ARG (off is the argument number 1..6) or VAL_FIELD (off / size: the tracepoint field's
+ * offset and size).
  */
 #define MAX_MATCH 2
 const volatile __u32 match_n = 0;
@@ -57,14 +61,14 @@ const volatile __u32 exit_match_src[MAX_MATCH] = {};
 const volatile __u32 exit_match_off[MAX_MATCH] = {};
 const volatile __u32 exit_match_size[MAX_MATCH] = {};
 
-/* 与 internal/collector/probe_linux.go 中的 probeKey 布局一致。 */
+/* The layout of probeKey in internal/collector/probe_linux.go. */
 struct probe_key {
 	struct stack_key key;
 	__u32 probe_id;
 	__u32 pad;
 };
 
-/* 按线程配对时 k[0] = tid、k[1] = 0；按值配对时是 match 读出的值。 */
+/* Pairing by thread: k[0] = tid, k[1] = 0; pairing by value: the values match reads. */
 struct start_key {
 	__u64 k[MAX_MATCH];
 	__u32 probe_id;
@@ -84,8 +88,8 @@ struct {
 } counts SEC(".maps");
 
 /*
- * LRU：按值配对时，有的入口永远等不到出口（例如块设备请求被合并，完成时报的是另一个扇区），
- * 不能让这些条目把表占满。
+ * LRU: when pairing by value, some entries never see their exit (a merged block request completes
+ * with another sector, say), and they must not fill up the table.
  */
 struct {
 	__uint(type, BPF_MAP_TYPE_LRU_HASH);
@@ -94,7 +98,7 @@ struct {
 	__uint(max_entries, MAX_THREADS);
 } start SEC(".maps");
 
-/* sample_every 的计数器：每个 CPU 一份，下标是 probe_id。 */
+/* Counters for sample_every: per CPU, indexed by probe_id. */
 struct {
 	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
 	__type(key, __u32);
@@ -103,11 +107,12 @@ struct {
 } sample_ctr SEC(".maps");
 
 /*
- * 函数参数与返回值所在的寄存器。arm64 用 libbpf 的 PT_REGS_* 宏；x86_64 的宏要求 vmlinux.h
- * 里有 x86 版 struct pt_regs，而仓库中的 vmlinux.h 来自 arm64，因此按内核的布局
- * （arch/x86/include/asm/ptrace.h，入口代码依赖它，多年未变）自行声明。
- * 注意：x86 的 __x64_sys_* 系统调用包装函数只有一个参数（指向用户态 pt_regs 的指针），
- * 按参数取值时应挂在 tracepoint:syscalls:* 上。
+ * The registers of function arguments and return values. arm64 uses libbpf's PT_REGS_* macros; the
+ * x86_64 macros need the x86 struct pt_regs in vmlinux.h, but the repository's vmlinux.h is from
+ * arm64, so the kernel's layout (arch/x86/include/asm/ptrace.h, relied on by the entry code and
+ * unchanged for years) is declared here.
+ * Note: the x86 __x64_sys_* syscall wrappers take a single argument (a pointer to the user pt_regs),
+ * so for argument values attach to tracepoint:syscalls:* instead.
  */
 #if defined(__TARGET_ARCH_x86)
 struct ufg_x86_regs {
@@ -132,7 +137,7 @@ struct ufg_x86_regs {
 #define RETVAL(x)	PT_REGS_RC(x)
 #endif
 
-/* 当前任务是否通过 pid / tid / comm 过滤。 */
+/* Does the current task pass the pid / tid / comm filters? */
 static __always_inline bool current_allowed(void)
 {
 	__u64 id = bpf_get_current_pid_tgid();
@@ -155,7 +160,7 @@ static __always_inline bool current_allowed(void)
 	return true;
 }
 
-/* sample_every > 1 时，每 N 次事件只放行一次。 */
+/* With sample_every > 1, let one event in N through. */
 static __always_inline bool sampled(void)
 {
 	__u32 idx = probe_id;
@@ -181,9 +186,10 @@ static __always_inline bool value_allowed(__u64 v)
 }
 
 /*
- * uprobe 在函数的第一条指令上触发，此时函数还没有建立帧记录，它的调用者只在返回地址里：
- * arm64 是 LR，fill_current_key 已经取到；x86_64 是栈顶 [sp]，在这里读出来，同样交给
- * 用户态的 insertLeafCaller 补帧。只在函数入口成立，因此只用于 uprobe（不用于 uretprobe）。
+ * A uprobe fires at the function's first instruction, before it builds a frame record, so its caller
+ * is only in the return address: the LR on arm64, already taken by fill_current_key; [sp] on x86_64,
+ * read here, and likewise left to insertLeafCaller in user space. This only holds at function entry,
+ * so it is only for uprobes (not uretprobes).
  */
 static __always_inline void entry_caller(void *ctx, struct stack_key *k)
 {
@@ -210,8 +216,8 @@ static __always_inline void record(void *ctx, __u64 v)
 
 
 /*
- * 用 bpf_probe_read_kernel 读寄存器，而不是直接解引用 ctx：clang 会把 switch 合并成
- * 「ctx + 计算出的偏移」，校验器不允许解引用改过偏移的 ctx 指针。
+ * Read registers with bpf_probe_read_kernel instead of dereferencing ctx: clang merges the switch into
+ * "ctx + computed offset", and the verifier rejects dereferencing a ctx pointer with a modified offset.
  */
 static __always_inline __u64 reg_arg_n(struct pt_regs *ctx, __u32 n)
 {
@@ -233,7 +239,7 @@ static __always_inline __u64 reg_arg(struct pt_regs *ctx)
 	return reg_arg_n(ctx, arg_index);
 }
 
-/* 读 tracepoint 记录中的字段；有符号字段做符号扩展，以便 value_signed 判断负值。 */
+/* Reads a field of the tracepoint record, sign-extending signed fields so value_signed sees negatives. */
 static __always_inline __u64 tp_field_at(void *ctx, __u32 field_offset, __u32 field_size, bool value_signed)
 {
 	__u64 v = 0;
@@ -268,7 +274,7 @@ static __always_inline __u64 tp_field(void *ctx)
 	return tp_field_at(ctx, field_offset, field_size, value_signed);
 }
 
-/* 填入口表的键：按线程，或按 match 从入口（is_exit = false）或出口读出的值。 */
+/* Fills the entry table key: by thread, or the match values read at entry (is_exit = false) or exit. */
 static __always_inline void start_key_of(void *ctx, bool is_exit, struct start_key *sk)
 {
 	sk->k[0] = (__u32)bpf_get_current_pid_tgid();
@@ -303,12 +309,12 @@ static __always_inline void entry(void *ctx)
 	fill_current_key(ctx, &sv.key.key);
 	entry_caller(ctx, &sv.key.key);
 	sv.key.probe_id = probe_id;
-	sv.ts = bpf_ktime_get_ns();	/* 抓栈之后再取时间，不把抓栈的开销算进耗时 */
+	sv.ts = bpf_ktime_get_ns();	/* after taking the stack, so its cost is not counted */
 	if (bpf_map_update_elem(&start, &sk, &sv, BPF_ANY))
 		count_err(ERR_START_FULL);
 }
 
-/* 出口不做 pid / comm 过滤：按值配对时出口常在中断或别的线程里，只有被过滤放行的入口才有记录。 */
+/* No pid / comm filter at exit: paired by value, exits often run in interrupts or other threads, and only entries that passed the filters have records. */
 static __always_inline void exit(void *ctx)
 {
 	struct start_key sk;
@@ -382,8 +388,8 @@ int tp_exit(void *ctx)
 }
 
 /*
- * perf 事件（perf:sw:* / perf:hw:*）：由内核按周期或频率采样，每个样本记 event_weight。
- * 不用 sample_every：采样已经在内核里做了。
+ * Perf events (perf:sw:* / perf:hw:*): the kernel samples by period or frequency; each sample counts
+ * event_weight. No sample_every: the kernel already samples.
  */
 SEC("perf_event")
 int pe_event(struct bpf_perf_event_data *ctx)

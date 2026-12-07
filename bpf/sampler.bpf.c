@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * 通用 perf_event 采样器：on-cpu 与 pagefault 共用这一个程序，
- * 区别只在用户态打开的 perf 事件：
- *   on-cpu    : PERF_TYPE_SOFTWARE / PERF_COUNT_SW_CPU_CLOCK，按频率采样
- *   pagefault : PERF_TYPE_SOFTWARE / PERF_COUNT_SW_PAGE_FAULTS[_MAJ|_MIN]，按周期采样
- * 将来任意 perf 事件（cache-miss、context-switch、硬件计数器……）都可以复用它。
+ * A generic perf_event sampler: on-cpu and pagefault share this program and differ only in the
+ * perf event user space opens:
+ *   on-cpu    : PERF_TYPE_SOFTWARE / PERF_COUNT_SW_CPU_CLOCK, sampled by frequency
+ *   pagefault : PERF_TYPE_SOFTWARE / PERF_COUNT_SW_PAGE_FAULTS[_MAJ|_MIN], sampled by period
+ * Any other perf event (cache misses, context switches, hardware counters, ...) can reuse it.
  *
- * value = 触发次数；用户态再乘以采样周期得到事件总数。
+ * value = number of hits; user space multiplies by the period to get the event count.
  */
 #include "common.h"
 

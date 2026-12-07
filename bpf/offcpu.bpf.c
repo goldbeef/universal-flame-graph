@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Off-CPU 时间。
+ * Off-CPU time.
  *
- * sched_switch 触发时 current 仍是 prev，因此：
- *   1. prev 被换下：在 prev 自己的上下文里抓栈（此时栈顶正是 schedule()，
- *      其下就是导致阻塞的调用路径），连同时间戳存入 start[prev.tid]；
- *   2. next 被换上：取出 start[next.tid]，阻塞时长 = now - ts，累加到 counts[栈]。
+ * When sched_switch fires, current is still prev, so:
+ *   1. prev leaves: take its stack in its own context (the top is schedule(),
+ *      below it the path that blocked) and store it with a timestamp in start[prev.tid];
+ *   2. next runs: take start[next.tid]; blocked time = now - ts, added to counts[stack].
  *
- * value 单位为纳秒。
+ * Values are nanoseconds.
  */
 #include "common.h"
 
@@ -38,7 +38,7 @@ int BPF_PROG(sched_switch, bool preempt, struct task_struct *prev, struct task_s
 	__u32 tid;
 	__u64 delta;
 
-	/* 1. prev 下 CPU */
+	/* 1. prev leaves the CPU */
 	if (task_allowed(prev->tgid, prev->pid) && state_allowed(get_task_state(prev))) {
 		sv.ts = now;
 		fill_current_key(ctx, &sv.key);
@@ -47,7 +47,7 @@ int BPF_PROG(sched_switch, bool preempt, struct task_struct *prev, struct task_s
 			count_err(ERR_START_FULL);
 	}
 
-	/* 2. next 上 CPU */
+	/* 2. next gets the CPU */
 	tid = next->pid;
 	svp = bpf_map_lookup_elem(&start, &tid);
 	if (!svp)

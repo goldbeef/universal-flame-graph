@@ -1,20 +1,20 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Off-Wake 时间：把「阻塞栈」和「唤醒者栈」拼成一条，以阻塞时长加权。
+ * Off-wake time: the blocked stack joined with the waker's stack, weighted by the blocked time.
  *
- *   sched_switch(prev) : prev 阻塞，抓 prev 的栈 → start[prev.tid]
- *   sched_waking(p)    : 若 p 在 start 中，抓唤醒者（current）的栈 → wakers[p.tid]
- *   sched_switch(next) : next 恢复运行，delta = now - start.ts，
- *                        counts[{阻塞栈, 唤醒者栈}] += delta
+ *   sched_switch(prev) : prev blocks; its stack → start[prev.tid]
+ *   sched_waking(p)    : if p is in start, the waker's (current's) stack → wakers[p.tid]
+ *   sched_switch(next) : next runs again, delta = now - start.ts,
+ *                        counts[{blocked stack, waker stack}] += delta
  *
- * 只追溯一层唤醒者。多层唤醒链（chain graph）见 DESIGN.md 的路线图。
+ * Only one level of wakers. Wakeup chains (chain graphs) are on the roadmap in DESIGN.md.
  */
 #include "common.h"
 
-/* 与 internal/collector/types_linux.go 中的 offwakeKey 保持相同布局。 */
+/* Keep the layout of offwakeKey in internal/collector/offwake_linux.go. */
 struct offwake_key {
 	struct stack_key target;
-	struct stack_key waker;		/* 未观察到唤醒者时各栈 id 为 -1、comm 为空 */
+	struct stack_key waker;		/* without an observed waker: stack ids -1, empty comm */
 };
 
 struct start_val {

@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * 所有火焰图 BPF 程序共享的定义：栈 key、过滤配置、栈表、统计计数与辅助函数。
- * 每个 .bpf.c 独立编译成一个 BPF object，因此这里定义的 map 在各 object 中各有一份。
+ * Definitions shared by all flame graph BPF programs: the stack key, filter configuration, stack
+ * table, counters and helpers.
+ * Each .bpf.c compiles into its own BPF object, so every object has its own copy of these maps.
  */
 #ifndef __UFG_COMMON_H
 #define __UFG_COMMON_H
@@ -20,24 +21,24 @@
 #define EFAULT	14
 #define EEXIST	17
 
-/* 与 internal/collector/bpf_linux.go 中的 stackKey 严格保持相同布局。 */
+/* Keep exactly the layout of stackKey in internal/collector/bpf_linux.go. */
 struct stack_key {
 	__u32 tgid;
 	__u32 tid;
-	__s32 user_stack_id;	/* <0 表示无用户栈 */
-	__s32 kern_stack_id;	/* <0 表示无内核栈 */
-	char comm[TASK_COMM_LEN];	/* 线程名 */
-	char pcomm[TASK_COMM_LEN];	/* 进程名：线程组 leader 的 comm */
-	__u64 user_lr;		/* 用户态链接寄存器（arm64 x30）；0 表示未取得。见 current_user_lr */
-	__u64 user_hash;	/* user_stack_id 为 USTACK_DWARF 时：栈在 ustacks 中的键（见 unwind.h） */
+	__s32 user_stack_id;	/* <0: no user stack */
+	__s32 kern_stack_id;	/* <0: no kernel stack */
+	char comm[TASK_COMM_LEN];	/* thread name */
+	char pcomm[TASK_COMM_LEN];	/* process name: the comm of the thread group leader */
+	__u64 user_lr;		/* user link register (arm64 x30); 0 if not captured. See current_user_lr */
+	__u64 user_hash;	/* when user_stack_id is USTACK_DWARF: the key of the stack in ustacks (see unwind.h) */
 };
 
-/* ---- 由用户态在加载前写入 .rodata，校验器会据此做死代码消除 ---- */
-const volatile __u32 targ_tgid = 0;		/* 0 = 不过滤 */
-const volatile __u32 targ_tid = 0;		/* 0 = 不过滤 */
+/* ---- set in .rodata by user space before loading; the verifier prunes dead code by them ---- */
+const volatile __u32 targ_tgid = 0;		/* 0 = no filter */
+const volatile __u32 targ_tid = 0;		/* 0 = no filter */
 const volatile bool user_stacks = true;
 const volatile bool kernel_stacks = true;
-const volatile bool include_idle = false;	/* 是否统计 swapper/idle (tid 0) */
+const volatile bool include_idle = false;	/* count swapper/idle (tid 0) */
 
 struct {
 	__uint(type, BPF_MAP_TYPE_STACK_TRACE);
@@ -46,11 +47,11 @@ struct {
 	__uint(max_entries, MAX_STACKS);
 } stacks SEC(".maps");
 
-/* 丢失事件统计，用户态读取后写进 Profile.Lost 并提示用户调大 map。 */
+/* Lost event counters; user space reads them into Profile.Lost and suggests larger maps. */
 enum ufg_err {
-	ERR_STACK_COLLISION = 0,	/* bpf_get_stackid 返回 -EEXIST：栈表冲突/已满 */
-	ERR_COUNTS_FULL,		/* 聚合 map 已满 */
-	ERR_START_FULL,			/* 线程状态 map 已满 */
+	ERR_STACK_COLLISION = 0,	/* bpf_get_stackid returned -EEXIST: stack table collision / full */
+	ERR_COUNTS_FULL,		/* aggregation map full */
+	ERR_START_FULL,			/* thread state map full */
 	ERR_MAX,
 };
 
@@ -81,26 +82,29 @@ static __always_inline bool task_allowed(__u32 tgid, __u32 tid)
 }
 
 /*
- * 当前任务的用户态链接寄存器。
+ * The user link register of the current task.
  *
- * 内核沿帧指针回溯用户栈：第一帧是 PC，之后依次是各帧记录里保存的返回地址。若叶子函数
- * 没有建立帧记录（小的 libc 系统调用包装、手写汇编等），它的调用者的返回地址只在 LR 中，
- * 不在任何帧记录里，于是叶子的直接调用者会从栈中消失。这里把 LR 一并记下，由用户态判断
- * 是否需要补上这一帧（internal/collector/frames.go 的 insertLeafCaller）。
+ * The kernel walks user stacks by frame pointer: the first frame is the PC, then the return
+ * addresses saved in each frame record. When the leaf function has no frame record (small libc
+ * syscall wrappers, hand-written assembly, ...), its caller's return address is only in the LR, in no
+ * frame record, so the leaf's direct caller disappears from the stack. The LR is recorded too, and
+ * user space decides whether to insert that frame (insertLeafCaller in internal/collector/frames.go).
  *
- * task_pt_regs 保存的是任务最近一次从用户态进入内核时的寄存器：对系统调用、缺页、
- * 用户态被时钟中断打断都适用。bpf_task_pt_regs 需要 5.15+，旧内核上返回 0（不补帧）。
+ * task_pt_regs holds the registers from the task's last entry from user space into the kernel: right
+ * for syscalls, page faults and user code interrupted by the timer. bpf_task_pt_regs needs 5.15+;
+ * older kernels return 0 (no frame inserted).
  *
- * x86_64 没有链接寄存器，叶子还没建立帧记录（或根本不建立）时，返回地址在栈顶 [sp]。
- * 但函数中间的 [sp] 多半是局部变量或保存的寄存器，所以只有当它前面紧挨着一条 call 指令
- * 时才当作候选返回地址（x86_after_call）；用户态的 insertLeafCaller 再做同样的校验。
+ * x86_64 has no link register; while the leaf has not built a frame record (or never does), the
+ * return address is at the top of the stack, [sp]. In the middle of a function [sp] is mostly locals
+ * or saved registers, so it is a candidate return address only when a call instruction directly
+ * precedes it (x86_after_call); insertLeafCaller in user space checks the same again.
  */
 #if defined(__TARGET_ARCH_x86)
-#define X86_PT_REGS_SP	(19 * 8)	/* struct pt_regs 中 sp 的偏移（arch/x86/include/asm/ptrace.h） */
+#define X86_PT_REGS_SP	(19 * 8)	/* offset of sp in struct pt_regs (arch/x86/include/asm/ptrace.h) */
 
 /*
- * b 是地址 ret 之前的 8 个字节（b[7] 紧挨 ret）。判断 ret 前面是否恰好是一条 call 指令：
- * E8 rel32（5 字节），或 FF /2 的间接调用（2–7 字节，含 SIB、disp8/disp32、RIP 相对寻址）。
+ * b holds the 8 bytes before address ret (b[7] right before ret). Is ret directly preceded by a call:
+ * E8 rel32 (5 bytes), or an FF /2 indirect call (2-7 bytes, with SIB, disp8/disp32, RIP-relative)?
  */
 static __always_inline bool x86_after_call(const __u8 *b)
 {
@@ -114,11 +118,11 @@ static __always_inline bool x86_after_call(const __u8 *b)
 		if (b[8 - k] != 0xFF)
 			continue;
 		modrm = b[9 - k];
-		if (((modrm >> 3) & 7) != 2)	/* reg 字段为 2：call */
+		if (((modrm >> 3) & 7) != 2)	/* reg field 2: call */
 			continue;
 		mod = modrm >> 6;
 		rm = modrm & 7;
-		if (mod != 3 && rm == 4) {	/* 带 SIB 字节 */
+		if (mod != 3 && rm == 4) {	/* with a SIB byte */
 			if (k < 3)
 				continue;
 			len++;
@@ -141,7 +145,7 @@ static __always_inline __u64 current_user_lr(void)
 #if defined(__TARGET_ARCH_arm64)
 	if (!bpf_core_enum_value_exists(enum bpf_func_id, BPF_FUNC_task_pt_regs))
 		return 0;
-	/* arm64 的 pt_regs 以 user_pt_regs 开头；不用 PT_REGS_RET_CORE，它的 const 转换会触发新版 clang 的告警 */
+	/* arm64 pt_regs starts with user_pt_regs; not PT_REGS_RET_CORE, whose const cast warns in newer clang */
 	struct user_pt_regs *regs = (struct user_pt_regs *)bpf_task_pt_regs(bpf_get_current_task_btf());
 
 	if (!regs)
@@ -168,7 +172,7 @@ static __always_inline __u64 current_user_lr(void)
 
 #include "unwind.h"
 
-/* 采集「当前任务」的栈：只能在当前任务上下文中调用。 */
+/* Takes the stacks of the current task: call only in the current task's context. */
 static __always_inline void fill_current_key(void *ctx, struct stack_key *key)
 {
 	__u64 id = bpf_get_current_pid_tgid();
@@ -177,7 +181,7 @@ static __always_inline void fill_current_key(void *ctx, struct stack_key *key)
 	key->tgid = id >> 32;
 	key->tid = (__u32)id;
 	bpf_get_current_comm(&key->comm, sizeof(key->comm));
-	/* 在内核里读进程名，而不是事后读 /proc/<pid>/comm：短命进程届时可能已经退出。 */
+	/* Read the process name in the kernel, not later from /proc/<pid>/comm: short-lived processes may be gone by then. */
 	struct task_struct *task = (struct task_struct *)bpf_get_current_task();
 	BPF_CORE_READ_STR_INTO(&key->pcomm, task, group_leader, comm);
 
@@ -186,7 +190,7 @@ static __always_inline void fill_current_key(void *ctx, struct stack_key *key)
 	if (user_stacks && !dwarf_user_stack(key)) {
 		ret = bpf_get_stackid(ctx, &stacks, BPF_F_USER_STACK);
 		key->user_stack_id = ret;
-		/* -EFAULT 表示没有用户栈（内核线程），属正常情况 */
+		/* -EFAULT means no user stack (a kernel thread), which is normal */
 		if (ret == -EEXIST)
 			count_err(ERR_STACK_COLLISION);
 		if (ret >= 0)
@@ -202,7 +206,7 @@ static __always_inline void fill_current_key(void *ctx, struct stack_key *key)
 	}
 }
 
-/* 在 map 中对 key 累加 delta，map 满时计入统计。 */
+/* Adds delta to key in the map, counting a loss when the map is full. */
 static __always_inline void add_value(void *map, const void *key, __u64 delta)
 {
 	__u64 zero = 0;
@@ -220,9 +224,9 @@ static __always_inline void add_value(void *map, const void *key, __u64 delta)
 	__sync_fetch_and_add(val, delta);
 }
 
-/* ---- 调度相关（offcpu / wakeup / offwake 共用） ---- */
+/* ---- scheduler (shared by offcpu / wakeup / offwake) ---- */
 
-/* 5.14 把 task_struct::state 改名为 __state，用 CO-RE 兼容新旧内核。 */
+/* 5.14 renamed task_struct::state to __state; CO-RE handles both. */
 struct task_struct___o {
 	volatile long int state;
 } __attribute__((preserve_access_index));
@@ -241,17 +245,17 @@ static __always_inline long get_task_state(void *task)
 }
 
 /*
- * 阻塞状态过滤位：
- *   bit0 = R  被抢占（state == TASK_RUNNING，属于 CPU 竞争而非主动阻塞）
- *   bit1 = S  可中断睡眠（锁、网络、futex、epoll 等）
- *   bit2 = D  不可中断睡眠（磁盘 I/O、部分内核锁）
+ * Blocked-state filter bits:
+ *   bit0 = R  preempted (state == TASK_RUNNING: CPU contention, not blocking)
+ *   bit1 = S  interruptible sleep (locks, network, futex, epoll, ...)
+ *   bit2 = D  uninterruptible sleep (disk I/O, some kernel locks)
  */
 #define STATE_R	(1U << 0)
 #define STATE_S	(1U << 1)
 #define STATE_D	(1U << 2)
 
 const volatile __u32 state_mask = STATE_R | STATE_S | STATE_D;
-const volatile __u64 min_block_ns = 1000;		/* 小于 1us 的阻塞视为噪音 */
+const volatile __u64 min_block_ns = 1000;		/* blocks under 1us are noise */
 const volatile __u64 max_block_ns = (__u64)-1;
 
 static __always_inline bool state_allowed(long state)

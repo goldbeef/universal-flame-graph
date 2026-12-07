@@ -1,29 +1,29 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Wakeup 时间：记录「唤醒者」的栈，并以被唤醒线程（wakee）的阻塞时长加权。
+ * Wakeup time: the waker's stack, weighted by how long the woken thread (the wakee) was blocked.
  *
- *   sched_switch : wakee 阻塞下 CPU，记录 start[wakee.tid] = now
- *   sched_waking : 在唤醒者上下文中触发（try_to_wake_up 入口），
- *                  抓 current（唤醒者）的栈，delta = now - start[wakee.tid]
+ *   sched_switch : the wakee blocks and leaves the CPU; start[wakee.tid] = now
+ *   sched_waking : fires in the waker's context (the entry of try_to_wake_up);
+ *                  take current's (the waker's) stack, delta = now - start[wakee.tid]
  *
- * 用 sched_waking 而不是 sched_wakeup：后者在远程唤醒（ttwu_queue）时
- * 可能运行在目标 CPU 上，current 不再是真正的唤醒者。
+ * sched_waking rather than sched_wakeup: for remote wakeups (ttwu_queue) the latter may run on the
+ * target CPU, where current is no longer the real waker.
  *
- * 过滤条件（-p/-t、state）作用于 wakee：回答的是「谁唤醒了我关心的线程」。
+ * Filters (-p/-t, state) apply to the wakee: the question is "who wakes the threads I care about".
  */
 #include "common.h"
 
-/* 与 internal/collector/wakeup_linux.go 中的 wakeupKey 保持相同布局。 */
+/* Keep the layout of wakeupKey in internal/collector/wakeup_linux.go. */
 struct wakeup_key {
 	struct stack_key waker;
-	char target_comm[TASK_COMM_LEN];	/* 被唤醒线程的线程名 */
-	char target_pcomm[TASK_COMM_LEN];	/* 被唤醒线程的进程名 */
+	char target_comm[TASK_COMM_LEN];	/* thread name of the woken thread */
+	char target_pcomm[TASK_COMM_LEN];	/* process name of the woken thread */
 };
 
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__type(key, __u32);	/* wakee tid */
-	__type(value, __u64);	/* 阻塞开始时间 */
+	__type(value, __u64);	/* when blocking started */
 	__uint(max_entries, MAX_THREADS);
 } start SEC(".maps");
 
@@ -41,14 +41,14 @@ int BPF_PROG(sched_switch, bool preempt, struct task_struct *prev, struct task_s
 	__u32 tid;
 	long state = get_task_state(prev);
 
-	/* 只关心真正睡眠（会被唤醒）的线程；被抢占的线程不会经过 ttwu。 */
+	/* Only threads that really sleep (and will be woken); preempted threads never pass ttwu. */
 	if (state != 0 && state_allowed(state) && task_allowed(prev->tgid, prev->pid)) {
 		tid = prev->pid;
 		if (bpf_map_update_elem(&start, &tid, &now, BPF_ANY))
 			count_err(ERR_START_FULL);
 	}
 
-	/* 没有被我们观察到唤醒就上 CPU 的线程，清理残留状态。 */
+	/* A thread that runs without a wakeup we saw: clear its leftover state. */
 	tid = next->pid;
 	bpf_map_delete_elem(&start, &tid);
 	return 0;
@@ -69,7 +69,7 @@ int BPF_PROG(sched_waking, struct task_struct *p)
 	if (!block_time_allowed(delta))
 		return 0;
 
-	/* 唤醒者可能是中断/软中断上下文里被打断的任意任务（含 idle），不做 task 过滤。 */
+	/* The waker may be any task interrupted by an irq/softirq (idle included): no task filter. */
 	fill_current_key(ctx, &key.waker);
 	bpf_probe_read_kernel_str(&key.target_comm, sizeof(key.target_comm), p->comm);
 	BPF_CORE_READ_STR_INTO(&key.target_pcomm, p, group_leader, comm);

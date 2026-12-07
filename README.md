@@ -105,7 +105,7 @@ eBPF 沿帧指针回溯用户栈，栈的质量取决于被观测的程序：
 ## 开发
 
 ```bash
-make check      # gofmt + vet + 单元测试（任意平台）
+make check      # gofmt + vet + 单元测试（任意平台；CI 在 Linux 与 macOS 上运行它，见 .github/workflows/check.yml）
 make generate   # 重新编译 BPF 程序：需要支持 BPF 目标的 clang（macOS 用 Homebrew llvm）和 bpf/vmlinux.h
 make vmlinux    # 在 Linux 上用 bpftool 生成 bpf/vmlinux.h
 ```

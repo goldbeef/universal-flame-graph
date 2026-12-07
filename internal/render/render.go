@@ -10,7 +10,7 @@ import (
 	"ufg/internal/profile"
 )
 
-// Formats 列出支持的输出格式。html 在 M4 加入。
+// Formats 列出支持的输出格式（交互式 HTML 在路线图中，见 DESIGN.md §11）。
 var Formats = []string{"svg", "folded"}
 
 // FormatFromPath 按扩展名推断输出格式，无法推断时返回 svg。

@@ -51,7 +51,7 @@
                                   ▼                                                  │
                     profile.Profile{Type, Unit, Samples[]} ◄────── ReadFolded ───────┘
                                   ▼
-                     Render：folded / SVG / HTML
+                     Render：folded / SVG
 ```
 
 ### 2.2 内核侧（全部预编译，CO-RE）
@@ -77,7 +77,7 @@
 | `internal/planner` | RecipePlanner、LLMPlanner（可选，只输出 ProbeSpec） |
 | `internal/envprobe` | 查内核函数、tracepoint、ELF 符号（CLI 和大模型共用） |
 | `internal/symbolize` | 内核与用户态符号化 |
-| `internal/render` | folded、SVG、HTML，按类型配色 |
+| `internal/render` | folded、可交互 SVG，按类型配色（HTML 在路线图中） |
 
 ### 2.4 核心设计原则
 
@@ -106,9 +106,8 @@
 - **已知限制**：短命进程在被预取前退出时无法符号化（v2 用 exec/exit 钩子解决）；进程频繁创建时栈表冲突较多，可用 `--stack-storage` 缓解。
 - **调试文件**：被 strip 的二进制按 build-id / `.gnu_debuglink` 查找调试文件并合并符号表（§5.3）。单元测试用 `internal/symbolize/testdata/debuginfo/` 中的样本覆盖全部查找位置及 CRC、build-id 不匹配时的拒绝；集成验证见下方 `oncpu_demo_stripped`。
 - **无帧记录的叶子函数（arm64）**：叶子函数没有建立帧记录时，调用者的返回地址只在 LR 中，仅靠帧指针回溯会丢掉叶子的直接调用者（例如 `__pthread_mutex_unlock_usercnt → __lll_lock_wake` 中的前者）。BPF 侧经 `bpf_task_pt_regs` 记下用户态 LR（`stack_key.user_lr`），用户态在「LR ≠ 栈中第二帧、LR 不在叶子函数内、LR 可解析」时补上这一帧（`insertLeafCaller`），因此不会像 perf 那样产生重复帧。需要 5.15+（更早的内核自动跳过）；x86 尚未支持。
-- **M4 进行中**：
+- **M4 已完成**（交互式 HTML 与进程退出前快照移入路线图，见 §11）：
   - 已完成：C++ / Rust 符号还原（`--demangle short|full|none`）；JIT 符号（`/tmp/perf-<pid>.map`）。C demo 验证：`cpp_demo` 默认得到 `main → ufg::Engine::run_a → ufg::Worker<2>::spin`，`--demangle full` 得到带参数的 `ufg::Engine::run_a(long)`，均无残留的 mangled 名字；`jit_demo` 在匿名映射中生成两段相同的代码，按 perf map 区分为 `jit_spin_a` / `jit_spin_b`（比例约 2:1），JIT 帧标为 `_[j]`，其调用者 `jit_call` 由 LR 补回。
-  - 未完成：交互式 HTML、进程退出前快照。
 - **未写**：`probe.bpf.c` 及 spec、recipe、planner（M5 起）。
 
 ---
@@ -363,7 +362,9 @@ type Symbolizer interface {
 | C++/Rust | 用 `github.com/ianlancetaylor/demangle` 还原 Itanium C++（`_Z…`）和 Rust（旧式与 v0）符号，ELF 与 JIT 名字都适用。`--demangle short`（默认）去掉参数列表和 `[clone .cold]` 等后缀：火焰图方块通常放不下参数，同一函数的克隆体也应合并；`full` 保留完整签名，用于区分重载；`none` 保留原始符号。Rust 旧式符号末尾的哈希总会去掉 |
 | 失败 | 输出 `[unknown]` 或 `module+0xoff` |
 
-**进程提前退出**：off-cpu 场景下短命进程很常见，采集结束时 `/proc/<pid>` 可能已经不在了。v1 的缓解办法是在采集过程中周期性（例如每秒）对新出现的 tgid 快照一次 maps。v2 改为挂 `sched_process_exec/exit`，在进程退出前完成快照。
+**进程提前退出**：采集期间每 200ms 预取一次活跃进程的 maps 与 ELF 符号，长期运行的服务（本工具的主要对象）因此不受影响，采集期间退出也无妨。仍有三个缺口：活不到一次预取的短命进程（构建、脚本、CI）用户栈为 `[unknown]`；进程原地 exec 后，exec 之前的栈可能按新映射解析；dlclose 后地址被复用。
+
+路线图中的方案（2026-12-07 评估，因主要对象是长期服务而推迟）：像 perf 一样打开一个不采样的 perf 事件（`PERF_COUNT_SW_DUMMY`，开启 `mmap2`/`comm`/`task`），由内核推送 MMAP2 / FORK / EXEC / EXIT 记录，自己维护每个进程的映射表；收到可执行映射时立即加载 ELF（此时进程仍在，`/proc/<pid>/root` 可用），按事件里的设备号与 inode 复用符号缓存；事件丢失或内核不支持时退回 200ms 轮询。需要自己解析 perf 环形缓冲区（cilium/ebpf 的 perf reader 只处理 BPF 输出），约 300–400 行。不采用的做法：挂 `sched_process_exit`（此时 mm 已释放，maps 为空）；只在 exec 时通知预取（仍有竞争，exec 时库尚未加载）。
 
 ### 5.4 渲染（`internal/render`）
 
@@ -371,7 +372,7 @@ type Symbolizer interface {
 |---|---|
 | `folded` | 见 §3.4 |
 | `svg` | 自己实现 flamegraph.pl 的布局：子节点按字母序排列，宽度与 Total 成比例，宽度小于 0.1px 的节点裁掉；每个矩形带 `<title>` tooltip（名称、值、百分比）；内嵌少量 JS 实现点击缩放和搜索 |
-| `html` | 嵌入 JSON 树和一个 JS 视图，支持缩放、搜索、icicle/倒置切换、按 Role 和 Kind 高亮 |
+| `html`（路线图） | 嵌入 JSON 树和一个 JS 视图，支持缩放、搜索、icicle/倒置切换、按 Role 和 Kind 高亮；面向 SVG 渲染吃力的超大图 |
 | `pprof`（路线图） | 可以导入 Go 生态和 Grafana 等工具 |
 
 **on-cpu 的数值**：数据始终是样本数（folded 输出因此与 flamegraph.pl / BCC / perf 兼容）；已知采样频率时，标题和 tooltip 同时显示估算的 CPU 时间（样本数 ÷ 频率），例如 `Total: 491 samples ≈ 4.96s CPU @ 99Hz`、`path_a_leaf (331 samples ≈ 3.34s CPU, 67.41%)`。时间比样本数直观，并且不同采样频率下可以直接比较（样本数不能）；它是估算值，样本少时误差大，多核上可超过墙钟时间。`ufg record` 自动带上频率；`ufg render` 渲染 folded 文件时用 `--freq 99` 提供，否则只显示样本数。
@@ -399,7 +400,7 @@ ufg render --type oncpu --freq 99 in.folded        # on-cpu：同时显示估算
 通用 flags:
   -p, --pid N          只看某进程          -t, --tid N        只看某线程
   -d, --duration 10s   采集时长（Ctrl-C 可提前结束）
-  -o, --output FILE    按扩展名推断格式（.svg/.html/.folded），或用 --format 指定
+  -o, --output FILE    按扩展名推断格式（.svg/.folded），或用 --format 指定
   --user-only / --kernel-only / --include-idle
   --comm both|process|thread   栈根部用进程名、线程名或两者（默认 both，见 §3.3）
   --demangle short|full|none   C++/Rust 符号的显示方式（默认 short：不带参数）
@@ -417,7 +418,7 @@ offcpu/wakeup/offwake:
 ```bash
 sudo ufg record oncpu   -p $(pgrep nginx) -d 30s -o nginx-cpu.svg
 sudo ufg record offcpu  --state D -d 10s -o io-wait.svg
-sudo ufg record offwake -p 1234 --min-block 1ms -o lock.html
+sudo ufg record offwake -p 1234 --min-block 1ms -o lock.svg
 sudo ufg record pagefault -p 1234 -o mem.svg
 ufg render -i offwaketime.folded --type offwake -o ow.svg     # 渲染 BCC 的输出
 ```
@@ -718,7 +719,7 @@ universal-flame-graph/
     ├── planner/             # Planner 接口；recipe / llm 两种实现；工具定义
     ├── envprobe/            # 查询内核函数、tracepoint、ELF 符号（CLI 与大模型共用）
     ├── symbolize/           # kallsyms、ELF、perf-map
-    └── render/              # svg、html、palettes（跨平台）
+    └── render/              # svg、palettes（跨平台）
 ```
 
 ---
@@ -730,11 +731,11 @@ universal-flame-graph/
 | **M1 骨架** | 数据模型、folded 读写、SVG 渲染、`ufg render`、内核符号化 | 能离线渲染 BCC/perf 的 folded 输出 |
 | **M2 on-cpu / off-cpu** | sampler、offcpu、用户态 ELF 符号化 | 与 `perf record -g` 和 BCC offcputime 的结果趋势一致 |
 | **M3 wakeup / offwake / pagefault** | 剩余三种类型、offwake 双色布局 | 用合成负载验证：管道读写、mutex 争用、mmap 大量触页 |
-| **M4 体验** | 交互式 HTML、JIT map、demangle、进程退出前快照 | — |
+| **M4 体验**（已完成） | C++/Rust demangle、JIT perf map | `cpp_demo`、`jit_demo` 栈完整且名字正确 |
 | **M5 ProbeSpec** | `probe.bpf.c`、spec 解析与 Validator、预探测、`ufg probe ls`、`ufg record -f` | 手写 spec 能跑通 count / latency / arg 三种模式，覆盖 kprobe、uprobe、tracepoint |
 | **M6 配方库** | 首批约 10 个配方、`ufg recipes`、RecipePlanner；pagefault 和 oncpu 迁移为配方 | 常见描述无需大模型即可命中 |
 | **M7 大模型规划器（可选）** | LLMPlanner、工具集、脱敏、Plan 保存与确认流程 | 一组评测描述的规划成功率（符号真实且通过校验）达到目标 |
-| **路线图** | 差分火焰图、chain graph（多层唤醒）、`.eh_frame` 展开、cgroup 过滤、pprof 导出、USDT、按字段配对（`match`）、`ufg explain` | — |
+| **路线图** | 交互式 HTML（超大图）、进程退出前快照（perf mmap 事件，见 §5.3）、差分火焰图、chain graph（多层唤醒）、`.eh_frame` 展开、cgroup 过滤、pprof 导出、USDT、按字段配对（`match`）、`ufg explain` | — |
 
 ---
 

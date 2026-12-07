@@ -10,6 +10,7 @@
 另外核对两条路径的权重比例、总量，以及 on-cpu 与 perf 的一致性。
 """
 import os
+import platform
 import sys
 
 failures = 0
@@ -464,6 +465,10 @@ def verify_debuginfo(out, secs):
 
 def verify_leaf(out, secs):
     print("[frameless leaf] leaf_demo: callers of naked (frame-record-less) leaf functions must not be dropped")
+    if platform.machine() != "aarch64":
+        # 调用者靠 LR 补回，只实现了 arm64；x86_64 上返回地址在栈顶，尚未处理（DESIGN §7.3）。
+        print("  SKIP  only implemented on arm64 (machine is %s)" % platform.machine())
+        return
     for name, mid, leaf, kpath in (("leaf-oncpu", "spin_mid", "naked_spin", None),
                                    ("leaf-offcpu", "sleep_mid", "naked_nanosleep", ["*sys_nanosleep", "hrtimer_nanosleep", "do_nanosleep", "schedule"])):
         samples = [s for s in load(os.path.join(out, name + ".folded")) if s[0][0].name == "leaf_demo"]

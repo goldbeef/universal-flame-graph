@@ -49,24 +49,50 @@ test-linux-bin:
 	done
 
 # 交叉编译 C 演示程序（test/cdemo），用于验证栈的正确性；需要 lld 与 Ubuntu 22.04 arm64 sysroot
-SYSROOT ?= bin/sysroot
+# C 演示程序（test/cdemo）。在 Linux 上默认用本机 clang 编译本机架构；
+# 在 macOS 上用 Homebrew 的 clang + lld 和下载的 Ubuntu 22.04 sysroot 交叉编译，
+# CDEMO_ARCH 选择 arm64（默认）或 amd64。
+ifeq ($(shell uname -s),Linux)
+CDEMO_NATIVE ?= 1
+endif
+ifeq ($(CDEMO_NATIVE),1)
+CDEMO_CC      ?= clang
+CDEMO_CXX     ?= clang++
+CDEMO_OBJCOPY ?= objcopy
+CDEMO_SYSFLAGS :=
+CDEMO_DEPS     :=
+else
+CDEMO_ARCH ?= arm64
+CDEMO_TRIPLE_arm64 := aarch64-linux-gnu
+CDEMO_TRIPLE_amd64 := x86_64-linux-gnu
+ifeq ($(CDEMO_TRIPLE_$(CDEMO_ARCH)),)
+$(error CDEMO_ARCH must be arm64 or amd64)
+endif
+SYSROOT ?= bin/sysroot-$(CDEMO_ARCH)
 LLD     ?= $(shell brew --prefix lld 2>/dev/null)/bin/ld.lld
-CDEMO_CFLAGS := --target=aarch64-linux-gnu --sysroot=$(SYSROOT) --ld-path=$(LLD) \
+CDEMO_CC      := $(LLVM)/clang
+CDEMO_CXX     := $(LLVM)/clang++
+CDEMO_OBJCOPY := $(LLVM)/llvm-objcopy
+CDEMO_SYSFLAGS := --target=$(CDEMO_TRIPLE_$(CDEMO_ARCH)) --sysroot=$(SYSROOT) --ld-path=$(LLD)
+CDEMO_DEPS     := $(SYSROOT)/usr/include/stdio.h
+$(SYSROOT)/usr/include/stdio.h:
+	scripts/fetch-sysroot.sh $(SYSROOT) $(CDEMO_ARCH)
+endif
+CDEMO_CFLAGS := $(CDEMO_SYSFLAGS) \
 	-O2 -g -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer -fno-optimize-sibling-calls \
 	-fPIE -pie -pthread -Wall -Werror
-$(SYSROOT)/usr/include/stdio.h:
-	scripts/fetch-sysroot.sh $(SYSROOT)
-cdemo: $(SYSROOT)/usr/include/stdio.h
+cdemo: $(CDEMO_DEPS)
+	@rm -rf bin/cdemo
 	@mkdir -p bin/cdemo
 	for d in oncpu_demo offcpu_demo wake_demo wakepair_demo pagefault_demo mutex_demo leaf_demo jit_demo; do \
-		$(LLVM)/clang $(CDEMO_CFLAGS) -o bin/cdemo/$$d test/cdemo/$$d.c || exit 1; \
+		$(CDEMO_CC) $(CDEMO_CFLAGS) -o bin/cdemo/$$d test/cdemo/$$d.c || exit 1; \
 	done
-	# C++：只用语言特性，sysroot 里没有 libstdc++
-	$(LLVM)/clang++ $(CDEMO_CFLAGS) -fno-exceptions -fno-rtti -nostdlib++ -o bin/cdemo/cpp_demo test/cdemo/cpp_demo.cpp
+	# C++：只用语言特性，不链接 C++ 标准库（交叉编译的 sysroot 里没有 libstdc++）
+	$(CDEMO_CXX) $(CDEMO_CFLAGS) -fno-exceptions -fno-rtti -nostdlib++ -o bin/cdemo/cpp_demo test/cdemo/cpp_demo.cpp
 	# 调试文件验证：去掉符号表的 oncpu_demo，符号放在 .debug/ 下，经 .gnu_debuglink 关联
 	@mkdir -p bin/cdemo/.debug
-	$(LLVM)/llvm-objcopy --only-keep-debug bin/cdemo/oncpu_demo bin/cdemo/.debug/oncpu_demo_stripped.debug
-	$(LLVM)/llvm-objcopy --strip-all --add-gnu-debuglink=bin/cdemo/.debug/oncpu_demo_stripped.debug \
+	$(CDEMO_OBJCOPY) --only-keep-debug bin/cdemo/oncpu_demo bin/cdemo/.debug/oncpu_demo_stripped.debug
+	$(CDEMO_OBJCOPY) --strip-all --add-gnu-debuglink=bin/cdemo/.debug/oncpu_demo_stripped.debug \
 		bin/cdemo/oncpu_demo bin/cdemo/oncpu_demo_stripped
 	install -m 755 test/cdemo/run.sh test/cdemo/verify.py bin/cdemo/
 

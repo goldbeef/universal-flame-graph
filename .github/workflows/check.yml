@@ -1,8 +1,8 @@
 # 在 Linux 与 macOS 上运行 make check（gofmt、go vet、单元测试）；
 # Linux 上再以 root 运行 eBPF 集成测试（GitHub 托管的 runner 支持免密 sudo，内核带 BTF）。
 #
-# runner 是 x86_64，因此这里也是采集器在 amd64 上的实测。C 演示程序的栈校验
-# 目前只有 arm64 版本，通过 make vm-test 在虚拟机上运行（见 README）。
+# 最后用本机 clang 编译 C 演示程序，以 root 采集并逐条核对栈（test/cdemo）。
+# runner 是 x86_64，因此这里也是 ufg 在 amd64 上的实测；arm64 由 make vm-test 在虚拟机上覆盖（见 README）。
 name: check
 
 on:
@@ -43,3 +43,11 @@ jobs:
           sudo --preserve-env=UFG_REQUIRE_ROOT_TESTS "$RUNNER_TEMP/collector.test" -test.v
           # symbolize 的测试按相对路径读取 testdata/
           cd internal/symbolize && sudo "$RUNNER_TEMP/symbolize.test" -test.v
+      - name: C demo stack verification (root)
+        if: runner.os == 'Linux'
+        run: |
+          command -v clang || { sudo apt-get update -q && sudo apt-get install -yq clang; }
+          clang --version | head -1
+          make build cdemo
+          # perf 不是必需的：没有时跳过与 perf 的交叉核对
+          sudo bin/cdemo/run.sh bin/ufg 3

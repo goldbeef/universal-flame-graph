@@ -1,26 +1,37 @@
 #!/bin/bash
-# 下载 Ubuntu 22.04 (jammy) arm64 的 glibc / libgcc 开发包，解开为交叉编译用的 sysroot。
-# 用于在 macOS 上编译 test/cdemo 的 C 演示程序，生成的程序可直接在 Ubuntu 22.04 arm64 上运行。
+# 下载 Ubuntu 22.04 (jammy) 的 glibc / libgcc 开发包，解开为交叉编译用的 sysroot。
+# 用于在 macOS 上编译 test/cdemo 的 C 演示程序，生成的程序可直接在 Ubuntu 22.04 及更新版本上运行。
 #
-# 用法: scripts/fetch-sysroot.sh <输出目录>
+# 用法: scripts/fetch-sysroot.sh <输出目录> [arm64|amd64，默认 arm64]
 set -euo pipefail
-out=${1:?usage: fetch-sysroot.sh <dir>}
-mirror=http://ports.ubuntu.com/ubuntu-ports
+out=${1:?usage: fetch-sysroot.sh <dir> [arm64|amd64]}
+arch=${2:-arm64}
+case $arch in
+arm64) mirror=http://ports.ubuntu.com/ubuntu-ports triple=aarch64-linux-gnu ;;
+amd64) mirror=http://archive.ubuntu.com/ubuntu triple=x86_64-linux-gnu ;;
+*) echo "unsupported architecture: $arch" >&2; exit 2 ;;
+esac
 debs=(
-	pool/main/g/glibc/libc6_2.35-0ubuntu3.18_arm64.deb
-	pool/main/g/glibc/libc6-dev_2.35-0ubuntu3.18_arm64.deb
-	pool/main/l/linux/linux-libc-dev_5.15.0-208.218_arm64.deb
-	"pool/main/g/gcc-11/libgcc-11-dev_11.4.0-1ubuntu1~22.04.3_arm64.deb"
-	"pool/main/g/gcc-12/libgcc-s1_12.3.0-1ubuntu1~22.04.3_arm64.deb"
-	pool/main/libx/libxcrypt/libcrypt-dev_4.4.27-1_arm64.deb
+	pool/main/g/glibc/libc6_2.35-0ubuntu3.18_$arch.deb
+	pool/main/g/glibc/libc6-dev_2.35-0ubuntu3.18_$arch.deb
+	pool/main/l/linux/linux-libc-dev_5.15.0-208.218_$arch.deb
+	"pool/main/g/gcc-11/libgcc-11-dev_11.4.0-1ubuntu1~22.04.3_$arch.deb"
+	"pool/main/g/gcc-12/libgcc-s1_12.3.0-1ubuntu1~22.04.3_$arch.deb"
+	pool/main/libx/libxcrypt/libcrypt-dev_4.4.27-1_$arch.deb
 )
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$out"
+out=$(cd "$out" && pwd) # 下面在临时目录里解包，必须用绝对路径
 for d in "${debs[@]}"; do
 	echo "fetch $(basename "$d")"
 	curl -fsSL -o "$tmp/pkg.deb" "$mirror/$d"
 	(cd "$tmp" && rm -f data.tar.* && ar x pkg.deb && zstd -dcq data.tar.zst | tar -x -C "$out")
 done
-test -f "$out/usr/include/stdio.h" && test -f "$out/usr/lib/aarch64-linux-gnu/crt1.o"
-echo "sysroot ready: $out"
+# 包里的绝对符号链接（如 /lib64/ld-linux-x86-64.so.2）会被解析到本机根目录，改写成 sysroot 内的相对链接
+find "$out" -type l | while read -r l; do
+	t=$(readlink "$l")
+	case $t in /*) ln -sfn "$(python3 -c 'import os,sys; print(os.path.relpath(sys.argv[1], os.path.dirname(sys.argv[2])))' "$out$t" "$l")" "$l" ;; esac
+done
+test -f "$out/usr/include/stdio.h" && test -f "$out/usr/lib/$triple/crt1.o"
+echo "sysroot ready ($arch): $out"

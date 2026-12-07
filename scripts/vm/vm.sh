@@ -77,30 +77,22 @@ run_test() {
 
 	echo "==> build ($goarch)"
 	make -C "$ROOT" --no-print-directory build-linux test-linux-bin GOARCH_LINUX=$goarch >/dev/null
-	if [ "$goarch" = arm64 ]; then
-		make -C "$ROOT" --no-print-directory cdemo >/dev/null
-	fi
+	make -C "$ROOT" --no-print-directory cdemo CDEMO_ARCH=$goarch >/dev/null
 
 	echo "==> push to $VM_HOST:$REMOTE"
 	remote "mkdir -p $REMOTE/linux/testdata $REMOTE/cdemo"
 	push "$ROOT/bin/ufg-linux-$goarch" "$REMOTE/"
 	push "$ROOT/bin/linux/" "$REMOTE/linux/"
 	push "$ROOT/internal/symbolize/testdata/" "$REMOTE/linux/testdata/"
-	if [ "$goarch" = arm64 ]; then
-		push "$ROOT/bin/cdemo/" "$REMOTE/cdemo/"
-	fi
+	push "$ROOT/bin/cdemo/" "$REMOTE/cdemo/"
 
 	echo "==> Go integration tests (root)"
 	remote_sudo "cd $RDIR/linux && ./collector.test && ./symbolize.test" || status=1
 	echo "==> Go tests (unprivileged: file-owner checks only run as non-root)"
 	remote "cd $REMOTE/linux && ./symbolize.test" || status=1
 
-	if [ "$goarch" = arm64 ]; then
-		echo "==> C demo stack verification (${secs}s per recording)"
-		remote_sudo "$RDIR/cdemo/run.sh $RDIR/ufg-linux-$goarch $secs" || status=1
-	else
-		echo "==> C demo verification skipped: the demos are cross-compiled for arm64 only"
-	fi
+	echo "==> C demo stack verification (${secs}s per recording)"
+	remote_sudo "$RDIR/cdemo/run.sh $RDIR/ufg-linux-$goarch $secs" || status=1
 
 	[ $status -eq 0 ] && echo "==> all passed" || echo "==> FAILED"
 	return $status

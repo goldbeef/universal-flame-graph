@@ -24,7 +24,7 @@
 |---|---|
 | 内核 | Linux 5.5+，开启 BTF（存在 `/sys/kernel/btf/vmlinux`）；推荐 5.8+。5.15+ 时还能补回无帧记录叶子函数的调用者 |
 | 权限 | root，或 `CAP_BPF` + `CAP_PERFMON`（5.8+） |
-| 架构 | arm64 已完整验证（Ubuntu 22.04，内核 6.8）；amd64 可以构建，**尚未实测** |
+| 架构 | arm64 已完整验证（Ubuntu 22.04，内核 6.8）；amd64 可以构建，CI 已配置在 x86_64 上做同样的验证，但**尚未实际运行** |
 | 构建 | Go 1.27+。BPF 程序已预编译入库，普通构建不需要 clang |
 
 `ufg render` 不依赖 eBPF，可以在 macOS 等任意平台上渲染 folded 文件。
@@ -110,7 +110,7 @@ make generate   # 重新编译 BPF 程序：需要支持 BPF 目标的 clang（m
 make vmlinux    # 在 Linux 上用 bpftool 生成 bpf/vmlinux.h
 ```
 
-CI（`.github/workflows/check.yml`）在 Linux 与 macOS 上运行 `make check`，并在 Linux（x86_64）上以 root 运行 eBPF 集成测试；设置 `UFG_REQUIRE_ROOT_TESTS=1` 时，这些测试在非 root 下判失败而不是跳过。
+CI（`.github/workflows/check.yml`）在 Linux 与 macOS 上运行 `make check`，并在 Linux（x86_64）上以 root 运行 eBPF 集成测试和 C 演示程序的栈校验；设置 `UFG_REQUIRE_ROOT_TESTS=1` 时，这些测试在非 root 下判失败而不是跳过。
 
 Linux 集成测试与栈正确性验证（需要 root）：
 
@@ -118,15 +118,18 @@ Linux 集成测试与栈正确性验证（需要 root）：
 make test-linux-bin              # 交叉编译测试二进制到 bin/linux/
 sudo ./collector.test -test.v    # 在 Linux 上运行；symbolize.test 需要同目录下的 testdata/
 
-make cdemo build-linux           # 交叉编译 arm64 C 演示程序：需要 Homebrew 的 llvm 与 lld，首次会下载 Ubuntu 22.04 arm64 sysroot
-sudo bin/cdemo/run.sh bin/ufg-linux-arm64 5   # 在 Linux 上：采集全部演示并逐条核对栈
+make build cdemo                 # 在 Linux 上：用本机 clang 编译 C 演示程序
+sudo bin/cdemo/run.sh bin/ufg 5  # 采集全部演示并逐条核对栈（每项 5 秒）
+
+make cdemo build-linux                                    # 在 macOS 上交叉编译 arm64 版（需要 Homebrew 的 llvm 与 lld，
+make cdemo build-linux CDEMO_ARCH=amd64 GOARCH_LINUX=amd64  # 首次会下载 Ubuntu 22.04 sysroot），拷到 Linux 上运行
 ```
 
 `test/cdemo/` 的每个演示程序都有固定的调用链和已知的比例（如 2:1），`verify.py` 检查每条栈是否完整、有序、归属正确，并与 perf 交叉核对。
 
 ### 在虚拟机上一键测试
 
-在 macOS 上开发时，用 `make vm-test` 在 Linux 虚拟机上跑完上面全部步骤：交叉编译 → 推送 → Go 集成测试（root 与普通用户各一遍）→ C 演示程序栈校验，任一步失败即返回非零。
+在 macOS 上开发时，用 `make vm-test` 在 Linux 虚拟机上跑完上面全部步骤（按虚拟机的架构交叉编译 arm64 或 amd64）：交叉编译 → 推送 → Go 集成测试（root 与普通用户各一遍）→ C 演示程序栈校验，任一步失败即返回非零。
 
 ```bash
 make vm-test                  # 每项演示采集 5 秒

@@ -420,6 +420,9 @@ func runRecord(args []string) error {
 		dest = "stdout"
 	}
 	fmt.Fprintf(os.Stderr, "Recorded %d stacks, total %s in %s → %s\n", len(p.Samples), p.FormatValue(p.Total()), p.Meta["duration"], dest)
+	if opts.Unwind == collector.UnwindFP && opts.UserStacks {
+		shallowStackHint(p, opts)
+	}
 	if opts.Unwind == collector.UnwindDWARF {
 		// 展开在哪里停下：end 是正常到达栈底，其余说明规则缺失或栈读不出来（见 bpf/unwind.h）
 		var stops []string
@@ -452,6 +455,21 @@ func runRecord(args []string) error {
 		}
 	}
 	return nil
+}
+
+// shallowStackHint 在多数用户栈不完整时提示改用 --unwind dwarf：没有帧指针的程序（或库），
+// 沿帧指针回溯常在半路断掉或跳过几层（见 profile.TruncatedUserStacks）。
+func shallowStackHint(p *profile.Profile, opts collector.Options) {
+	tr, judged := profile.TruncatedUserStacks(p)
+	if judged == 0 || tr*2 <= judged {
+		return
+	}
+	how := "--unwind dwarf"
+	if opts.PID == 0 && opts.TID == 0 {
+		how += " together with -p PID"
+	}
+	fmt.Fprintf(os.Stderr, "Hint: %.0f%% of user stacks look incomplete (they stop before _start or a thread start, or skip main);\n"+
+		"  the program or its libraries may be built without frame pointers. Try %s.\n", 100*float64(tr)/float64(judged), how)
 }
 
 // probeFlags 是可以覆盖 ProbeSpec 中对应字段的命令行参数。

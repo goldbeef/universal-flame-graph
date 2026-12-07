@@ -484,6 +484,10 @@ ufg render -i offwaketime.folded --type offwake -o ow.svg     # 渲染 BCC 的�
 - 叶子函数没有帧记录时，它的直接调用者只在 LR（arm64）或栈顶 `[sp]`（x86_64）中。ufg 记下它并在需要时补帧（§2.5）：x86_64 上只有当 `[sp]` 前面紧挨一条 call 指令时才采用；uprobe 入口那一刻 `[sp]` 一定是返回地址，不做这项检查（§9.3）。
 - 没有帧指针的程序用 `--unwind dwarf`，见下。
 
+**两种回溯方式的取舍**。帧指针回溯由内核完成（`bpf_get_stackid`），几乎没有开销、适用于全系统，但要求链上每个函数都保留帧指针；`.eh_frame` 展开不要求重新编译，代价是启动时解析目标进程的库（ufg 多约 25MB 内存、内核多约 20MB 的表），且只能用于指定的进程、需要 5.17+。默认仍是帧指针：Go 与 Ubuntu 24.04 / Fedora 38 起的系统库都保留了帧指针，此时 `.eh_frame` 展开拿不到更多；`--unwind dwarf` 也还只在 demo 上验证过，在真实的大程序（Python、nginx、大型 C++）上对比之前不改默认值。
+
+**栈很浅时的提示**（`profile.TruncatedUserStacks`）。按帧指针采集结束时，若按权重超过一半的用户栈不完整，提示改用 `--unwind dwarf`（没有 `-p` 时一并提示）。只看每条栈的第一段用户态帧，两种信号：最外层不是入口（`_start`、`__libc_start_main`、`thread_start` / `start_thread` / `clone3`、`runtime.goexit` 等）——x86_64 上没有帧指针时回溯在半路停下；或经过 `__libc_start_main` 后下一层不是 `main` / `__libc_start_call_main`——arm64 上叶子沿 x29 直接跳到 libc 保存的帧记录，最外层仍是 `_start`，只看最外层发现不了。最外层无法符号化的栈不参与判断，避免去掉符号的程序误报。在 arm64 VM 上：`-fomit-frame-pointer` 的 demo 提示 100%，帧指针构建的 oncpu / offcpu / mutex demo 与 `--unwind dwarf` 都不提示。
+
 **`.eh_frame` 展开（`--unwind dwarf`）**。思路与 opentelemetry-ebpf-profiler、parca-agent 相同：用户态把调用帧信息解释成紧凑规则，BPF 在内核里逐帧展开，聚合仍在内核中完成。
 
 - **规则生成**（`internal/unwind`）：解析 `.eh_frame` 的 CIE/FDE，执行 CFA 指令得到完整的行表（与 `llvm-dwarfdump --eh-frame` 逐行一致：arm64 与 x86_64 的 Ubuntu 22.04 libc 共约 5.4 万行），再按架构压缩成每行 16 字节的规则：CFA 以 SP 或 FP 为基准加偏移、返回地址与保存的 FP 相对 CFA 的位置，另有 x86_64 PLT 桩（CFA 表达式 `RSP+8+((RIP&15)>=11?8:0)`）与栈底（返回地址 undefined）两种特殊规则。表达不了的行（DWARF 表达式、以其他寄存器为基准，libc 中约 0.03%）记为「无规则」。

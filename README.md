@@ -275,13 +275,34 @@ eBPF 沿帧指针回溯用户栈，栈的质量取决于被观测的程序：
 | Node.js | `--perf-basic-prof` |
 | 提示 `Lost events` | 加大 `--stack-storage` |
 
-没有帧指针的程序（发行版的旧库、`-O2` 默认编译的 C/C++），加 `--unwind dwarf` 按 `.eh_frame` 展开：
+### 帧指针回溯与 `.eh_frame` 展开
+
+用户栈有两种回溯方式，用 `--unwind` 选择：
+
+| | 帧指针（`--unwind fp`，默认） | `.eh_frame` 展开（`--unwind dwarf`） |
+|---|---|---|
+| 原理 | 每个函数开头把上一层的帧指针和返回地址压栈，形成一条链表，沿链表往上走 | 编译器为每段代码记下「此处的栈怎样还原」（如「调用前的栈顶 = 当前 SP+16，返回地址在其下 8 字节」），按规则逐层计算 |
+| 前提 | 程序和它用到的库都要用 `-fno-omit-frame-pointer` 编译 | 几乎所有 ELF 都带 `.eh_frame`（C++ 异常处理需要），不必重新编译 |
+| 断在哪里 | 链上任何一个没有帧指针的函数都会让回溯丢层或停止 | 没有规则的代码（JIT、手写汇编）按帧指针走一步 |
+| 开销 | 内核自带，几乎为零 | 启动时解析目标进程的库、生成规则表（ufg 多约 25MB 内存，内核多约 20MB）；每帧多两次二分查找，单次 BPF 运行时间与帧指针相当 |
+| 范围 | 全系统 | 只限 `-p` / `-t` 指定的进程；Linux 5.17+（`bpf_loop`） |
+
+默认用帧指针：Go 程序、Ubuntu 24.04 / Fedora 38 起的系统库都保留了帧指针，这时 `.eh_frame` 展开得不到更完整的栈，只多了开销。没有帧指针的程序（发行版的旧库、`-O2` 默认编译的 C/C++）用 `--unwind dwarf`：
 
 ```bash
 sudo ufg record oncpu -p 1234 --unwind dwarf -o cpu.svg
 ```
 
-ufg 读取目标进程映射的每个 ELF 的 `.eh_frame`（异常处理用的调用帧信息，几乎所有程序都带着），生成规则表交给 BPF，在内核里逐帧展开；之后 `dlopen` 的库每秒补一次。需要 `-p` 或 `-t`、Linux 5.17+（`bpf_loop`）。没有规则的代码（JIT、没有 `.eh_frame` 的文件）按帧指针走。目标进程之外的栈（如 offwake 中别的进程的唤醒者）仍按帧指针回溯。
+ufg 读取目标进程映射的每个 ELF 的 `.eh_frame`，生成规则表交给 BPF，在内核里逐帧展开；之后 `dlopen` 的库每秒补一次。目标进程之外的栈（如 offwake 中别的进程的唤醒者）仍按帧指针回溯。结束时打印展开停在哪里（`Unwind (dwarf): end=…`），`end` 是正常到达栈底，`read_ra` 等说明栈内容读不出来。
+
+按帧指针采集时，若多数用户栈不完整，ufg 会在结束时提示改用 `--unwind dwarf`：
+
+```
+Hint: 100% of user stacks look incomplete (they stop before _start or a thread start, or skip main);
+  the program or its libraries may be built without frame pointers. Try --unwind dwarf.
+```
+
+判断依据有两条：最外层不是 `_start`、线程入口或 Go 的 goroutine 入口（x86_64 上常见：回溯在半路断掉）；或经过 `__libc_start_main` 后下一层不是 `main`（arm64 上常见：叶子沿 x29 直接跳到 libc 保存的帧记录，最外层仍是 `_start`，中间的 `main` 等却不见了）。最外层无法符号化的栈（去掉符号的程序、JIT）不参与判断。
 
 已知限制：
 - 不加 `--unwind dwarf` 时，没有帧指针的程序用户栈只有一两层。

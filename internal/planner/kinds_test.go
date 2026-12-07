@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"ufg/internal/spec"
 )
 
 func submitJSON(t *testing.T, v map[string]any) [2]string {
@@ -156,5 +158,21 @@ func TestProgress(t *testing.T) {
 	}
 	if b, _ := json.Marshal(chatRequest{Model: "m"}); strings.Contains(string(b), "reasoning_effort") {
 		t.Errorf("reasoning_effort must not be sent when unset (self-hosted servers may reject it): %s", b)
+	}
+}
+
+func TestOutputName(t *testing.T) {
+	for _, c := range []struct {
+		p    Plan
+		want string
+	}{
+		{Plan{Kind: KindBuiltin, Builtin: "offwake"}, "offwake.svg"},
+		{Plan{Kind: KindRecipe, Recipe: "cpu", Builtin: "oncpu"}, "oncpu.svg"},
+		{Plan{Kind: KindRecipe, Recipe: "malloc-bytes", Spec: &spec.ProbeSpec{Name: "malloc-bytes"}}, "malloc-bytes.svg"},
+		{Plan{Kind: KindSpec}, ""},
+	} {
+		if got := c.p.OutputName(); got != c.want {
+			t.Errorf("%+v: OutputName = %q, want %q", c.p, got, c.want)
+		}
 	}
 }

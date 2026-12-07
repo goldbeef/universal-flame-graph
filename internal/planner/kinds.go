@@ -205,6 +205,18 @@ func RecipePlan(r *recipe.Recipe, params map[string]string, rationale string) (*
 	return &Plan{Kind: KindRecipe, Recipe: r.Name, Params: params, Spec: sp, SpecYAML: y, Rationale: rationale}, nil
 }
 
+// OutputName is the file ufg record writes for this plan when -o is not given: TYPE.svg for a builtin
+// graph, NAME.svg for probes (the spec's name), "" when unknown.
+func (p *Plan) OutputName() string {
+	switch {
+	case p.Builtin != "":
+		return p.Builtin + ".svg"
+	case p.Spec != nil && p.Spec.Name != "":
+		return p.Spec.Name + ".svg"
+	}
+	return ""
+}
+
 // IsSpec reports whether the plan is custom probes (an empty Kind counts, for plans with only a Spec).
 func (p *Plan) IsSpec() bool { return p.Kind == "" || p.Kind == KindSpec }
 

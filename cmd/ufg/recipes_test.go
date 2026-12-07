@@ -65,3 +65,22 @@ func TestNumbered(t *testing.T) {
 		}
 	}
 }
+
+func TestOutputArgs(t *testing.T) {
+	for _, c := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"offwake"}, ""},
+		{[]string{"offwake", "-o", "a.svg"}, "a.svg"},
+		{[]string{"--recipe", "cpu", "--o=b.svg", "-d", "5s"}, "b.svg"},
+	} {
+		if got := outputValue(c.args); got != c.want {
+			t.Errorf("outputValue(%q) = %q, want %q", c.args, got, c.want)
+		}
+	}
+	got := withOutput([]string{"--recipe", "cpu", "-o", "a.svg", "-d", "5s", "-o=b.svg"}, "c.svg")
+	if want := []string{"--recipe", "cpu", "-d", "5s", "-o", "c.svg"}; strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Errorf("withOutput = %q, want %q", got, want)
+	}
+}

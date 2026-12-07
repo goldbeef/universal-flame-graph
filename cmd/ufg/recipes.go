@@ -239,7 +239,12 @@ func runPlan(args []string) error {
 			fmt.Fprintf(os.Stderr, "  params: %s (ufg recipes show %s)\n", strings.Join(r.ParamNames(), ", "), r.Name)
 		}
 		if !*run {
-			return offerRecord(cmd)
+			def := ""
+			if rp, err := planner.RecipePlan(r, nil, ""); err == nil {
+				def = rp.OutputName()
+			}
+			_, err := offerRecord(cmd, def)
+			return err
 		}
 		return runRecord(cmd)
 	}
@@ -323,9 +328,18 @@ func planWithLLM(text string, rest []string, pid uint32, llm llmChoice, out stri
 		// the review keeps going after a plan is accepted: each accepted plan is saved (and recorded
 		// if wanted), then the user may change it or ask for another, until q
 		accepted := 0
+		recorded := map[string]int{} // recordings per output name, so a later one does not overwrite an earlier
 		err := planInteractive(pl, req, text, out, seed, matched, func(plan *planner.Plan, desc string) error {
 			accepted++
-			return finishPlan(plan, desc, numbered(out, accepted), rest, run, true, true)
+			base := outputValue(rest)
+			if base == "" {
+				base = plan.OutputName()
+			}
+			did, err := finishPlan(plan, desc, numbered(out, accepted), rest, run, true, true, numbered(base, recorded[base]+1))
+			if did {
+				recorded[base]++
+			}
+			return err
 		})
 		if err == nil && accepted == 0 {
 			err = errors.New("plan discarded")
@@ -336,7 +350,8 @@ func planWithLLM(text string, rest []string, pid uint32, llm llmChoice, out stri
 	if err != nil {
 		return err
 	}
-	return finishPlan(plan, text, out, rest, run, yes, false)
+	_, err = finishPlan(plan, text, out, rest, run, yes, false, plan.OutputName())
+	return err
 }
 
 // numbered gives the nth file name for -o when several plans are accepted in one review: x.yaml,
@@ -349,8 +364,10 @@ func numbered(out string, n int) string {
 	return fmt.Sprintf("%s-%d%s", strings.TrimSuffix(out, ext), n, ext)
 }
 
-// finishPlan saves a plan, shows it (unless the review already did) and records if asked to.
-func finishPlan(plan *planner.Plan, text, out string, rest []string, run, yes, reviewed bool) error {
+// finishPlan saves a plan, shows it (unless the review already did) and records if asked to, writing
+// the graph to recOut unless the command has -o (recOut differs from record's default only when a
+// review records more than once to the same name). It reports whether it recorded.
+func finishPlan(plan *planner.Plan, text, out string, rest []string, run, yes, reviewed bool, recOut string) (bool, error) {
 	now := time.Now()
 	if out == "" {
 		out = plan.FileName(now)
@@ -360,7 +377,7 @@ func finishPlan(plan *planner.Plan, text, out string, rest []string, run, yes, r
 		mode = 0o755 // a shell script
 	}
 	if err := os.WriteFile(out, []byte(plan.FileContent(text, now)), mode); err != nil {
-		return err
+		return false, err
 	}
 	if !reviewed {
 		fmt.Fprintf(os.Stderr, "\nPlan (%s, %d model calls, %d+%d tokens):\n%s\n\n", plan.Source, plan.Rounds, plan.Usage.Prompt, plan.Usage.Completion,
@@ -376,17 +393,50 @@ func finishPlan(plan *planner.Plan, text, out string, rest []string, run, yes, r
 	}
 	cmd := append(plan.RecordArgs(out), rest...)
 	fmt.Fprintf(os.Stderr, "\nSaved to %s (rerun without the model: ufg record %s)\n", out, shellJoin(cmd))
+	if recOut != "" && recOut != outputValue(cmd) && (outputValue(cmd) != "" || recOut != plan.OutputName()) {
+		cmd = withOutput(cmd, recOut) // a numbered name, so an earlier recording of this review is kept
+	}
 	if !run {
-		return offerRecord(cmd)
+		return offerRecord(cmd, recOut)
 	}
 	if !yes {
 		fmt.Fprint(os.Stderr, "Record with this plan? [y/N] ")
 		answer, _ := stdin.ReadString('\n')
 		if a := strings.ToLower(strings.TrimSpace(answer)); a != "y" && a != "yes" {
-			return errors.New("not recording (the plan is saved)")
+			return false, errors.New("not recording (the plan is saved)")
 		}
 	}
-	return runRecord(cmd)
+	return true, runRecord(cmd)
+}
+
+// outputValue returns the -o value in record arguments ("" when there is none).
+func outputValue(args []string) string {
+	v := ""
+	for i, a := range args {
+		switch {
+		case (a == "-o" || a == "--o") && i+1 < len(args):
+			v = args[i+1]
+		case strings.HasPrefix(a, "-o="), strings.HasPrefix(a, "--o="):
+			v = a[strings.Index(a, "=")+1:]
+		}
+	}
+	return v
+}
+
+// withOutput returns args with -o set to out (any -o already there is replaced).
+func withOutput(args []string, out string) []string {
+	var r []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case (a == "-o" || a == "--o") && i+1 < len(args):
+			i++
+		case strings.HasPrefix(a, "-o="), strings.HasPrefix(a, "--o="):
+		default:
+			r = append(r, a)
+		}
+	}
+	return append(r, "-o", out)
 }
 
 func shellJoin(args []string) string { return planner.ShellJoin(args) }
@@ -470,26 +520,32 @@ func readDescription(in io.Reader, terminal bool, prompt io.Writer) (string, err
 
 // offerRecord finishes when --run is not given: on a terminal (as root) it asks whether to record
 // with the plan now; otherwise (scripts, pipes, not root) it prints the command. The plan is saved
-// either way, and the command always goes to stdout for scripts.
-func offerRecord(cmd []string) error {
+// either way, and the command always goes to stdout for scripts. def is the output file when cmd has
+// no -o (record's default); when asking, it is written out with -o so the user sees where the graph
+// goes. It reports whether it recorded.
+func offerRecord(cmd []string, def string) (bool, error) {
 	line := "ufg record " + shellJoin(cmd)
 	if !isTerminal(os.Stdin) {
 		fmt.Println(line)
-		return nil
+		return false, nil
 	}
 	if os.Geteuid() != 0 {
 		fmt.Fprintf(os.Stderr, "\nRecording needs root; run:\n  sudo %s\n", line)
 		fmt.Println(line)
-		return nil
+		return false, nil
+	}
+	if def != "" && outputValue(cmd) == "" {
+		cmd = withOutput(cmd, def)
+		line = "ufg record " + shellJoin(cmd)
 	}
 	fmt.Fprintf(os.Stderr, "\nRecord now: %s\n  (%s)\n[y/N] ", line, recordScope(cmd))
 	answer, _ := stdin.ReadString('\n')
 	if a := strings.ToLower(strings.TrimSpace(answer)); a != "y" && a != "yes" {
 		fmt.Fprintln(os.Stderr, "Not recording. Run it later with:")
 		fmt.Println(line)
-		return nil
+		return false, nil
 	}
-	return runRecord(cmd)
+	return true, runRecord(cmd)
 }
 
 // recordScope says in one line what a record command will record: which process, how long, where

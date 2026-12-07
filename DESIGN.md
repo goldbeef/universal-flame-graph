@@ -111,7 +111,8 @@
 - **M5 已完成**：自定义探针（§9）。`internal/spec`（ProbeSpec 的 YAML 与一行式解析、静态校验、运行环境检查、开销估算）、`bpf/probe.bpf.c`（kprobe/kretprobe、uprobe/uretprobe、tracepoint；count / latency / arg / retval / field）、`ufg record -f spec.yaml` 与 `ufg record <探针点> --value …`、`ufg probe ls kernel|tracepoint|user`。验证：
   - Go 集成测试（`TestProbe*`）：测试线程向 /dev/null 写 20 次、每次 1000 字节，tracepoint 与 kprobe 的 count 都在 `probeWrite` 下精确为 20，`kprobe:vfs_write` arg3、`kretprobe:vfs_write` retval、`sys_enter_write` 的 `count` 字段都精确为 20000；`sampling.every 5` 换算后仍为 20；min / max 过滤在边界处含 / 不含都正确。latency：5 次 50ms 的 nanosleep，`hrtimer_nanosleep` 的 kprobe+kretprobe 与 `sys_enter/exit_nanosleep` 两个 tracepoint 放在同一 spec 中，各自计入约 254ms。预探测测出的频率与负载一致（约 820 次/秒）；全系统采集时不记录 ufg 自己。
   - C demo（`probe_demo`，经过真实的 glibc malloc）：一行式 `uprobe:libc:malloc` 的次数之比 alloc_big : alloc_small 精确为 1 : 4，`--value arg1` 的字节数之比精确为 4 : 1，100% 带有 `main → alloc_round → alloc_{big,small} → malloc`（malloc 的直接调用者由入口处的返回地址补回）；YAML spec 中两对 uprobe/uretprobe 的 latency 之比 1.88（理论 2 : 1，fast_op 的固定开销占比更大），两条链 100% 完整。
-- **未写**：配方库、RecipePlanner（M6）；大模型规划器（M7）。
+- **USDT（count / latency）已完成**：`usdt:PATH:PROVIDER:NAME`、`ufg probe ls usdt`。单元测试用 `internal/spec/testdata/usdt/`（真实 `<sys/sdt.h>` 编译，一个带信号量、展开在两处的探针和一个不带信号量的探针）独立核对解析结果：每个位置在文件中都是 `nop`，落在调用它的函数内，信号量指向 `.probes` 节中的变量。C demo（`usdt_demo`）：带信号量、两个位置的 `req__start` 计数 handle_fast : handle_slow = 2.02，不带信号量的 `tick` 为 2.000，两者 100% 链完整；`req__start → req__done` 的 latency 之比 1.86（理论 2 : 1），4 秒内计入 3.92 秒。
+- **未写**：配方库、RecipePlanner（M6）；大模型规划器（M7）；USDT 参数。
 
 ---
 
@@ -534,7 +535,7 @@ palette: io
 | `tracepoint:CAT:NAME` | `tracepoint:block:block_rq_issue` | ABI 稳定，跨内核版本时优先选用 | 已支持（M5） |
 | `perf:TYPE:EVENT` | `perf:sw:page-faults`、`perf:hw:cache-misses` | 复用 `sampler.bpf.c` | M6 |
 | `builtin:NAME` | `builtin:offcpu` | 引用五种内置图，它们的逻辑特殊，保留专用程序 | M6 |
-| `usdt:PATH:PROVIDER:NAME` | — | 用户态静态探针 | 路线图 |
+| `usdt:PATH:PROVIDER:NAME` | `usdt:/usr/sbin/mysqld:mysql:query__start` | 用户态静态探针（`.note.stapsdt`），PATH 写法同 uprobe | count / latency 已支持；参数（arg）在路线图 |
 
 **取值模式**
 
@@ -553,10 +554,11 @@ palette: io
 | 入口 | 可用的出口 | 例子 |
 |---|---|---|
 | kprobe | kretprobe、kprobe、tracepoint | `vfs_fsync_range` → `kretprobe:vfs_fsync_range` |
-| uprobe | uretprobe、uprobe | `uprobe:libc:fsync` → `uretprobe:libc:fsync` |
+| uprobe | uretprobe、uprobe、usdt | `uprobe:libc:fsync` → `uretprobe:libc:fsync` |
+| usdt | usdt、uprobe、uretprobe | `usdt:mysqld:mysql:query__start` → `usdt:mysqld:mysql:query__done` |
 | tracepoint | tracepoint、kprobe、kretprobe | `raw_syscalls:sys_enter` → `raw_syscalls:sys_exit` |
 
-入口不能是返回探针。一行式写法中 kprobe / uprobe 省略 `--exit` 时，自动配上同一函数的 kretprobe / uretprobe。入口和出口不在同一线程上时（如块设备请求）需要按字段配对（`match`），尚未支持（M6）。
+入口不能是返回探针。一行式写法中 kprobe / uprobe 省略 `--exit` 时，自动配上同一函数的 kretprobe / uretprobe；usdt 是函数中间的一个点，没有「对应的返回」，必须给出 `--exit`。入口和出口不在同一线程上时（如块设备请求）需要按字段配对（`match`），尚未支持（M6）。
 
 **已验证的组合**（Ubuntu 22.04 / 内核 6.8 / arm64，数值与理论值一致，详见 §2.5）：
 
@@ -565,6 +567,7 @@ palette: io
 | kprobe / kretprobe | ✓ | ✓（kprobe → kretprobe） | ✓ | ✓ | — |
 | uprobe / uretprobe | ✓ | ✓（uprobe → uretprobe） | ✓ | 未单独验证 | — |
 | tracepoint | ✓ | ✓（tracepoint → tracepoint） | — | — | ✓ |
+| usdt | ✓（有 / 无信号量，多位置） | ✓（usdt → usdt） | 未支持 | — | — |
 
 跨类型的 latency 配对（如 tracepoint → kretprobe）由同一套程序实现，尚未单独验证；x86_64 上的验证由 CI 进行（尚待首次运行）。
 
@@ -593,6 +596,8 @@ palette: io
 - **取值过滤**：`filter.min/max` 在内核侧比较（含边界）；retval 与有符号的 tracepoint 字段为负值（如 `-errno`）时不计入。
 
 迁移收益：`pagefault` 等价于 `perf:sw:page-faults` + count 模式，可以改写成一个内置配方。`oncpu` 同理。（`perf:` 与 `builtin:` 探针尚未实现，留给 M6。）
+
+**USDT**：从 ELF 的 `.note.stapsdt` 读出每个探针的位置、信号量和参数描述（与 libbpf 相同：地址按 `.stapsdt.base` 校正，位置按可执行段换算成文件偏移，信号量按所在节换算），在每个位置上按文件偏移挂 uprobe，复用 `kp_*` 程序。同一 provider:name 展开在多处时每处一个 link。带信号量的探针把信号量的文件偏移交给内核（`ref_ctr_offset`，4.20+），内核在挂载期间把它加一，程序才会执行探针处的代码。USDT 位于函数中间，不做 uprobe 入口的补帧。参数（如 `-4@%edi`）需要按架构解码寄存器与内存操作数，尚未支持。
 
 **uprobe 的目标（PATH）**：绝对路径；库名或程序名（如 `libc`，指定 `-p` 时在该进程的内存映射中找，否则在系统库目录和 PATH 中找，忽略单独的 `.debug` 文件）；或 `pid:N`（该进程的主程序）。uprobe 只认文件本身的符号表：被 strip 的文件只能挂导出符号，单独的调试文件帮不上忙。
 
@@ -712,6 +717,7 @@ ufg record --recipe tcp-retransmit [--set pid=1234]
 ufg recipes [search <关键词>]                      # 列出 / 搜索配方
 ufg probe ls kernel|tracepoint [GLOB]             # 查探针（也是给大模型的工具），每行可直接用作探针点
 ufg probe ls user TARGET [GLOB] [-p PID]
+ufg probe ls usdt TARGET [GLOB] [-p PID]          # USDT 探针，按 PROVIDER:NAME 匹配；位置数与信号量写到 stderr
 ufg plan "<描述>" [--pid N] [--llm cloud|local] [-o spec.yaml] [--run]
 ufg explain out.folded                           # 路线图
 ```
@@ -773,7 +779,7 @@ universal-flame-graph/
 | **M5 ProbeSpec**（已完成） | `probe.bpf.c`、spec 解析与 Validator、预探测、`ufg probe ls`、`ufg record -f` | 手写 spec 能跑通 count / latency / arg 三种模式，覆盖 kprobe、uprobe、tracepoint |
 | **M6 配方库** | 首批约 10 个配方、`ufg recipes`、RecipePlanner；pagefault 和 oncpu 迁移为配方 | 常见描述无需大模型即可命中 |
 | **M7 大模型规划器（可选）** | LLMPlanner、工具集、脱敏、Plan 保存与确认流程 | 一组评测描述的规划成功率（符号真实且通过校验）达到目标 |
-| **路线图** | 交互式 HTML（超大图）、进程退出前快照（perf mmap 事件，见 §5.3）、差分火焰图、chain graph（多层唤醒）、`.eh_frame` 展开、cgroup 过滤、pprof 导出、USDT、按字段配对（`match`）、`ufg explain` | — |
+| **路线图** | 交互式 HTML（超大图）、进程退出前快照（perf mmap 事件，见 §5.3）、差分火焰图、chain graph（多层唤醒）、`.eh_frame` 展开、cgroup 过滤、pprof 导出、USDT 参数、按字段配对（`match`）、`ufg explain` | — |
 
 ---
 

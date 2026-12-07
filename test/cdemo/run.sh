@@ -7,7 +7,7 @@ set -euo pipefail
 UFG=$(realpath "$1") # 在切换目录之前解析，相对路径才按调用者的当前目录计算
 cd "$(dirname "$0")"
 cleanup() {
-	for d in oncpu_demo offcpu_demo wake_demo wakepair_demo pagefault_demo mutex_demo leaf_demo cpp_demo jit_demo probe_demo oncpu_demo_stri; do
+	for d in oncpu_demo offcpu_demo wake_demo wakepair_demo pagefault_demo mutex_demo leaf_demo cpp_demo jit_demo probe_demo usdt_demo oncpu_demo_stri; do
 		pkill -x "$d" || true
 	done
 	if [ -d .debug.off ]; then mv .debug.off .debug; fi
@@ -61,6 +61,10 @@ record jit_demo       oncpu     jit
 record probe_demo     uprobe:libc:malloc probe-malloc-count
 record probe_demo     uprobe:libc:malloc probe-malloc-bytes --value arg1
 record probe_demo     -f=probe_latency.yaml probe-latency
+# USDT：带信号量的 req__start（两处）、不带信号量的 tick 计数，以及 req__start → req__done 的 latency
+record usdt_demo      usdt:usdt_demo:ufgdemo:req__start usdt-req-count
+record usdt_demo      usdt:usdt_demo:ufgdemo_plain:tick usdt-tick-count
+record usdt_demo      -f=usdt_latency.yaml usdt-latency
 # 调试文件：符号只在 .debug/oncpu_demo_stripped.debug 中；再把它移走做一次对照
 record oncpu_demo_stripped oncpu oncpu-stripped
 mv .debug .debug.off

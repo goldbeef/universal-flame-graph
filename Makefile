@@ -74,8 +74,9 @@ CDEMO_CC      := $(LLVM)/clang
 CDEMO_CXX     := $(LLVM)/clang++
 CDEMO_OBJCOPY := $(LLVM)/llvm-objcopy
 CDEMO_SYSFLAGS := --target=$(CDEMO_TRIPLE_$(CDEMO_ARCH)) --sysroot=$(SYSROOT) --ld-path=$(LLD)
-CDEMO_DEPS     := $(SYSROOT)/usr/include/stdio.h
-$(SYSROOT)/usr/include/stdio.h:
+# 以最后加入的包（sys/sdt.h）为准，旧的 sysroot 缺了它时会重新下载
+CDEMO_DEPS     := $(SYSROOT)/usr/include/$(CDEMO_TRIPLE_$(CDEMO_ARCH))/sys/sdt.h
+$(CDEMO_DEPS):
 	scripts/fetch-sysroot.sh $(SYSROOT) $(CDEMO_ARCH)
 endif
 CDEMO_CFLAGS := $(CDEMO_SYSFLAGS) \
@@ -87,6 +88,8 @@ cdemo: $(CDEMO_DEPS)
 	for d in oncpu_demo offcpu_demo wake_demo wakepair_demo pagefault_demo mutex_demo leaf_demo jit_demo probe_demo; do \
 		$(CDEMO_CC) $(CDEMO_CFLAGS) -o bin/cdemo/$$d test/cdemo/$$d.c || exit 1; \
 	done
+	# USDT：两个源文件，一个用信号量、一个不用（需要 <sys/sdt.h>，Debian/Ubuntu 的 systemtap-sdt-dev）
+	$(CDEMO_CC) $(CDEMO_CFLAGS) -o bin/cdemo/usdt_demo test/cdemo/usdt_demo.c test/cdemo/usdt_demo_plain.c
 	# C++：只用语言特性，不链接 C++ 标准库（交叉编译的 sysroot 里没有 libstdc++）
 	$(CDEMO_CXX) $(CDEMO_CFLAGS) -fno-exceptions -fno-rtti -nostdlib++ -o bin/cdemo/cpp_demo test/cdemo/cpp_demo.cpp
 	# 调试文件验证：去掉符号表的 oncpu_demo，符号放在 .debug/ 下，经 .gnu_debuglink 关联
@@ -95,7 +98,7 @@ cdemo: $(CDEMO_DEPS)
 	$(CDEMO_OBJCOPY) --strip-all --add-gnu-debuglink=bin/cdemo/.debug/oncpu_demo_stripped.debug \
 		bin/cdemo/oncpu_demo bin/cdemo/oncpu_demo_stripped
 	install -m 755 test/cdemo/run.sh test/cdemo/verify.py bin/cdemo/
-	install -m 644 test/cdemo/probe_latency.yaml bin/cdemo/
+	install -m 644 test/cdemo/probe_latency.yaml test/cdemo/usdt_latency.yaml bin/cdemo/
 
 # CO-RE 用的内核类型头文件，只能在带 BTF 的 Linux 上生成（M2 起需要）
 # 在 Linux 虚拟机上跑完整测试（连接信息见 scripts/vm/vm.sh；VM_SECONDS 为每项演示的采集秒数）

@@ -18,6 +18,7 @@ debs=(
 	"pool/main/g/gcc-11/libgcc-11-dev_11.4.0-1ubuntu1~22.04.3_$arch.deb"
 	"pool/main/g/gcc-12/libgcc-s1_12.3.0-1ubuntu1~22.04.3_$arch.deb"
 	pool/main/libx/libxcrypt/libcrypt-dev_4.4.27-1_$arch.deb
+	pool/universe/s/systemtap/systemtap-sdt-dev_4.6-2_$arch.deb # <sys/sdt.h>，USDT 演示程序用
 )
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -33,5 +34,5 @@ find "$out" -type l | while read -r l; do
 	t=$(readlink "$l")
 	case $t in /*) ln -sfn "$(python3 -c 'import os,sys; print(os.path.relpath(sys.argv[1], os.path.dirname(sys.argv[2])))' "$out$t" "$l")" "$l" ;; esac
 done
-test -f "$out/usr/include/stdio.h" && test -f "$out/usr/lib/$triple/crt1.o"
+test -f "$out/usr/include/stdio.h" && test -f "$out/usr/lib/$triple/crt1.o" && test -f "$out/usr/include/$triple/sys/sdt.h"
 echo "sysroot ready ($arch): $out"

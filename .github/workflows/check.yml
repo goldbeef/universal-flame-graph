@@ -46,7 +46,8 @@ jobs:
       - name: C demo stack verification (root)
         if: runner.os == 'Linux'
         run: |
-          command -v clang || { sudo apt-get update -q && sudo apt-get install -yq clang; }
+          # clang 编译演示程序；systemtap-sdt-dev 提供 USDT 演示用的 <sys/sdt.h>
+          sudo apt-get update -q && sudo apt-get install -yq clang systemtap-sdt-dev
           clang --version | head -1
           make build cdemo
           # perf 不是必需的：没有时跳过与 perf 的交叉核对

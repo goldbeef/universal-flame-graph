@@ -33,6 +33,7 @@ Usage:
   ufg record <probe> [--value V] [flags]  一行式自定义探针，例如 'uprobe:libc:malloc' --value arg1
   ufg probe ls kernel|tracepoint [GLOB]   列出可用的内核函数 / tracepoint
   ufg probe ls user TARGET [GLOB] [-p PID]  列出可执行文件或库中的函数
+  ufg probe ls usdt TARGET [GLOB] [-p PID]  列出可执行文件或库中的 USDT 探针
   ufg render [flags] [input.folded]     把 folded 文件渲染为火焰图（跨平台）
   ufg version
 
@@ -477,7 +478,7 @@ func checkProbes(ps *spec.ProbeSpec, opts collector.Options, sym symbolize.Symbo
 
 func runProbe(args []string) error {
 	if len(args) == 0 || args[0] != "ls" {
-		return errors.New("usage: ufg probe ls kernel|tracepoint [GLOB] | ufg probe ls user TARGET [GLOB] [-p PID]")
+		return errors.New("usage: ufg probe ls kernel|tracepoint [GLOB] | ufg probe ls user|usdt TARGET [GLOB] [-p PID]")
 	}
 	fs := flag.NewFlagSet("probe ls", flag.ContinueOnError)
 	pid := fs.Uint("p", 0, "user: resolve TARGET (a library name) in this process's mappings")
@@ -485,6 +486,7 @@ func runProbe(args []string) error {
 		fmt.Fprintln(fs.Output(), "Usage: ufg probe ls kernel [GLOB]        kernel functions (kprobe / kretprobe)")
 		fmt.Fprintln(fs.Output(), "       ufg probe ls tracepoint [GLOB]    tracepoints, matched as CATEGORY:NAME")
 		fmt.Fprintln(fs.Output(), "       ufg probe ls user TARGET [GLOB]   functions in a binary or library (uprobe / uretprobe);")
+		fmt.Fprintln(fs.Output(), "       ufg probe ls usdt TARGET [GLOB]   USDT probes (.note.stapsdt), matched as PROVIDER:NAME")
 		fmt.Fprintln(fs.Output(), "                                         TARGET is a path, a library name such as libc, or pid:N")
 		fs.PrintDefaults()
 	}
@@ -503,7 +505,7 @@ func runProbe(args []string) error {
 	}
 	if len(pos) == 0 {
 		fs.Usage()
-		return errors.New("missing kind: kernel, tracepoint or user")
+		return errors.New("missing kind: kernel, tracepoint, user or usdt")
 	}
 	env := spec.DefaultEnv()
 	var (
@@ -527,9 +529,9 @@ func runProbe(args []string) error {
 			names, err = env.Tracepoints()
 			prefix = "tracepoint:"
 		}
-	case "user":
+	case "user", "usdt":
 		if len(pos) < 2 || len(pos) > 3 {
-			return errors.New("usage: ufg probe ls user TARGET [GLOB] [-p PID]")
+			return fmt.Errorf("usage: ufg probe ls %s TARGET [GLOB] [-p PID]", kind)
 		}
 		if len(pos) == 3 {
 			glob = pos[2]
@@ -538,6 +540,11 @@ func runProbe(args []string) error {
 		if rerr != nil {
 			return rerr
 		}
+		if kind == "usdt" {
+			names, err = usdtNames(file)
+			prefix = "usdt:" + hostPath(file) + ":"
+			break
+		}
 		var stripped bool
 		names, stripped, err = spec.UserFunctions(file)
 		if stripped {
@@ -545,7 +552,7 @@ func runProbe(args []string) error {
 		}
 		prefix = "uprobe:" + hostPath(file) + ":"
 	default:
-		return fmt.Errorf("unknown kind %q: want kernel, tracepoint or user", kind)
+		return fmt.Errorf("unknown kind %q: want kernel, tracepoint, user or usdt", kind)
 	}
 	if err != nil {
 		return err
@@ -584,4 +591,36 @@ func hostPath(p string) string {
 		return p
 	}
 	return host
+}
+
+// usdtNames 返回文件中的 USDT 探针（PROVIDER:NAME，去重）；位置数与信号量写到 stderr，
+// 标准输出保持每行一个可直接使用的探针点。
+func usdtNames(file string) ([]string, error) {
+	probes, err := spec.USDTProbes(file)
+	if err != nil {
+		return nil, err
+	}
+	if len(probes) == 0 {
+		return nil, fmt.Errorf("%s has no USDT probes", file)
+	}
+	sites := map[string]int{}
+	sema := map[string]bool{}
+	var names []string
+	for _, p := range probes {
+		if sites[p.ID()] == 0 {
+			names = append(names, p.ID())
+		}
+		sites[p.ID()]++
+		sema[p.ID()] = sema[p.ID()] || p.Semaphore != 0
+	}
+	for _, n := range names {
+		if sites[n] > 1 || sema[n] {
+			note := fmt.Sprintf("%d sites", sites[n])
+			if sema[n] {
+				note += ", semaphore (enabled automatically while attached)"
+			}
+			fmt.Fprintf(os.Stderr, "ufg: note: %s: %s\n", n, note)
+		}
+	}
+	return names, nil
 }

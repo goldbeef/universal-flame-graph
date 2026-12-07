@@ -106,10 +106,11 @@ sudo ufg record tracepoint:syscalls:sys_enter_write --value field:count -p 1234 
 | `uprobe:PATH:SYM` | `uprobe:libc:malloc` | 用户态函数入口 |
 | `uretprobe:PATH:SYM` | `uretprobe:pid:1234:handle_request` | 用户态函数返回 |
 | `tracepoint:CAT:NAME` | `tracepoint:block:block_rq_issue` | 内核静态跟踪点，跨内核版本时最稳定 |
+| `usdt:PATH:PROVIDER:NAME` | `usdt:/usr/sbin/mysqld:mysql:query__start` | 用户态静态探针（`<sys/sdt.h>`、DTrace 风格），只支持 count / latency |
 
-uprobe 的 PATH 可以是绝对路径、库名（如 `libc`，配合 `-p` 时在该进程的映射中找）或 `pid:N`（该进程的主程序）。latency 的入口和出口按线程配对：kprobe 入口可配 kretprobe / kprobe / tracepoint，uprobe 入口可配 uretprobe / uprobe，tracepoint 入口可配 tracepoint / kprobe / kretprobe。
+uprobe 和 usdt 的 PATH 可以是绝对路径、库名（如 `libc`，配合 `-p` 时在该进程的映射中找）或 `pid:N`（该进程的主程序）。latency 的入口和出口按线程配对：kprobe 入口可配 kretprobe / kprobe / tracepoint，uprobe 和 usdt 入口可配 uretprobe / uprobe / usdt，tracepoint 入口可配 tracepoint / kprobe / kretprobe；usdt 入口必须写 `--exit`（例如 `query__done`）。带信号量的 USDT 探针（程序只在被跟踪时才执行它）由内核在挂载期间自动打开。
 
-尚不支持：`perf:` 事件探针、`builtin:` 引用内置图、入口与出口不在同一线程时按字段配对（如块设备请求）——计划在 M6；USDT 在路线图中。各组合的验证情况见 [DESIGN.md §9.2](DESIGN.md)。
+尚不支持：`perf:` 事件探针、`builtin:` 引用内置图、入口与出口不在同一线程时按字段配对（如块设备请求）——计划在 M6；USDT 的参数（arg 模式）在路线图中。各组合的验证情况见 [DESIGN.md §9.2](DESIGN.md)。
 
 多个探针、复用的配置写成 YAML，每个探针在图中有自己的根 `[probe:<名字>]`：
 
@@ -136,6 +137,7 @@ sudo ufg record -f fsync.yaml -d 30s -o fsync.svg
 ufg probe ls kernel 'vfs_fsync*'            # kprobe:vfs_fsync, kprobe:vfs_fsync_range
 ufg probe ls tracepoint 'block:*'
 ufg probe ls user libc 'mallo*'             # uprobe:/lib/aarch64-linux-gnu/libc.so.6:malloc …
+ufg probe ls usdt /usr/sbin/mysqld 'mysql:query*'   # usdt:/usr/sbin/mysqld:mysql:query__start …
 ufg render --unit ns -o fsync.svg fsync.folded   # 重新渲染时用 --unit 指定单位
 ```
 
@@ -183,7 +185,7 @@ Linux 集成测试与栈正确性验证（需要 root）：
 make test-linux-bin              # 交叉编译测试二进制到 bin/linux/
 sudo ./collector.test -test.v    # 在 Linux 上运行；symbolize.test 需要同目录下的 testdata/
 
-make build cdemo                 # 在 Linux 上：用本机 clang 编译 C 演示程序
+make build cdemo                 # 在 Linux 上：用本机 clang 编译 C 演示程序（USDT 演示需要 systemtap-sdt-dev）
 sudo bin/cdemo/run.sh bin/ufg 5  # 采集全部演示并逐条核对栈（每项 5 秒）
 
 make cdemo build-linux                                    # 在 macOS 上交叉编译 arm64 版（需要 Homebrew 的 llvm 与 lld，

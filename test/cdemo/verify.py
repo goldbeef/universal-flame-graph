@@ -586,13 +586,47 @@ def verify_probe(out, secs):
     check(0.6 * secs <= busy <= secs, "slow_op + fast_op latency %.2fs of a %ds recording (want most of it)" % (busy, secs))
 
 
+def verify_usdt(out, secs):
+    print("[USDT] usdt_demo: probes from <sys/sdt.h>, with a semaphore (two sites) and without")
+
+    def samples(name, probe):
+        return [(fr[2:], v) for fr, v in load(os.path.join(out, name + ".folded"))
+                if root_ok(fr, ["[probe:%s]" % probe, "usdt_demo"])]
+
+    w, total, bad = chain_weights(samples("usdt-req-count", "req__start"),
+                                  {"slow": ["main", "serve", "handle_slow"], "fast": ["main", "serve", "handle_fast"]})
+    check(total > 0 and w["slow"] + w["fast"] == total,
+          "req__start (semaphore, 2 sites): %d/%d events have the chain main -> serve -> handle_{slow,fast}%s"
+          % (w["slow"] + w["fast"], total, "" if bad is None else " (first bad: %s)" % bad))
+    ratio = w["fast"] / max(w["slow"], 1)
+    check(abs(ratio - 2) / 2 < 0.05, "req__start: handle_fast/handle_slow = %.3f (want 2)" % ratio)
+
+    w, total, bad = chain_weights(samples("usdt-tick-count", "tick"),
+                                  {"a": ["main", "emit", "emit_a", "plain_tick"], "b": ["main", "emit", "emit_b", "plain_tick"]})
+    check(total > 0 and w["a"] + w["b"] == total,
+          "tick (no semaphore): %d/%d events have the chain main -> emit -> emit_{a,b} -> plain_tick%s"
+          % (w["a"] + w["b"], total, "" if bad is None else " (first bad: %s)" % bad))
+    ratio = w["a"] / max(w["b"], 1)
+    check(abs(ratio - 2) / 2 < 0.05, "tick: emit_a/emit_b = %.3f (want 2)" % ratio)
+
+    w, total, bad = chain_weights(samples("usdt-latency", "req"),
+                                  {"slow": ["main", "serve", "handle_slow"], "fast": ["main", "serve", "handle_fast"]})
+    check(total > 0 and w["slow"] + w["fast"] == total,
+          "req__start -> req__done: %.3fs/%.3fs of latency has the chain main -> serve -> handle_{slow,fast}%s"
+          % ((w["slow"] + w["fast"]) / 1e9, total / 1e9, "" if bad is None else " (first bad: %s)" % bad))
+    ratio = w["slow"] / max(w["fast"], 1)
+    check(1.8 <= ratio <= 2.2, "latency handle_slow/handle_fast = %.2f (want about 2: 20ms vs 2 x 5ms)" % ratio)
+    busy = total / 1e9
+    check(0.6 * secs <= busy <= secs, "request latency %.2fs of a %ds recording (want most of it)" % (busy, secs))
+
+
 def main():
     out, secs = sys.argv[1], int(sys.argv[2])
     for fn in (verify_oncpu, verify_offcpu, verify_wakeup, verify_offwake,
                verify_wakepair_wakeup, verify_wakepair_offwake,
                verify_pagefault_minor, verify_pagefault_major,
                verify_mutex_wakeup, verify_mutex_offwake, verify_debuginfo, verify_leaf, verify_comm_modes,
-               verify_cpp, verify_jit, verify_probe):
+               verify_cpp, verify_jit, verify_probe, verify_usdt):
         try:
             fn(out, secs)
         except FileNotFoundError as e:

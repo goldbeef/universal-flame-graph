@@ -65,6 +65,9 @@ func TestCheck(t *testing.T) {
 		{"probes: [{entry: 'uprobe:lib:hidden_fn'}]\n", []string{"symbol not found", "the file is stripped"}},
 		{"probes: [{entry: 'uprobe:lib:exported'}]\n", []string{"did you mean: exported_fn"}},
 		{"probes: [{entry: 'uprobe:nolib:f'}]\n", []string{"uprobe target nolib"}},
+		{"probes: [{entry: 'usdt:" + abs(t, usdtFixture) + ":fix:start'}]\n", nil},
+		{"probes: [{entry: 'usdt:" + abs(t, usdtFixture) + ":fix:tock'}]\n", []string{"no USDT probe fix:tock", "did you mean: fix:tick"}},
+		{"probes: [{entry: 'usdt:lib:fix:start'}]\n", []string{"has no USDT probes"}},
 		// 两个探针各自报告。
 		{"probes: [{name: a, entry: 'kprobe:nope1'}, {name: b, entry: 'kprobe:nope2'}]\n", []string{"probe a:", "probe b:"}},
 	}
@@ -158,4 +161,13 @@ func TestOverhead(t *testing.T) {
 			t.Errorf("SuggestEvery(%.3f) = %d, want %d", over, got, want)
 		}
 	}
+}
+
+func abs(t *testing.T, p string) string {
+	t.Helper()
+	a, err := filepath.Abs(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a
 }

@@ -151,6 +151,7 @@ func FromOneLiner(o OneLiner) (*ProbeSpec, error) {
 		case KindUprobe:
 			exit = "uretprobe:" + p.Target + ":" + p.Symbol
 		default:
+			// usdt 是函数中间的一个点，没有「对应的返回」，必须显式给出出口（例如 *__done）。
 			return nil, fmt.Errorf("--value latency needs --exit for %s probes", p.Kind)
 		}
 	}
@@ -323,8 +324,9 @@ func (s *ProbeSpec) validateProbe(p *Probe) error {
 			if x.Kind != KindKretprobe && x.Kind != KindKprobe && x.Kind != KindTracepoint {
 				return fmt.Errorf("mode latency: exit %s cannot pair with a kernel entry", x)
 			}
-		case KindUprobe:
-			if x.Kind != KindUretprobe && x.Kind != KindUprobe {
+		case KindUprobe, KindUSDT:
+			// 例如 usdt query__start → usdt query__done，或 uprobe 入口 → usdt 出口。
+			if x.Kind != KindUretprobe && x.Kind != KindUprobe && x.Kind != KindUSDT {
 				return fmt.Errorf("mode latency: exit %s cannot pair with a user entry", x)
 			}
 		case KindTracepoint:
@@ -333,6 +335,9 @@ func (s *ProbeSpec) validateProbe(p *Probe) error {
 			}
 		}
 	case ModeArg:
+		if entry.Kind == KindUSDT {
+			return errors.New("mode arg with usdt probes is not supported yet (USDT arguments need their own decoding)")
+		}
 		if !entry.HasArgs() {
 			return fmt.Errorf("mode arg needs a kprobe or uprobe entry, not %s", entry.Kind)
 		}

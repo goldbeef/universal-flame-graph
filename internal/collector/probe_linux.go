@@ -101,11 +101,11 @@ func (c *probeCollector) startProbe(base *ebpf.CollectionSpec, id uint32, o Opti
 
 	// 先挂出口再挂入口：否则入口记下的条目可能等不到出口。
 	for i := len(uses) - 1; i >= 0; i-- {
-		l, err := c.attach(coll.Programs[uses[i].prog], uses[i].point, o)
+		ls, err := c.attach(coll.Programs[uses[i].prog], uses[i].point, o)
+		c.s.links = append(c.s.links, ls...)
 		if err != nil {
 			return err
 		}
-		c.s.links = append(c.s.links, l)
 	}
 	return nil
 }
@@ -157,9 +157,13 @@ func (c *probeCollector) probeVars(id uint32, p spec.Probe, o Options) (map[stri
 	return v, nil
 }
 
-func (c *probeCollector) attach(prog *ebpf.Program, pt spec.Point, o Options) (link.Link, error) {
+// attach 把 prog 挂到 pt 上。USDT 探针可能有多个位置，每处一个 link；出错时返回已挂上的部分。
+func (c *probeCollector) attach(prog *ebpf.Program, pt spec.Point, o Options) ([]link.Link, error) {
 	if prog == nil {
 		return nil, errors.New("BPF program not loaded")
+	}
+	if pt.Kind == spec.KindUSDT {
+		return c.attachUSDT(prog, pt, o)
 	}
 	var (
 		l   link.Link
@@ -197,7 +201,37 @@ func (c *probeCollector) attach(prog *ebpf.Program, pt spec.Point, o Options) (l
 	if err != nil {
 		return nil, fmt.Errorf("attach %s: %w", pt, err)
 	}
-	return l, nil
+	return []link.Link{l}, nil
+}
+
+// attachUSDT 在探针的每个位置上挂 uprobe（按文件偏移）。有信号量的探针把信号量的文件偏移
+// 交给内核（ref_ctr_offset），由内核在挂载期间把它加一，程序才会执行探针处的代码。
+func (c *probeCollector) attachUSDT(prog *ebpf.Program, pt spec.Point, o Options) ([]link.Link, error) {
+	path, err := c.env.ResolveUprobeTarget(pt.Target, o.PID)
+	if err != nil {
+		return nil, err
+	}
+	sites, err := spec.FindUSDT(path, pt.Provider, pt.Symbol)
+	if err != nil {
+		return nil, err
+	}
+	ex, err := link.OpenExecutable(path)
+	if err != nil {
+		return nil, err
+	}
+	var links []link.Link
+	for _, site := range sites {
+		l, err := ex.Uprobe(pt.Provider+"_"+pt.Symbol, prog, &link.UprobeOptions{
+			Address:      site.Offset,
+			RefCtrOffset: site.SemaphoreOffset,
+			PID:          int(o.PID),
+		})
+		if err != nil {
+			return links, fmt.Errorf("attach %s at %#x in %s: %w", pt, site.Addr, path, err)
+		}
+		links = append(links, l)
+	}
+	return links, nil
 }
 
 func (c *probeCollector) ActivePIDs() ([]uint32, error) {

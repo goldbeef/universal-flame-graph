@@ -104,6 +104,14 @@ func (c *checker) point(s *ProbeSpec, pt Point, entry bool) []Finding {
 		}
 	case KindUprobe, KindUretprobe:
 		return c.user(pt)
+	case KindUSDT:
+		path, err := c.env.ResolveUprobeTarget(pt.Target, c.pid)
+		if err != nil {
+			return []Finding{errorf("%v", err)}
+		}
+		if _, err := FindUSDT(path, pt.Provider, pt.Symbol); err != nil {
+			return []Finding{errorf("%v", err)}
+		}
 	}
 	return nil
 }

@@ -15,6 +15,9 @@ func TestParsePoint(t *testing.T) {
 		"uprobe:libc:malloc":                                 {Kind: KindUprobe, Target: "libc", Symbol: "malloc"},
 		"uretprobe:pid:1234:handle_request":                  {Kind: KindUretprobe, Target: "pid:1234", Symbol: "handle_request"},
 		"tracepoint:block:block_rq_issue":                    {Kind: KindTracepoint, Target: "block", Symbol: "block_rq_issue"},
+		"usdt:/usr/sbin/mysqld:mysql:query__start":           {Kind: KindUSDT, Target: "/usr/sbin/mysqld", Provider: "mysql", Symbol: "query__start"},
+		"usdt:pid:42:python:function__entry":                 {Kind: KindUSDT, Target: "pid:42", Provider: "python", Symbol: "function__entry"},
+		"usdt:libpthread:libpthread:mutex_acquired":          {Kind: KindUSDT, Target: "libpthread", Provider: "libpthread", Symbol: "mutex_acquired"},
 	}
 	for in, want := range good {
 		got, err := ParsePoint(in)
@@ -35,7 +38,10 @@ func TestParsePoint(t *testing.T) {
 		"tracepoint:block":          "CATEGORY:NAME",
 		"tracepoint:a:b:c":          "CATEGORY:NAME",
 		"perf:sw:page-faults":       "not supported yet",
-		"usdt:/bin/x:p:n":           "not supported yet",
+		"usdt:/bin/x:n":             "usdt:PATH:PROVIDER:NAME",
+		"usdt:/bin/x::n":            "usdt:PATH:PROVIDER:NAME",
+		"usdt:pid:4x:p:n":           "bad pid",
+		"usdt:/bin/x:p-q:n":         "bad provider",
 		"fentry:vfs_read":           "unknown type",
 		"kprobe:foo;bar":            "bad name",
 		"uprobe:/a b/lib.so:malloc": "bad name",
@@ -138,6 +144,11 @@ func TestInvalid(t *testing.T) {
 		{head + "probes: [{entry: 'kprobe:f'}]\nvalue: {mode: arg, arg: 1}\nfilter: {min: 1ms}\n", "non-negative integer"},
 		{head + "probes: [{entry: 'kprobe:f'}]\nvalue: {mode: arg, arg: 1}\nfilter: {min: 10, max: 5}\n", "below filter.min"},
 		{head + "probes: [{entry: 'kprobe:f'}]\nvalue: {mode: arg, arg: 1}\nsampling: {every: 10}\n", "only works with mode count"},
+		// usdt
+		{head + "probes: [{entry: 'usdt:/bin/x:p:n'}]\nvalue: {mode: arg, arg: 1}\n", "usdt probes is not supported yet"},
+		{head + "probes: [{entry: 'usdt:/bin/x:p:start', exit: 'kretprobe:f'}]\nvalue: {mode: latency}\n", "cannot pair with a user entry"},
+		{head + "probes: [{entry: 'kprobe:f', exit: 'usdt:/bin/x:p:done'}]\nvalue: {mode: latency}\n", "cannot pair with a kernel entry"},
+		{head + "probes: [{entry: 'usdt:/bin/x:p:n'}]\nvalue: {mode: retval}\n", "kretprobe or uretprobe"},
 	}
 	for _, c := range cases {
 		_, err := Parse([]byte(c.yaml))
@@ -161,6 +172,9 @@ func TestModesAccepted(t *testing.T) {
 		head + "probes: [{entry: 'tracepoint:raw_syscalls:sys_enter', exit: 'tracepoint:raw_syscalls:sys_exit'}]\nvalue: {mode: latency}\n",
 		head + "probes: [{entry: 'uprobe:pid:7:work', exit: 'uretprobe:pid:7:work'}]\nvalue: {mode: latency}\n",
 		head + "probes: [{name: a, entry: 'kprobe:f'}, {name: b, entry: 'tracepoint:x:y'}]\nsampling: {every: 100}\n",
+		head + "probes: [{entry: 'usdt:/bin/x:p:n'}]\n",
+		head + "probes: [{entry: 'usdt:/bin/x:p:start', exit: 'usdt:/bin/x:p:done'}]\nvalue: {mode: latency}\n",
+		head + "probes: [{entry: 'uprobe:/bin/x:f', exit: 'usdt:/bin/x:p:done'}]\nvalue: {mode: latency}\n",
 	} {
 		if _, err := Parse([]byte(y)); err != nil {
 			t.Errorf("spec:\n%s\nrejected: %v", y, err)
@@ -197,6 +211,7 @@ func TestOneLiner(t *testing.T) {
 		want string
 	}{
 		{OneLiner{Entry: "tracepoint:a:b", Value: "latency"}, "needs --exit"},
+		{OneLiner{Entry: "usdt:/bin/x:p:start", Value: "latency"}, "needs --exit for usdt"},
 		{OneLiner{Entry: "kprobe:f", Value: "argx"}, "want argN"},
 		{OneLiner{Entry: "kprobe:f", Value: "bytes"}, "want count, latency"},
 		{OneLiner{Entry: "kprobe:f", Value: "arg9"}, "value.arg 9"},

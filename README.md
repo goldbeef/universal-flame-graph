@@ -95,15 +95,90 @@ ufg render --type oncpu --freq 99 -o cpu.pb.gz cpu.folded   # 已有的 folded �
 
 ## 配方
 
-配方是常见排查场景的现成探针组合，按名字使用：
+配方是常见排查场景的现成采集方案：一组挂好的探针（或者一张内置火焰图）加上几个可调的参数，按名字使用，不需要自己写探针。配方编进了二进制，`ufg recipes` 只是查阅，不需要 root，也不采集。
 
 ```bash
-ufg recipes                                                     # 列出全部配方
-ufg recipes search 刷盘 慢                                       # 按描述或关键词搜索
-ufg recipes show block-io-latency                               # 说明、局限、参数，以及完整的 spec
-sudo ufg record --recipe fsync-latency --set min=5ms -p 1234 -d 30s -o fsync.svg
-sudo ufg record --recipe malloc-bytes --set lib=libjemalloc -p 1234 -o malloc.svg
+ufg recipes                                     # 列出全部配方
+ufg recipes search 刷盘 慢                       # 按关键词搜索
+ufg recipes show fsync-latency                  # 说明、参数、展开后的 spec
+ufg recipes show fsync-latency --set min=10ms   # 看代入参数后的 spec
+sudo ufg record --recipe fsync-latency --set min=10ms -p 1234 -d 30s -o fsync.svg
 ```
+
+### 有哪些配方
+
+| 配方 | 回答的问题 | 数值 | 参数（默认值） |
+|---|---|---|---|
+| `cpu` | CPU 时间花在哪，同 `oncpu` 图 | 样本数 | `freq`：每个 CPU 每秒采样次数（99） |
+| `cache-misses` | 缓存未命中（需要硬件计数器，虚拟机里通常没有） | 次数 | `period`：每 N 次未命中采一次（10000） |
+| `context-switches` | 谁在频繁切换上下文 | 次数 | `every`：每 N 次切换记一次（1） |
+| `offcpu` / `wakeup` / `offwake` | 同名的内置图：在哪阻塞、谁唤醒、阻塞接唤醒 | 耗时 | 无，用内置图的参数（见下） |
+| `futex-wait` | 在锁（futex）上等了多久，按等待者的栈（5.16+） | 耗时 | `min`：只统计不短于它的等待（0） |
+| `syscall-latency` | 系统调用耗时 | 耗时 | `min`（0） |
+| `fsync-latency` | 哪条路径的 fsync / fdatasync 慢 | 耗时 | `min`（0） |
+| `block-io-latency` | 块设备 I/O 从下发到完成的延迟（按下发时的栈） | 耗时 | `min`（0） |
+| `malloc-bytes` | 谁在申请内存 | 字节数 | `lib`：提供 malloc 的库，库名或路径（libc） |
+| `mmap-growth` | 谁在映射新内存（虚拟内存增长） | 字节数 | 无 |
+| `page-faults` | 缺页（实际内存增长），同 `pagefault` 图 | 次数 | `every`：每 N 次缺页记一次（1） |
+| `direct-reclaim` | 内存回收造成的停顿：整机直接回收，以及 cgroup 达到内存上限（容器里常见） | 耗时 | 无 |
+| `tcp-retransmit` | 谁在触发 TCP 重传（4.16+） | 次数 | 无 |
+
+`ufg recipes` 列出的就是这张表的前两列和参数名；以它的输出为准（新版本可能增加配方）。
+
+### 查看：`ufg recipes show NAME [--set NAME=VALUE,...]`
+
+依次打印：
+
+1. 名字和一句话摘要；
+2. 详细说明：探针挂在哪、为什么这样挂、有什么局限（例如 fsync-latency 不统计 msync）；
+3. 参数：名字、类型（`duration` / `int` / `string`）、默认值、含义；
+4. 展开后的 ProbeSpec。带 `--set` 时是代入参数后的结果，可以先用它检查参数写得对不对。
+
+指向内置火焰图的配方（`offcpu`、`wakeup`、`offwake`）没有 spec，`show` 只提示对应的命令 `ufg record offcpu [flags]`。
+
+### 运行：`ufg record --recipe NAME`
+
+```bash
+sudo ufg record --recipe futex-wait --set min=100us -p 1234 -d 30s -o lock.svg
+sudo ufg record --recipe malloc-bytes --set lib=libjemalloc -p 1234 -o malloc.svg
+sudo ufg record --recipe syscall-latency --set min=1ms -d 10s -o sys.folded   # 不加 -p：整机
+```
+
+- **通用参数**与其他图相同：`-p` / `-t` 指定进程或线程，`-d` 时长，`-o` 输出（`.svg` / `.folded` / `.pb.gz`），`--kernel-only` / `--user-only` 等，见[常用参数](#常用参数)。进程、线程、栈类型不是配方参数。
+- **配方参数**用 `--set`：多个参数写成 `--set a=1,b=2`，也可以重复写 `--set`。值按类型检查：`duration` 写成 `5ms`、`100us`、`1s`；`int` 是整数；`string` 原样代入。
+- **内置图配方**（`--recipe offcpu` 等价于 `ufg record offcpu`）不接受 `--set`，直接用内置图的参数：`--state R,S,D`、`--min-block 1ms`、`--max-block` 等。
+- **运行前的检查**：配方声明的最低内核版本（如 futex-wait 需要 5.16）不满足时直接报错；展开后的探针还会按本机环境检查（函数、tracepoint 是否存在），不通过时说明原因，不会挂上一半；之后先预探测一小段时间，估算事件频率和开销，过高时给出建议（`--precheck 0` 跳过）。
+
+常见报错：
+
+```
+ufg: no recipe "nope" (see 'ufg recipes')                        # 名字写错
+ufg: recipe fsync-latency has no param "mn" (params: min)        # 参数名写错
+ufg: param min: "abc" is not a duration (e.g. 5ms)               # 参数值类型不对
+```
+
+### 在配方的基础上修改
+
+配方覆盖不到的细节（多挂一个探针、换一个过滤条件），把 `show` 打印的 spec 存下来改：
+
+```bash
+ufg recipes show fsync-latency --set min=10ms | sed -n '/^---$/,$p' > my-fsync.yaml
+vi my-fsync.yaml                                         # 字段见「自定义探针」
+sudo ufg record -f my-fsync.yaml -p 1234 -d 30s -o fsync.svg
+```
+
+### 搜索：`ufg recipes search WORDS...`
+
+按关键词给每个配方打分，列出达到分数线的全部配方，分数高的在前，行末方括号里是命中的关键词。规则（与 `ufg plan` 选配方相同）：
+
+- 每个配方的关键词是它的 `keywords`，加上配方名按 `-` 拆开的各段（`tcp-retransmit` → `tcp`、`retransmit`）。
+- 中文关键词按子串匹配，得分是字数：越长越具体（「锁竞争」3 分，「锁」1 分）。
+- 英文关键词按单词匹配，每个词 2 分；多词关键词（`page fault`）要求连续出现；4 个字母以上的关键词允许词尾多出不超过 4 个字母（`retransmits`、`faults` 都能命中）。
+- 「慢」「卡顿」「延迟」「高」「等待」「slow」「wait」这类泛泛的词只算一半分。
+- 总分不到 2 分的不列出。所以只输入一个单字（`锁`）或一个泛泛的词（`慢`）会搜不到，多写一个词（`锁 等待`、`锁竞争`、`futex`）即可。
+- 否定的小句不参与匹配：`search cpu 不高` 搜不到 cpu 配方。
+
+### 按描述选配方：`ufg plan`
 
 不知道用哪个时，直接写一句描述（按关键词匹配，不需要大模型）：
 
@@ -116,23 +191,32 @@ sudo ufg plan --run "数据库刷盘慢" -p 1234 -d 30s -o fsync.svg   # 直接�
 
 配方覆盖不到的描述，可以交给大模型规划，见[用大模型规划](#用大模型规划)。
 
-| 配方 | 回答的问题 | 数值 |
-|---|---|---|
-| `tcp-retransmit` | 谁在触发 TCP 重传 | 次数 |
-| `syscall-latency` | 系统调用耗时 | 耗时 |
-| `fsync-latency` | 哪条路径的 fsync 慢 | 耗时 |
-| `block-io-latency` | 块设备 I/O 从下发到完成的延迟（按下发时的栈） | 耗时 |
-| `malloc-bytes` | 谁在申请内存 | 字节数 |
-| `mmap-growth` | 谁在映射新内存（虚拟内存增长） | 字节数 |
-| `futex-wait` | 在锁（futex）上等了多久（5.16+） | 耗时 |
-| `direct-reclaim` | 内存回收造成的停顿：整机直接回收，以及 cgroup 达到内存上限（容器里常见） | 耗时 |
-| `page-faults` | 缺页（实际内存增长），同 `pagefault` 图 | 次数 |
-| `cpu` | CPU 时间花在哪，同 `oncpu` 图 | 样本数 |
-| `cache-misses` | 缓存未命中（需要硬件计数器，虚拟机里通常没有） | 次数 |
-| `context-switches` | 谁在频繁切换上下文 | 次数 |
-| `offcpu` / `wakeup` / `offwake` | 同名的内置图 | — |
+### 添加配方（开发者）
 
-`-p`、`-t`、`-d`、`-o` 等参数与其他图相同；配方自己的参数用 `--set NAME=VALUE`，`ufg recipes show NAME` 列出它们。`ufg recipes show` 打印的 spec 可以另存成文件，修改后用 `-f` 运行。
+配方是 `internal/recipe/recipes/` 下的 YAML 文件，编进二进制，加了之后需要重新构建：
+
+```yaml
+apiVersion: ufg/v1
+kind: Recipe
+name: fsync-latency
+summary: 哪条代码路径的 fsync 慢          # ufg recipes 列表里的一句话
+description: |                          # show 时打印：怎么挂的、为什么、局限
+  ...
+keywords: [fsync, 刷盘, 落盘, ...]       # search 与 ufg plan 用；越具体越好
+requires: {kernel: "5.5"}                # 可选：最低内核版本；或 {note: ...} 只作说明
+params:
+  min: {type: duration, default: "0", help: 只统计不短于它的调用，例如 1ms}
+spec: |                                  # ProbeSpec 模板，{{ .min }} 在解析前代入
+  probes:
+    - name: fsync
+      entry: tracepoint:syscalls:sys_enter_fsync
+      exit:  tracepoint:syscalls:sys_exit_fsync
+  value: {mode: latency}
+  filter: {min: {{ .min }}}
+  stack: user+kernel
+```
+
+指向内置图的配方不写 `spec` 和 `params`，只写 `builtin: offcpu`。加完后在 `internal/recipe/plan_test.go` 里加几条「描述 → 期望配方」的用例，确认关键词不会抢走别的配方的描述。
 
 ## 大模型功能概览
 

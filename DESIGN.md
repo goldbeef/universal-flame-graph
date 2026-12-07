@@ -762,6 +762,16 @@ type Plan struct {
 - 终端（`cmd/ufg/plan_interactive.go`）：方案列成表（每个探针的名字、类型、入口、出口、配对键，下面是取值、单位、栈、过滤条件），附理由、警告和累计 token；`y` 采用（`--run` 时不再二次确认）、`e` 用 `$VISUAL`/`$EDITOR` 编辑、`q` 放弃、其他输入作为修改意见。修改失败（网络、校验多次不过）时保留上一份方案，可以重试。Ctrl-C 保存最后一份通过校验的方案后退出（退出码 130），信号处理在进入采集前撤销，不影响 `record` 自己的 Ctrl-C。标准输入不是终端时拒绝 `-i`。
 - 测试：用假的 OpenAI 服务覆盖「工具提问 → 文字提问 → 提交 → 修改意见 → 再提交」（核对修改请求中每个工具调用都有回复、用户消息已脱敏）、手工编辑（本地校验不调用模型，之后的修改意见带上编辑后的 spec）、非交互模式不提供 `ask_user`。实测（gpt-5，arm64 VM，用 Python pty 驱动终端）：「打开文件很慢……」得到 raw_syscalls 的延迟方案（4 次调用），提出修改意见后在同一对话中重新提交（第 5 次调用），`y` 后保存，共约 15k token。这次的修改意见（改为按耗时）与原方案相同，模型保留方案并说明。补测：同一描述，第一版仍是 raw_syscalls（统计所有系统调用，3 次调用），审阅时输入「只看 openat，不要所有系统调用」，模型在同一对话中改为 `syscalls:sys_enter_openat` / `sys_exit_openat` 的延迟（第 5 次调用），名字、标题、理由随之更新，共约 16.8k token；保存的方案用 `record -f` 实际采集（6.8 内核）：一个持续 9 秒的 cat 循环期间 4 秒采到 49,778 个事件，cat 的 openat 都在（短命进程的栈无法符号化，见路线图的退出前快照）。
 
+**方案的三种形式**：模型交出的方案（`submit_plan` 的 `kind`）可以是内置火焰图（类型 + 参数）、配方（名字 + 参数）或自定义探针（ProbeSpec），提示词要求选能回答问题的最简单的一种，并列出每种内置火焰图回答什么问题、能设哪些参数（`planner.builtinReference`）。原来模型只能交 ProbeSpec：内置火焰图用专门的 BPF 程序，写不成 ProbeSpec，模型选不了；用配方时也只能把它展开成 spec，丢掉配方名与参数。
+
+- 内置火焰图的参数表（`planner.builtinFlags`）只含与类型相关的 record 参数：oncpu 的 `-F`、`--include-idle`，offcpu / wakeup / offwake 的 `--state`、`--min-block`、`--max-block`，pagefault 的 `--fault`、`--period`，以及通用的 `--kernel-only` / `--user-only`；按类型检查取值。`-p`、`-d`、`-o` 等来自用户的命令行，模型不能设。`cmd/ufg` 的测试用每种类型的全部参数（合法取值）调用 `runRecord(... -h)`，核对这张表与 record 的实际参数一致。
+- 配方：`recipe.Get`、内核版本（`requires.kernel`）、参数（类型、未知参数），基于探针的配方再对展开后的 spec 做运行环境检查；指向内置火焰图的配方按内置火焰图处理（没有参数）。
+- 保存：自定义探针仍是 `plan-<时间>.yaml`（`ufg record -f`）；内置火焰图与配方一条命令就能复现，保存成 `plan-<时间>.sh`（`exec "${UFG:-ufg}" record … "$@"`，可执行；ufg 不在 PATH 上时用 `UFG=` 指定），追加的参数交给 record。`--run` 时用 `Plan.RecordArgs` 拼出 record 的参数。
+- 交互模式下，关键词匹配命中配方时，配方作为第一版方案（`Session.CheckRecipe`，不调用模型），确认即可；提修改意见时才交给模型，`SeedRecipe` 让第一条修改意见带上「关键词匹配选了配方 X」。没有配置模型服务时用一个总是报错的 Chatter 代替，仍能确认配方。`e` 编辑配方时打开展开后的 spec，编辑后成为自定义探针；内置火焰图没有 YAML，提示改用修改意见。
+- 兼容：没有 `kind` 但有 `spec_yaml` 的提交按自定义探针处理；`Kind` 为空的 Plan 也按自定义探针处理（`IsSpec`）。
+- 实测（gpt-5，arm64 VM，pty 驱动）：「进程经常处于 D 状态，想知道它在等什么」（不命中配方）→ 模型直接交 `offcpu --state D`（2 次调用，约 6.3k token），理由说明了只看 D 状态的取舍；保存的 `.sh` 在 VM 上运行，一个跨越整个采集的 `dd oflag=direct` 的写入等待（`vfs_write → ext4_file_write_iter → …`）出现在图中。「服务偶尔很慢，CPU 不高，怀疑在等磁盘」被关键词匹配到 cpu 配方（见下），`-i` 先显示它（0 token），输入「CPU 不高，这个配方不对。改成内置的 offcpu，只看 D 状态」后模型改为 `offcpu --state D`（1 次调用，约 3.3k token）。不经模型的路径：「fsync 很慢」→ fsync-latency 配方 → `y` → 保存的脚本采到 Python 进程的 fsync 栈。实测中发现保存的脚本写死了 `ufg`，在 ufg 不在 PATH 上的 VM 上无法运行，因此改为 `${UFG:-ufg}`。
+- 发现的问题（未修）：关键词匹配不理解否定，「CPU 不高」命中了 cpu 配方（匹配到 cpu、高）。`-i` 下可以当场纠正，非交互时会直接用错的配方。
+
 **可复现**：每次规划都把 Plan 保存成 `plan-<时间>.yaml`。之后用 `ufg record -f` 直接复用，不再经过模型。
 
 **解读火焰图**：`ufg explain [--type T] [--freq HZ] [-q 问题] [--lang L] [--dry-run] FILE.folded|FILE.svg`（`internal/explain`）。比生成探针风险更低：模型只输出文字，不挂任何东西。

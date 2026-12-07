@@ -300,7 +300,7 @@ func TestTools(t *testing.T) {
 	for _, c := range []struct{ name, args, want string }{
 		{"list_kernel_functions", `{"pattern":"fsync"}`, `"kprobe:do_fsync","kprobe:vfs_fsync_range"`},
 		{"get_recipe", `{"name":"fsync-latency"}`, "sys_enter_fsync"},
-		{"get_recipe", `{"name":"offcpu"}`, "builtin graph"},
+		{"get_recipe", `{"name":"offcpu"}`, "builtin flame graph"},
 		{"get_recipe", `{"name":"nope"}`, "error: no recipe"},
 		{"get_function_signature", `{"function":"vfs_read"}`, "error: kernel BTF unavailable"},
 		{"get_tracepoint_format", `{"category":"block","name":"nope"}`, "error: tracepoint block:nope not found"},

@@ -1,9 +1,14 @@
 package main
 
 import (
+	"errors"
+	"flag"
 	"strings"
 	"testing"
 
+	"ufg/internal/planner"
+	"ufg/internal/profile"
+	"ufg/internal/recipe"
 	"ufg/internal/spec"
 )
 
@@ -25,7 +30,7 @@ filter: {min: 1ms, comm: mysqld}
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := planTable(sp)
+	got := probeTable(sp)
 	for _, want := range []string{
 		"#  NAME   TYPE", "1  blk    tracepoint  tracepoint:block:block_rq_issue  tracepoint:block:block_rq_complete  dev,sector",
 		"2  fsync  kprobe", "kretprobe:vfs_fsync_range           -",
@@ -34,5 +39,40 @@ filter: {min: 1ms, comm: mysqld}
 		if !strings.Contains(got, want) {
 			t.Errorf("table lacks %q:\n%s", want, got)
 		}
+	}
+}
+
+// 规划器允许模型设置的内置火焰图参数，必须都是 ufg record 真有的参数（取值也要能解析）。
+func TestBuiltinFlagsExistInRecord(t *testing.T) {
+	for _, typ := range profile.TypeNames() {
+		args := append(planner.BuiltinSampleArgs(typ), "-h")
+		if err := runRecord(args); !errors.Is(err, flag.ErrHelp) {
+			t.Errorf("ufg record %s: %v (want only the help request)", strings.Join(args, " "), err)
+		}
+	}
+}
+
+func TestDescribePlan(t *testing.T) {
+	b := &planner.Plan{Kind: planner.KindBuiltin, Builtin: "offcpu", Args: []string{"offcpu", "--state", "D"}}
+	if got := describePlan(b); !strings.Contains(got, "builtin flame graph: offcpu") || !strings.Contains(got, "command: ufg record offcpu --state D") {
+		t.Errorf("builtin:\n%s", got)
+	}
+	r, err := recipe.Get("block-io-latency")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := planner.RecipePlan(r, map[string]string{"min": "5ms"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := describePlan(p)
+	for _, want := range []string{"recipe: block-io-latency — ", "params: min=5ms", "tracepoint:block:block_rq_issue", "command: ufg record --recipe block-io-latency --set min=5ms"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("recipe description lacks %q:\n%s", want, got)
+		}
+	}
+	p, _ = planner.RecipePlan(r, nil, "")
+	if got := describePlan(p); !strings.Contains(got, "min=0 (default)") {
+		t.Errorf("default params should be marked:\n%s", got)
 	}
 }

@@ -85,11 +85,16 @@ func (t *Tools) Defs() []ToolDef {
 			object(map[string]any{"target": targetParam, "pattern": patternParam, "limit": limitParam}, "target")),
 		fn("list_process_libs", "List the executable and shared libraries mapped by the target process (--pid).",
 			object(map[string]any{})),
-		fn(submitTool, "Submit the final plan: a complete ProbeSpec in YAML plus why these probes answer the user's question. It is validated against this machine; on errors you get them back and should fix the spec and submit again.",
+		fn(submitTool, "Submit the final plan, in one of three kinds: a builtin flame graph (type + flags), a recipe (name + params), or custom probes (a complete ProbeSpec). It is validated against this machine; on errors you get them back and should fix the plan and submit again.",
 			object(map[string]any{
-				"spec_yaml": str("The complete ProbeSpec YAML, starting with 'apiVersion: ufg/v1'."),
-				"rationale": str("Two to four sentences: what the graph will show and why these probe points, value mode and filters answer the question."),
-			}, "spec_yaml", "rationale")),
+				"kind":      map[string]any{"type": "string", "enum": []string{KindBuiltin, KindRecipe, KindSpec}, "description": "builtin, recipe or spec."},
+				"builtin":   str("kind builtin: the flame graph type (oncpu, offcpu, wakeup, offwake, pagefault)."),
+				"flags":     map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "kind builtin: flags without dashes, e.g. {\"state\": \"D\", \"min-block\": \"1ms\"}. Omit to use the defaults."},
+				"recipe":    str("kind recipe: the recipe name from search_recipes."),
+				"params":    map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "kind recipe: params, e.g. {\"min\": \"10ms\"}. Omit to use the defaults."},
+				"spec_yaml": str("kind spec: the complete ProbeSpec YAML, starting with 'apiVersion: ufg/v1'."),
+				"rationale": str("Two to four sentences: what the graph will show and why this plan answers the question."),
+			}, "kind", "rationale")),
 	}
 }
 
@@ -130,7 +135,7 @@ func (t *Tools) run(name, pattern, query, rname, category, function, target stri
 		var b strings.Builder
 		fmt.Fprintf(&b, "%s — %s\n%s", r.Name, r.Summary, r.Description)
 		if r.Builtin != "" {
-			fmt.Fprintf(&b, "\nThis recipe is the builtin graph %q; it has no ProbeSpec. Suggest `ufg record %s` in the rationale instead of submitting a spec for it.\n", r.Builtin, r.Builtin)
+			fmt.Fprintf(&b, "\nThis recipe is the builtin flame graph %q. Submit it as kind builtin with builtin %q, setting flags if needed (%s).\n", r.Builtin, r.Builtin, builtinFlagNames(r.Builtin))
 			return b.String(), nil
 		}
 		y, err := r.SpecYAML(nil)

@@ -16,6 +16,7 @@ import (
 	"runtime"
 	"strings"
 
+	"ufg/internal/recipe"
 	"ufg/internal/spec"
 )
 
@@ -34,10 +35,19 @@ type Request struct {
 	Root        bool
 }
 
-// Plan 是规划结果。
+// Plan 是规划结果，三种形式之一（Kind）：
+//
+//	builtin  内置火焰图：Builtin 是类型，Args 是 record 参数（类型在前）
+//	recipe   配方：Recipe、Params；基于探针的配方 Spec 是展开后的 spec，指向内置图的配方 Builtin/Args 同上
+//	spec     自定义探针：Spec、SpecYAML
 type Plan struct {
+	Kind      string
+	Builtin   string
+	Args      []string
+	Recipe    string
+	Params    map[string]string
 	Spec      *spec.ProbeSpec
-	SpecYAML  string // 模型提交（已换回脱敏占位符）并通过校验的 spec 原文
+	SpecYAML  string // kind spec：模型提交（已换回脱敏占位符）并通过校验的 spec 原文
 	Rationale string
 	Warnings  []spec.Finding // 环境检查的警告（错误会被退回模型，不会出现在这里）
 	Source    string         // "llm:<model>"
@@ -64,12 +74,18 @@ type LLMPlanner struct {
 // ErrNoPlan 表示模型没有给出方案（例如认为描述不足以规划）；Error() 带上模型的说明。
 var ErrNoPlan = errors.New("the model did not submit a plan")
 
-const systemPrompt = `You plan eBPF profiling sessions for ufg, a flame graph tool. The user describes a performance problem; you answer with a ProbeSpec (YAML) by calling submit_plan. ufg attaches the probes, records a stack at each event and draws a flame graph whose width is the chosen value.
+const systemPrompt = `You plan eBPF profiling sessions for ufg, a flame graph tool. The user describes a performance problem; you answer with a plan by calling submit_plan. ufg records a stack at each event and draws a flame graph whose width is the chosen value.
+
+A plan is one of three kinds; prefer the simplest that answers the question:
+- builtin: one of ufg's builtin flame graphs, with optional flags. These are purpose-built and cheap:
+%s- recipe: a ready-made probe spec for a common problem (search_recipes / get_recipe), with optional params.
+- spec: custom probes as a ProbeSpec, when neither fits.
 
 Work in this order:
-1. Call search_recipes first. If a recipe answers the question, use get_recipe and submit its spec (adjusted only where the user asked for something specific).
+1. Call search_recipes first. If a recipe answers the question, submit kind recipe with its name (and params only where the user asked for something specific). If a builtin graph answers it, submit kind builtin.
 2. Otherwise find real probe points on THIS machine with the list_* and get_* tools. Never guess symbol names: every function, tracepoint and field you use must come from a tool result. Prefer tracepoints over kprobes (stable across kernels; kernel functions can be inlined), and kprobes over uprobes unless the question is about a user-space function.
 3. Submit with submit_plan. If it comes back with errors, fix them and submit again.
+The process (-p), duration (-d) and output (-o) come from the user's command line; do not put them in the plan.
 
 ProbeSpec reference (apiVersion ufg/v1; unknown keys are errors):
 apiVersion: ufg/v1
@@ -122,7 +138,7 @@ func (p *LLMPlanner) Start(req Request) *Session {
 	if red == nil {
 		red = DefaultRedactor()
 	}
-	sys := systemPrompt
+	sys := fmt.Sprintf(systemPrompt, builtinReference())
 	if p.Ask != nil {
 		sys += interactivePrompt
 	}
@@ -154,7 +170,7 @@ func (s *Session) Check(specYAML, rationale string) (*Plan, error) {
 	if errText != "" {
 		return nil, errors.New(strings.TrimSpace(errText))
 	}
-	return &Plan{Spec: sp, SpecYAML: specYAML, Rationale: rationale, Warnings: findings,
+	return &Plan{Kind: KindSpec, Spec: sp, SpecYAML: specYAML, Rationale: rationale, Warnings: findings,
 		Source: "llm:" + s.p.Model + " (edited by hand)", Usage: s.usage, Rounds: s.calls}, nil
 }
 
@@ -280,19 +296,99 @@ func (s *Session) flush() {
 // submit 校验模型提交的方案；通过时返回方案，否则返回给模型的错误说明。
 func (s *Session) submit(argsJSON string) (*Plan, string) {
 	var a struct {
-		SpecYAML  string `json:"spec_yaml"`
-		Rationale string `json:"rationale"`
+		Kind      string            `json:"kind"`
+		Builtin   string            `json:"builtin"`
+		Flags     map[string]string `json:"flags"`
+		Recipe    string            `json:"recipe"`
+		Params    map[string]string `json:"params"`
+		SpecYAML  string            `json:"spec_yaml"`
+		Rationale string            `json:"rationale"`
 	}
 	if err := json.Unmarshal([]byte(argsJSON), &a); err != nil {
 		return nil, "invalid JSON arguments: " + err.Error()
 	}
-	y := s.red.Restore(a.SpecYAML)
-	sp, findings, errText := s.validate(y)
-	if errText != "" {
-		return nil, s.red.Redact(errText)
+	if a.Kind == "" && a.SpecYAML != "" {
+		a.Kind = KindSpec
 	}
-	return &Plan{Spec: sp, SpecYAML: y, Rationale: s.red.Restore(strings.TrimSpace(a.Rationale)), Warnings: findings,
-		Source: "llm:" + s.p.Model}, ""
+	rationale := s.red.Restore(strings.TrimSpace(a.Rationale))
+	restore := func(m map[string]string) map[string]string {
+		out := make(map[string]string, len(m))
+		for k, v := range m {
+			out[k] = s.red.Restore(v)
+		}
+		return out
+	}
+	var plan *Plan
+	switch a.Kind {
+	case KindBuiltin:
+		args, err := builtinArgs(a.Builtin, restore(a.Flags))
+		if err != nil {
+			return nil, s.red.Redact("the plan is invalid; fix it and submit again: " + err.Error())
+		}
+		plan = &Plan{Kind: KindBuiltin, Builtin: a.Builtin, Args: args}
+	case KindRecipe:
+		p, errText := s.recipePlan(a.Recipe, restore(a.Params))
+		if errText != "" {
+			return nil, s.red.Redact(errText)
+		}
+		plan = p
+	case KindSpec:
+		y := s.red.Restore(a.SpecYAML)
+		sp, findings, errText := s.validate(y)
+		if errText != "" {
+			return nil, s.red.Redact(errText)
+		}
+		plan = &Plan{Kind: KindSpec, Spec: sp, SpecYAML: y, Warnings: findings}
+	default:
+		return nil, fmt.Sprintf("kind %q: want builtin, recipe or spec", a.Kind)
+	}
+	plan.Rationale, plan.Source = rationale, "llm:"+s.p.Model
+	return plan, ""
+}
+
+// recipePlan 校验配方与参数：内核版本、参数，基于探针的配方再按本机环境检查展开后的 spec。
+func (s *Session) recipePlan(name string, params map[string]string) (*Plan, string) {
+	r, err := recipe.Get(name)
+	if err != nil {
+		return nil, "the plan is invalid; fix it and submit again: " + err.Error()
+	}
+	if s.req.Kernel != "" {
+		if err := r.CheckKernel(s.req.Kernel); err != nil {
+			return nil, "this recipe does not fit this machine: " + err.Error()
+		}
+	}
+	p, err := RecipePlan(r, params, "")
+	if err != nil {
+		return nil, "the plan is invalid; fix it and submit again: " + err.Error()
+	}
+	if p.Spec != nil {
+		findings := s.p.Tools.Env.Check(p.Spec, s.req.PID)
+		if spec.HasErrors(findings) {
+			var b strings.Builder
+			b.WriteString("recipe " + name + " does not fit this machine:\n")
+			for _, f := range findings {
+				b.WriteString(f.String() + "\n")
+			}
+			return nil, b.String()
+		}
+		p.Warnings = findings
+	}
+	return p, ""
+}
+
+// SeedRecipe 把不经模型得到的配方方案（关键词匹配）作为对话的起点：之后的修改意见会带上它。
+func (s *Session) SeedRecipe(p *Plan, summary string) {
+	s.note = fmt.Sprintf("ufg's keyword matcher picked recipe %s (%s) without asking you; the user reviewed it.\n\n", p.Recipe, summary)
+}
+
+// CheckRecipe 不经过模型，校验一个配方方案（例如关键词匹配到的配方）。
+func (s *Session) CheckRecipe(name string, params map[string]string, rationale string) (*Plan, error) {
+	p, errText := s.recipePlan(name, params)
+	if errText != "" {
+		return nil, errors.New(strings.TrimSpace(errText))
+	}
+	p.Rationale, p.Source = rationale, "recipe"
+	return p, nil
 }
 
 // validate 解析并按本机环境检查 spec；不通过时返回错误说明（未脱敏）。

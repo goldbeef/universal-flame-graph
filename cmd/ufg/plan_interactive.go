@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"ufg/internal/planner"
+	"ufg/internal/profile"
+	"ufg/internal/recipe"
 	"ufg/internal/spec"
 )
 
@@ -27,7 +29,8 @@ func isTerminal(f *os.File) bool {
 
 // planInteractive 是 ufg plan -i：模型可以先提问；方案交出后由用户确认、提修改意见或手工编辑，
 // 直到采用（y）或放弃（q）。返回采用的方案；放弃时返回 nil。中途按 Ctrl-C 会保存最后一份通过校验的方案。
-func planInteractive(pl *planner.LLMPlanner, req planner.Request, text, out string) (*planner.Plan, error) {
+// seed 非空时从这个（关键词匹配到的）配方开始：先显示它，不调用模型；提修改意见时才交给模型。
+func planInteractive(pl *planner.LLMPlanner, req planner.Request, text, out string, seed *recipe.Recipe, matched []string) (*planner.Plan, error) {
 	in := bufio.NewReader(os.Stdin)
 	readLine := func() (string, error) {
 		line, err := in.ReadString('\n')
@@ -68,7 +71,7 @@ func planInteractive(pl *planner.LLMPlanner, req planner.Request, text, out stri
 		if p != nil {
 			path := out
 			if path == "" {
-				path = planner.FileName(time.Now())
+				path = p.FileName(time.Now())
 			}
 			if err := os.WriteFile(path, []byte(p.FileContent(text, time.Now())), 0o644); err == nil {
 				fmt.Fprintf(os.Stderr, "\nInterrupted; the last valid plan is saved to %s\n", path)
@@ -86,14 +89,25 @@ func planInteractive(pl *planner.LLMPlanner, req planner.Request, text, out stri
 
 	ctx := context.Background()
 	s := pl.Start(req)
-	plan, err := s.Next(ctx)
-	if err != nil {
+	var plan *planner.Plan
+	var err error
+	if seed != nil {
+		why := fmt.Sprintf("关键词匹配到配方 %s（%s）：%s", seed.Name, strings.Join(matched, ", "), seed.Summary)
+		if plan, err = s.CheckRecipe(seed.Name, nil, why); err != nil {
+			return nil, err
+		}
+		s.SeedRecipe(plan, seed.Summary)
+	} else if plan, err = s.Next(ctx); err != nil {
 		return nil, err
 	}
 	for {
 		setLast(plan)
 		showPlan(plan, s)
-		fmt.Fprint(os.Stderr, "\n[y] 采用  [e] 编辑 YAML  [q] 放弃  或直接输入修改意见\n> ")
+		if plan.Spec != nil {
+			fmt.Fprint(os.Stderr, "\n[y] 采用  [e] 编辑 YAML  [q] 放弃  或直接输入修改意见\n> ")
+		} else { // 内置火焰图没有 YAML 可编辑
+			fmt.Fprint(os.Stderr, "\n[y] 采用  [q] 放弃  或直接输入修改意见\n> ")
+		}
 		a, err := readLine()
 		if err != nil {
 			return nil, fmt.Errorf("no answer: %w", err)
@@ -106,6 +120,13 @@ func planInteractive(pl *planner.LLMPlanner, req planner.Request, text, out stri
 		case "q", "quit":
 			return nil, nil
 		case "e", "edit":
+			if plan.Spec == nil {
+				fmt.Fprintf(os.Stderr, "A builtin flame graph has no YAML to edit; type the change instead (e.g. \"只看 D 状态\", \"采样频率改成 199\").\n")
+				continue
+			}
+			if plan.Kind == planner.KindRecipe {
+				fmt.Fprintf(os.Stderr, "Editing the spec of recipe %s; after editing it becomes custom probes.\n", plan.Recipe)
+			}
 			y, err := editText(plan.SpecYAML)
 			if err != nil {
 				fmt.Fprintln(os.Stderr, "ufg:", err)
@@ -139,7 +160,7 @@ func planInteractive(pl *planner.LLMPlanner, req planner.Request, text, out stri
 func showPlan(p *planner.Plan, s *planner.Session) {
 	usage, calls := s.Usage()
 	fmt.Fprintf(os.Stderr, "\nPlan (%s; %d model calls, %d+%d tokens so far)\n", p.Source, calls, usage.Prompt, usage.Completion)
-	fmt.Fprint(os.Stderr, planTable(p.Spec))
+	fmt.Fprint(os.Stderr, describePlan(p))
 	if r := strings.TrimSpace(p.Rationale); r != "" {
 		fmt.Fprintf(os.Stderr, "Why: %s\n", r)
 	}
@@ -148,7 +169,44 @@ func showPlan(p *planner.Plan, s *planner.Session) {
 	}
 }
 
-func planTable(sp *spec.ProbeSpec) string {
+// describePlan 按方案的形式显示：内置火焰图的类型与参数、配方的名字与参数（及展开后的探针）、自定义探针。
+func describePlan(p *planner.Plan) string {
+	var b strings.Builder
+	switch p.Kind {
+	case planner.KindBuiltin:
+		fmt.Fprintf(&b, "  builtin flame graph: %s — %s\n", p.Builtin, profile.Types[p.Builtin].Description)
+	case planner.KindRecipe:
+		r, err := recipe.Get(p.Recipe)
+		summary := ""
+		if err == nil {
+			summary = " — " + r.Summary
+		}
+		fmt.Fprintf(&b, "  recipe: %s%s\n", p.Recipe, summary)
+		if p.Builtin != "" {
+			fmt.Fprintf(&b, "  (the builtin flame graph %s)\n", p.Builtin)
+		} else if err == nil && len(r.Params) > 0 {
+			var ps []string
+			for _, name := range r.ParamNames() {
+				v, set := p.Params[name]
+				if !set {
+					v = r.Params[name].Default + " (default)"
+				}
+				ps = append(ps, name+"="+v)
+			}
+			fmt.Fprintf(&b, "  params: %s\n", strings.Join(ps, ", "))
+		}
+	}
+	if p.Spec != nil {
+		b.WriteString(probeTable(p.Spec))
+	}
+	if !p.IsSpec() {
+		fmt.Fprintf(&b, "  command: ufg record %s\n", shellJoin(p.RecordArgs("")))
+	}
+	return b.String()
+}
+
+// probeTable 把探针列成表：每个探针的名字、类型、入口、出口、配对键，下面是取值与过滤条件。
+func probeTable(sp *spec.ProbeSpec) string {
 	var b strings.Builder
 	tw := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "  #\tNAME\tTYPE\tENTRY\tEXIT\tMATCH")

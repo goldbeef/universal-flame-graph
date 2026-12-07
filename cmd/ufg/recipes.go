@@ -191,7 +191,8 @@ func runPlan(args []string) error {
 		cmd := append([]string{"--recipe", r.Name}, rest...)
 		fmt.Fprintf(os.Stderr, "Plan: %s — %s  [matched: %s]\n", r.Name, r.Summary, strings.Join(p.Chosen.Matched, ", "))
 		if *interactive {
-			fmt.Fprintln(os.Stderr, "  (a recipe matched, so the model is not used and -i does not apply; adjust it with --set, or describe the problem differently)")
+			// 交互：配方作为第一版方案，确认或提修改意见（这时才调用模型）
+			return planWithLLM(text, rest, uint32(*pid), *model, *out, *showPrompt, *run, *yes, true, r, p.Chosen.Matched)
 		}
 		if len(r.Params) > 0 {
 			fmt.Fprintf(os.Stderr, "  params: %s (ufg recipes show %s)\n", strings.Join(r.ParamNames(), ", "), r.Name)
@@ -214,18 +215,33 @@ func runPlan(args []string) error {
 		}
 		return errors.New("ambiguous description")
 	}
-	return planWithLLM(text, rest, uint32(*pid), *model, *out, *showPrompt, *run, *yes, *interactive)
+	return planWithLLM(text, rest, uint32(*pid), *model, *out, *showPrompt, *run, *yes, *interactive, nil, nil)
 }
 
-func planWithLLM(text string, rest []string, pid uint32, model, out string, showPrompt, run, yes, interactive bool) error {
+// errChatter 代替没能建立的模型客户端：交互模式从配方开始时，不改方案就用不到模型。
+type errChatter struct{ err error }
+
+func (e errChatter) Chat(context.Context, []planner.Message, []planner.ToolDef) (planner.Message, string, planner.Usage, error) {
+	return planner.Message{}, "", planner.Usage{}, fmt.Errorf("no model available for changes: %w", e.err)
+}
+
+// planWithLLM 让模型规划（或在交互模式下从关键词匹配到的配方 seed 开始），保存方案，按需采集。
+func planWithLLM(text string, rest []string, pid uint32, model, out string, showPrompt, run, yes, interactive bool, seed *recipe.Recipe, matched []string) error {
 	if interactive && !isTerminal(os.Stdin) {
 		return errors.New("-i needs a terminal on stdin")
 	}
+	var chat planner.Chatter
+	modelName := "none"
 	client, err := planner.NewClientFromEnv(context.Background(), model)
-	if err != nil {
+	switch {
+	case err == nil:
+		chat, modelName = client, client.Model
+	case seed != nil:
+		chat = errChatter{err}
+	default:
 		return err
 	}
-	pl := &planner.LLMPlanner{Chat: client, Model: client.Model, Tools: &planner.Tools{Env: spec.DefaultEnv(), PID: pid}}
+	pl := &planner.LLMPlanner{Chat: chat, Model: modelName, Tools: &planner.Tools{Env: spec.DefaultEnv(), PID: pid}}
 	if showPrompt {
 		pl.Trace = func(m planner.Message) {
 			label := m.Role
@@ -235,10 +251,12 @@ func planWithLLM(text string, rest []string, pid uint32, model, out string, show
 			fmt.Fprintf(os.Stderr, "--- sent (%s) ---\n%s\n", label, m.Content)
 		}
 	}
-	fmt.Fprintf(os.Stderr, "No recipe fits; planning with %s (%s)...\n", client.Model, client.Server())
+	if seed == nil {
+		fmt.Fprintf(os.Stderr, "No recipe fits; planning with %s (%s)...\n", client.Model, client.Server())
+	}
 	var plan *planner.Plan
 	if interactive {
-		plan, err = planInteractive(pl, planner.NewRequest(text, pid), text, out)
+		plan, err = planInteractive(pl, planner.NewRequest(text, pid), text, out, seed, matched)
 		if err != nil {
 			return err
 		}
@@ -251,24 +269,33 @@ func planWithLLM(text string, rest []string, pid uint32, model, out string, show
 	}
 	now := time.Now()
 	if out == "" {
-		out = planner.FileName(now)
+		out = plan.FileName(now)
 	}
-	if err := os.WriteFile(out, []byte(plan.FileContent(text, now)), 0o644); err != nil {
+	mode := os.FileMode(0o644)
+	if !plan.IsSpec() {
+		mode = 0o755 // shell 脚本
+	}
+	if err := os.WriteFile(out, []byte(plan.FileContent(text, now)), mode); err != nil {
 		return err
 	}
-	fmt.Fprintf(os.Stderr, "\nPlan (%s, %d model calls, %d+%d tokens):\n%s\n\n%s\n", plan.Source, plan.Rounds, plan.Usage.Prompt, plan.Usage.Completion,
-		indent(plan.Rationale, "  "), strings.TrimSpace(plan.SpecYAML))
+	fmt.Fprintf(os.Stderr, "\nPlan (%s, %d model calls, %d+%d tokens):\n%s\n\n", plan.Source, plan.Rounds, plan.Usage.Prompt, plan.Usage.Completion,
+		indent(plan.Rationale, "  "))
+	if plan.IsSpec() {
+		fmt.Fprintln(os.Stderr, strings.TrimSpace(plan.SpecYAML))
+	} else {
+		fmt.Fprint(os.Stderr, describePlan(plan))
+	}
 	for _, f := range plan.Warnings {
 		fmt.Fprintln(os.Stderr, "ufg:", f)
 	}
-	cmd := append([]string{"-f", out}, rest...)
+	cmd := append(plan.RecordArgs(out), rest...)
 	fmt.Fprintf(os.Stderr, "\nSaved to %s (rerun without the model: ufg record %s)\n", out, shellJoin(cmd))
 	if !run {
 		fmt.Println("ufg record " + shellJoin(cmd))
 		return nil
 	}
 	if !yes {
-		fmt.Fprint(os.Stderr, "Attach these probes and record? [y/N] ")
+		fmt.Fprint(os.Stderr, "Record with this plan? [y/N] ")
 		answer, _ := bufio.NewReader(os.Stdin).ReadString('\n')
 		if a := strings.ToLower(strings.TrimSpace(answer)); a != "y" && a != "yes" {
 			return errors.New("not recording (the plan is saved)")
@@ -277,16 +304,7 @@ func planWithLLM(text string, rest []string, pid uint32, model, out string, show
 	return runRecord(cmd)
 }
 
-func shellJoin(args []string) string {
-	out := make([]string, len(args))
-	for i, a := range args {
-		if a == "" || strings.ContainsAny(a, " \t'\"$\\*?;&|<>()") {
-			a = "'" + strings.ReplaceAll(a, "'", `'\''`) + "'"
-		}
-		out[i] = a
-	}
-	return strings.Join(out, " ")
-}
+func shellJoin(args []string) string { return planner.ShellJoin(args) }
 
 // loadRecipe 取出配方：spec 配方返回代入参数后的 ProbeSpec；builtin 配方返回内置图类型。
 // 先检查内核版本（requires.kernel）。

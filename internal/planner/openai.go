@@ -28,7 +28,10 @@ type Client struct {
 	BaseURL string // 例如 https://api.openai.com/v1
 	APIKey  string // 为空时不发 Authorization 头
 	Model   string
-	HTTP    *http.Client
+	// Effort 非空时作为 reasoning_effort 发送（OpenAI 推理模型：minimal、low、medium、high）。
+	// 推理越少回复越快、token 越少；为空时用服务的默认值（gpt-5 为 medium）。
+	Effort string
+	HTTP   *http.Client
 }
 
 // Server 描述客户端连到哪里，用于提示信息，例如 "OpenAI API" 或 "http://127.0.0.1:11434/v1"。
@@ -46,6 +49,7 @@ func (c *Client) Server() string {
 //	OPENAI_API_KEY   OpenAI 必需；自建服务大多不校验，可以不设
 //	UFG_LLM_MODEL    模型（--llm-model 优先）。OpenAI 默认 DefaultModel；自建服务没有通用的默认值，
 //	                 都没给时问服务有哪些模型，只有一个就用它，否则报错并列出来
+//	UFG_LLM_EFFORT   推理强度（--llm-effort 优先），作为 reasoning_effort 发送；不设就不发
 func NewClientFromEnv(ctx context.Context, model string) (*Client, error) {
 	if model == "" {
 		model = os.Getenv("UFG_LLM_MODEL")
@@ -54,6 +58,7 @@ func NewClientFromEnv(ctx context.Context, model string) (*Client, error) {
 		BaseURL: strings.TrimRight(os.Getenv("OPENAI_BASE_URL"), "/"),
 		APIKey:  os.Getenv("OPENAI_API_KEY"),
 		Model:   model,
+		Effort:  os.Getenv("UFG_LLM_EFFORT"),
 		HTTP:    &http.Client{Timeout: 5 * time.Minute},
 	}
 	if c.BaseURL == "" {
@@ -161,10 +166,11 @@ type FunctionDef struct {
 }
 
 type chatRequest struct {
-	Model      string    `json:"model"`
-	Messages   []Message `json:"messages"`
-	Tools      []ToolDef `json:"tools,omitempty"`
-	ToolChoice string    `json:"tool_choice,omitempty"`
+	Model           string    `json:"model"`
+	Messages        []Message `json:"messages"`
+	Tools           []ToolDef `json:"tools,omitempty"`
+	ToolChoice      string    `json:"tool_choice,omitempty"`
+	ReasoningEffort string    `json:"reasoning_effort,omitempty"`
 }
 
 type chatResponse struct {
@@ -187,7 +193,7 @@ type Usage struct{ Prompt, Completion int }
 
 // Chat 发送一轮对话，返回模型的回复消息。
 func (c *Client) Chat(ctx context.Context, msgs []Message, tools []ToolDef) (Message, string, Usage, error) {
-	creq := chatRequest{Model: c.Model, Messages: msgs, Tools: tools}
+	creq := chatRequest{Model: c.Model, Messages: msgs, Tools: tools, ReasoningEffort: c.Effort}
 	if len(tools) > 0 {
 		creq.ToolChoice = "auto" // 没有工具时不能带 tool_choice，OpenAI 会拒绝
 	}

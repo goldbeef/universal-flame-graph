@@ -777,6 +777,11 @@ type Plan struct {
 
 **可复现**：每次规划都保存方案：自定义探针是 `plan-<时间>.yaml`（`ufg record -f` 复用），内置图与配方是 `plan-<时间>.sh`。之后直接复用，不再经过模型。
 
+**进度与推理强度**：用户报告 `ufg plan --llm cloud` 在「planning with gpt-5...」之后长时间没有任何输出，像卡住了。在 arm64 VM 上逐个计时规划工具：`list_kernel_functions` 约 0.1 秒（读 kallsyms），`get_function_signature` 约 0.03 秒（BTF），其余都在 1 毫秒左右，所以时间都花在模型上：gpt-5 是推理模型，每次调用常要十几秒到一分钟，规划又要好几轮。处理：
+
+- `LLMPlanner.Progress` 回调报告每一轮的阶段（`waiting` / `reply` / `failed` / `tools`）、模型耗时、这一次的 token、模型调用的工具（名字与截断的参数，还原了脱敏占位符；`submit_plan` 只显示方案形式）。命令行在终端上每秒刷新「[n] waiting for MODEL… Ns」，回复后换成一行 `[n] MODEL 14.2s, 2310+812 tokens → search_recipes(…), …`；工具合计超过 0.5 秒时另报。不是终端时不刷新，只打印每轮的结果行。`ufg explain` 只有一次调用，同样显示等待秒数，最后报告耗时。
+- `--llm-effort` / `UFG_LLM_EFFORT` 作为 `reasoning_effort` 发送（minimal、low、medium、high）。默认不发：一是不确定降低推理对方案质量的影响（应当用评测集比较，§12 第 7 条），二是有的自建服务不认这个字段。
+
 **出方案之后：问是否采集**（`offerRecord`）。原先不带 `--run` 时只打印命令就退出，用户还得复制命令、补上 sudo 再运行；而规划的目的就是采集，出方案之后最自然的下一步是「现在就采吗」。现在的规则（内置图、配方、自定义探针，以及关键词匹配到的配方都一样）：
 
 - 标准输入是终端且以 root 运行：显示 `Record now: ufg record …`，并用一句话说明范围（`recordScope`：哪个进程或线程，没写 `-p` / `-t` 就是整机；时长，默认 10s，`-d 0` 为直到 Ctrl-C；输出文件），问 `[y/N]`。默认是不采：挂探针有开销，整机采集尤其如此，需要明确同意。答 `y` 就用同一组参数调用 `runRecord`；其他回答不采，打印命令。

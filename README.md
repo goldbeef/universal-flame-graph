@@ -253,10 +253,21 @@ ufg 有两个功能会用到大模型，都是可选的：不加对应的参数�
 | `OPENAI_BASE_URL` | 不设，即 `https://api.openai.com/v1` | 服务地址，写到 `/v1`，例如 `http://127.0.0.1:11434/v1`（Ollama）、`http://gpu-box:8000/v1`（vLLM） |
 | `OPENAI_API_KEY` | 必需 | 服务不校验就不用设（会原样发给这个服务） |
 | `UFG_LLM_MODEL` 或 `--llm-model` | 可选，默认 `gpt-5` | 可选；不设时 ufg 向服务查询模型列表，只有一个就用它，有多个就报错并列出来 |
+| `UFG_LLM_EFFORT` 或 `--llm-effort` | 可选：`minimal` / `low` / `medium` / `high`，作为 `reasoning_effort` 发送；不设时用服务的默认值（gpt-5 是 medium） | 一般不设（不设就不发这个字段，有的服务不认它） |
 
 - 规划依赖工具调用（function calling），本地模型要选支持工具调用的，例如 Qwen3、Llama 3.1+；模型越小，越容易交出通不过校验的方案（会被拒绝并重试，最多 3 次）。解读只是一轮文字对话，对模型要求低一些。
 - Claude：Anthropic 也提供 OpenAI 兼容接口，理论上设 `OPENAI_BASE_URL=https://api.anthropic.com/v1`、`OPENAI_API_KEY=<Anthropic 的 key>`、`UFG_LLM_MODEL=<Claude 模型名>` 即可使用；**尚未实测**。这个兼容层不支持 Anthropic API 的全部功能，规划用到的工具调用尤其可能有差异。
 - 经过代理时设置 `https_proxy`；用 `sudo` 运行时加 `-E` 保留这些环境变量。
+- **速度**：gpt-5 这类推理模型每次调用要先「思考」，常要十几秒到一分钟，规划又要来回好几轮（查配方、查探针、交方案）。ufg 在等待时显示已等的秒数，每轮结束后打印这一轮的耗时、token 和模型调用了哪些工具：
+
+  ```
+  No recipe fits; planning with gpt-5 (OpenAI API)...
+    [1] gpt-5 14.2s, 2310+812 tokens → search_recipes(nginx 写文件), list_tracepoints(syscalls:*write*)
+    [2] gpt-5 21.7s, 3022+1405 tokens → submit_plan(builtin offcpu)
+    [3] waiting for gpt-5… 6s
+  ```
+
+  ufg 这边执行工具的时间都在 0.1 秒左右，慢在模型。想快一些，用 `--llm-effort low`（或 `minimal`）减少推理，回复更快、token 更少，代价是方案可能不如默认周到；也可以换一个非推理模型。
 
 ### 隐私
 
@@ -368,6 +379,7 @@ sudo UFG=/opt/bin/ufg sh plan-20261207-150405.sh -p 1234                  # ufg 
 |---|---|
 | `--llm off\|cloud` | `off`（默认）只用配方；`cloud` 没命中配方时调用模型（OpenAI，或 `OPENAI_BASE_URL` 指向的服务） |
 | `--llm-model NAME` | 指定模型，默认 `$UFG_LLM_MODEL`；再没有时 OpenAI 用 `gpt-5`，自建服务用它唯一的模型 |
+| `--llm-effort E` | 推理强度 `minimal` / `low` / `medium` / `high`，默认 `$UFG_LLM_EFFORT`，再没有时用服务的默认值；越低越快、越省 token |
 | `--pid N` | 问题所在的进程 |
 | `--run` | 规划后直接采集（不带时在终端上会问要不要现在采集） |
 | `--yes` | 与 `--run` 一起用，不询问直接挂载 |
@@ -398,7 +410,7 @@ ufg explain --dry-run --type oncpu cpu.folded                    # 只打印要�
 
 - 发给模型的是一段**摘要**，不是原始数据：按进程拆分的占比、叶子的类型（用户 / 内核 / JIT）、self 与 total 最高的各 20 个函数、最热的 12 条栈（占比不到 0.5% 的不列，太深的栈省略中间的帧），以及栈是否完整等数据质量提示。大小通常几 KB，一次调用；内置配方的名字也在里面，便于模型建议下一步用哪个配方。
 - 脱敏见[隐私](#隐私)。`--dry-run` 或 `--show-prompt` 可以看到发送的全部内容。
-- `--type` 告诉模型数值的含义（CPU 样本、阻塞时长、缺页次数……），`--freq` 让它能换算出 CPU 时间；自定义探针的图用 `--unit` 说明单位。`--lang` 指定回答的语言，默认中文。
+- `--type` 告诉模型数值的含义（CPU 样本、阻塞时长、缺页次数……），`--freq` 让它能换算出 CPU 时间；自定义探针的图用 `--unit` 说明单位。`--lang` 指定回答的语言，默认中文。`--llm-effort` 与 `plan` 相同。
 - 模型只看到摘要，回答里的判断要对照火焰图核实；它被要求区分「数据显示的」和「推测的」，并给出验证的办法。
 
 ## 自定义探针

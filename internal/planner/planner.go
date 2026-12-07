@@ -14,7 +14,9 @@ import (
 	"os"
 	"os/user"
 	"runtime"
+	"sort"
 	"strings"
+	"time"
 
 	"ufg/internal/recipe"
 	"ufg/internal/spec"
@@ -64,6 +66,9 @@ type LLMPlanner struct {
 	MaxRounds, MaxInvalid int
 	// Trace 非空时收到每条发出的消息（脱敏后），用于 --show-prompt。
 	Trace func(Message)
+	// Progress 非空时收到每一轮的进度：开始等模型、模型回复了（耗时、token、调用了哪些工具）、
+	// 工具执行完。推理模型一轮常要十几秒到一分钟，没有进度时看起来像卡住了。
+	Progress func(ProgressEvent)
 	// Redactor 为 nil 时用 DefaultRedactor()。
 	Redactor *Redactor
 	// Ask 非空时为交互模式：模型可以调用 ask_user 向用户提问（以及用文字提问），由 Ask 取得回答；
@@ -189,9 +194,23 @@ func (s *Session) Next(ctx context.Context) (*Plan, error) {
 		defs = append(defs, askUserDef)
 	}
 	invalid, nudged := 0, false
+	progress := func(round int, e ProgressEvent) {
+		if p.Progress != nil {
+			e.Round = round
+			p.Progress(e)
+		}
+	}
 	for rounds := 0; rounds < maxRounds; rounds++ {
 		s.flush()
+		round := s.calls + 1
+		progress(round, ProgressEvent{Phase: PhaseWaiting})
+		start := time.Now()
 		reply, finish, usage, err := p.Chat.Chat(ctx, s.msgs, defs)
+		if err == nil {
+			progress(round, ProgressEvent{Phase: PhaseReply, Elapsed: time.Since(start), Usage: usage, Calls: s.describeCalls(reply)})
+		} else {
+			progress(round, ProgressEvent{Phase: PhaseFailed, Elapsed: time.Since(start)})
+		}
 		s.calls++
 		s.usage.Prompt += usage.Prompt
 		s.usage.Completion += usage.Completion
@@ -226,6 +245,7 @@ func (s *Session) Next(ctx context.Context) (*Plan, error) {
 		// 每个工具调用都要有回复（对话之后还要继续），所以先处理完这一轮的全部调用
 		var accepted *Plan
 		var lastErr string
+		var toolTime time.Duration
 		for _, call := range reply.ToolCalls {
 			var result string
 			switch call.Function.Name {
@@ -267,10 +287,15 @@ func (s *Session) Next(ctx context.Context) (*Plan, error) {
 				}
 				result = "The user answered: " + s.red.Redact(answer)
 			default:
+				t0 := time.Now()
 				out, _ := p.Tools.Run(call.Function.Name, call.Function.Arguments)
+				toolTime += time.Since(t0)
 				result = s.red.Redact(out)
 			}
 			s.msgs = append(s.msgs, Message{Role: "tool", ToolCallID: call.ID, Content: result})
+		}
+		if toolTime > 0 {
+			progress(round, ProgressEvent{Phase: PhaseTools, Elapsed: toolTime})
 		}
 		if accepted != nil {
 			accepted.Usage, accepted.Rounds = s.usage, s.calls
@@ -495,4 +520,62 @@ func (r *Redactor) Restore(s string) string {
 		s = strings.ReplaceAll(s, p[1], p[0])
 	}
 	return s
+}
+
+// 进度事件的阶段。
+const (
+	PhaseWaiting = "waiting" // 开始等模型回复
+	PhaseReply   = "reply"   // 模型回复了
+	PhaseFailed  = "failed"  // 调用出错（错误另行返回）
+	PhaseTools   = "tools"   // 这一轮的工具执行完
+)
+
+// ProgressEvent 是一轮规划的进度（见 LLMPlanner.Progress）。
+type ProgressEvent struct {
+	Round   int // 第几次调用模型，从 1 开始
+	Phase   string
+	Elapsed time.Duration // reply / failed：等模型的时间；tools：执行工具的时间
+	Usage   Usage         // reply：这一次调用的 token
+	Calls   []string      // reply：模型调用的工具（名字与简短参数）；回复文字时为 "(text)"
+}
+
+// describeCalls 把一次回复里的工具调用写成简短的说明，供进度显示（还原了脱敏占位符）。
+func (s *Session) describeCalls(reply Message) []string {
+	if len(reply.ToolCalls) == 0 {
+		return []string{"(text)"}
+	}
+	var out []string
+	for _, c := range reply.ToolCalls {
+		args := s.red.Restore(c.Function.Arguments)
+		if c.Function.Name == submitTool {
+			var a struct {
+				Kind, Builtin, Recipe string
+			}
+			_ = json.Unmarshal([]byte(c.Function.Arguments), &a)
+			args = strings.TrimSpace(a.Kind + " " + a.Builtin + a.Recipe)
+		} else {
+			var m map[string]any
+			if json.Unmarshal([]byte(args), &m) == nil {
+				var parts []string
+				for _, k := range sortedKeys(m) {
+					parts = append(parts, fmt.Sprintf("%v", m[k]))
+				}
+				args = strings.Join(parts, ", ")
+			}
+		}
+		if r := []rune(args); len(r) > 50 {
+			args = string(r[:49]) + "…"
+		}
+		out = append(out, c.Function.Name+"("+args+")")
+	}
+	return out
+}
+
+func sortedKeys(m map[string]any) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }

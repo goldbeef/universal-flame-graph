@@ -3,6 +3,7 @@ package planner
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -120,5 +121,38 @@ func TestSeedRecipe(t *testing.T) {
 	}
 	if !strings.Contains(m[0].Content, "- offcpu: ") || !strings.Contains(m[0].Content, "state: blocked-thread states") {
 		t.Error("the system prompt should list the builtin graphs and their flags")
+	}
+}
+
+// 进度：每一轮先报「等模型」，再报回复（耗时、token、调用的工具），工具执行完再报一次。
+func TestProgress(t *testing.T) {
+	api := &fakeAPI{replies: []string{
+		toolCalls([2]string{"list_tracepoints", `{"pattern":"syscalls:*write*"}`}),
+		toolCalls(submitJSON(t, map[string]any{"kind": "builtin", "builtin": "offcpu", "rationale": "x"})),
+	}}
+	pl, _ := newPlanner(t, api)
+	var events []ProgressEvent
+	pl.Progress = func(e ProgressEvent) { events = append(events, e) }
+	pl.Chat.(*Client).Effort = "low"
+	if _, err := pl.Plan(context.Background(), Request{Description: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, e := range events {
+		s := fmt.Sprintf("%d %s", e.Round, e.Phase)
+		if e.Phase == PhaseReply {
+			s += " " + strings.Join(e.Calls, ",")
+		}
+		got = append(got, s)
+	}
+	want := []string{"1 waiting", "1 reply list_tracepoints(syscalls:*write*)", "1 tools", "2 waiting", "2 reply submit_plan(builtin offcpu)"}
+	if !slices.Equal(got, want) {
+		t.Errorf("progress\n got %q\nwant %q", got, want)
+	}
+	if api.reqs[0].ReasoningEffort != "low" {
+		t.Errorf("reasoning_effort %q, want low", api.reqs[0].ReasoningEffort)
+	}
+	if b, _ := json.Marshal(chatRequest{Model: "m"}); strings.Contains(string(b), "reasoning_effort") {
+		t.Errorf("reasoning_effort must not be sent when unset (self-hosted servers may reject it): %s", b)
 	}
 }

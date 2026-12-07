@@ -170,6 +170,7 @@ func runPlan(args []string) error {
 	yes := fs.Bool("yes", false, "with --run: do not ask before attaching an LLM-made plan")
 	interactive := fs.Bool("i", false, "interactive (with --llm cloud): the model may ask questions; review the plan, ask for changes or edit it, then accept")
 	llm := fs.String("llm", "off", "off: recipes only; cloud: let a model plan when no recipe matches (OpenAI by default; set OPENAI_BASE_URL for a local or self-hosted OpenAI-compatible server, e.g. http://127.0.0.1:11434/v1)")
+	effort := fs.String("llm-effort", "", effortHelp)
 	model := fs.String("llm-model", "", "model name (default: $UFG_LLM_MODEL; else "+planner.DefaultModel+" on OpenAI, or the only model of a self-hosted server)")
 	showPrompt := fs.Bool("show-prompt", false, "print every message sent to the model (after redaction)")
 	pid := fs.Uint("pid", 0, "the process the problem is about (the model can list its libraries; --run records only it)")
@@ -227,7 +228,7 @@ func runPlan(args []string) error {
 		fmt.Fprintf(os.Stderr, "Plan: %s — %s  [matched: %s]\n", r.Name, r.Summary, strings.Join(p.Chosen.Matched, ", "))
 		if *interactive {
 			// 交互：配方作为第一版方案，确认或提修改意见（这时才调用模型）
-			return planWithLLM(text, rest, uint32(*pid), *model, *out, *showPrompt, *run, *yes, true, r, p.Chosen.Matched)
+			return planWithLLM(text, rest, uint32(*pid), llmChoice{*model, *effort}, *out, *showPrompt, *run, *yes, true, r, p.Chosen.Matched)
 		}
 		if len(r.Params) > 0 {
 			fmt.Fprintf(os.Stderr, "  params: %s (ufg recipes show %s)\n", strings.Join(r.ParamNames(), ", "), r.Name)
@@ -248,7 +249,7 @@ func runPlan(args []string) error {
 		}
 		return errors.New("ambiguous description")
 	}
-	return planWithLLM(text, rest, uint32(*pid), *model, *out, *showPrompt, *run, *yes, *interactive, nil, nil)
+	return planWithLLM(text, rest, uint32(*pid), llmChoice{*model, *effort}, *out, *showPrompt, *run, *yes, *interactive, nil, nil)
 }
 
 // errChatter 代替没能建立的模型客户端：交互模式从配方开始时，不改方案就用不到模型。
@@ -259,13 +260,21 @@ func (e errChatter) Chat(context.Context, []planner.Message, []planner.ToolDef) 
 }
 
 // planWithLLM 让模型规划（或在交互模式下从关键词匹配到的配方 seed 开始），保存方案，按需采集。
-func planWithLLM(text string, rest []string, pid uint32, model, out string, showPrompt, run, yes, interactive bool, seed *recipe.Recipe, matched []string) error {
+// llmChoice 是 --llm-model 与 --llm-effort。
+type llmChoice struct{ model, effort string }
+
+func planWithLLM(text string, rest []string, pid uint32, llm llmChoice, out string, showPrompt, run, yes, interactive bool, seed *recipe.Recipe, matched []string) error {
 	if interactive && !isTerminal(os.Stdin) {
 		return errors.New("-i needs a terminal on stdin")
 	}
 	var chat planner.Chatter
 	modelName := "none"
-	client, err := planner.NewClientFromEnv(context.Background(), model)
+	client, err := planner.NewClientFromEnv(context.Background(), llm.model)
+	if err == nil {
+		if err := applyEffort(client, llm.effort); err != nil {
+			return err
+		}
+	}
 	switch {
 	case err == nil:
 		chat, modelName = client, client.Model
@@ -274,7 +283,8 @@ func planWithLLM(text string, rest []string, pid uint32, model, out string, show
 	default:
 		return err
 	}
-	pl := &planner.LLMPlanner{Chat: chat, Model: modelName, Tools: &planner.Tools{Env: spec.DefaultEnv(), PID: pid}}
+	pl := &planner.LLMPlanner{Chat: chat, Model: modelName, Tools: &planner.Tools{Env: spec.DefaultEnv(), PID: pid},
+		Progress: planProgress(modelName)}
 	if showPrompt {
 		pl.Trace = func(m planner.Message) {
 			label := m.Role
@@ -285,7 +295,11 @@ func planWithLLM(text string, rest []string, pid uint32, model, out string, show
 		}
 	}
 	if seed == nil {
-		fmt.Fprintf(os.Stderr, "No recipe fits; planning with %s (%s)...\n", client.Model, client.Server())
+		effort := ""
+		if client.Effort != "" {
+			effort = ", effort " + client.Effort
+		}
+		fmt.Fprintf(os.Stderr, "No recipe fits; planning with %s (%s%s)...\n", client.Model, client.Server(), effort)
 	}
 	var plan *planner.Plan
 	if interactive {

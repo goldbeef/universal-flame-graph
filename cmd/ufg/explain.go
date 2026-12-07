@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"time"
 
 	"ufg/internal/explain"
 	"ufg/internal/planner"
@@ -30,6 +31,7 @@ func runExplain(args []string) error {
 	unit := fs.String("unit", "", "unit of the values, e.g. ns or bytes, for custom-probe graphs")
 	question := fs.String("q", "", "a specific question about the graph, e.g. \"为什么 GC 这么多\"")
 	lang := fs.String("lang", "Chinese", "language of the answer")
+	effort := fs.String("llm-effort", "", effortHelp)
 	model := fs.String("llm-model", "", "model name (default: $UFG_LLM_MODEL; else "+planner.DefaultModel+" on OpenAI, or the only model of a self-hosted server)")
 	dryRun := fs.Bool("dry-run", false, "print what would be sent to the model and stop (no network, no key needed)")
 	showPrompt := fs.Bool("show-prompt", false, "also print what is sent to the model")
@@ -117,18 +119,25 @@ func runExplain(args []string) error {
 	if err != nil {
 		return err
 	}
+	if err := applyEffort(client, *effort); err != nil {
+		return err
+	}
 	size := 0
 	for _, m := range msgs {
 		size += len(m.Content)
 	}
 	fmt.Fprintf(os.Stderr, "Asking %s (%s) about %s (%d KB summary; --dry-run shows it)...\n\n",
 		client.Model, client.Server(), fs.Arg(0), (size+1023)/1024)
+	wt := newWaiter(os.Stderr)
+	wt.start("waiting for " + client.Model)
+	start := time.Now()
 	res, err := explain.Explain(context.Background(), client, msgs, red)
+	wt.end()
 	if err != nil {
 		return err
 	}
 	fmt.Println(res.Text)
-	fmt.Fprintf(os.Stderr, "\n(%s, %d+%d tokens; the model only saw the summary, check its claims against the graph)\n",
-		client.Model, res.Usage.Prompt, res.Usage.Completion)
+	fmt.Fprintf(os.Stderr, "\n(%s, %.1fs, %d+%d tokens; the model only saw the summary, check its claims against the graph)\n",
+		client.Model, time.Since(start).Seconds(), res.Usage.Prompt, res.Usage.Completion)
 	return nil
 }

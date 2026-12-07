@@ -527,24 +527,46 @@ palette: io
 
 **探针类型**
 
-| 写法 | 例子 | 说明 |
-|---|---|---|
-| `kprobe:FUNC` / `kretprobe:FUNC` | `kprobe:tcp_retransmit_skb` | 函数可能被内联，校验阶段会检查 |
-| `uprobe:PATH:SYM` / `uretprobe:PATH:SYM` | `uprobe:/lib/x86_64-linux-gnu/libc.so.6:malloc` | PATH 可写成 `pid:1234`，表示该进程的主程序 |
-| `tracepoint:CAT:NAME` | `tracepoint:block:block_rq_issue` | ABI 稳定，跨内核版本时优先选用 |
-| `perf:TYPE:EVENT` | `perf:sw:page-faults`、`perf:hw:cache-misses` | 复用 `sampler.bpf.c` |
-| `usdt:PATH:PROVIDER:NAME` | — | 路线图 |
-| `builtin:NAME` | `builtin:offcpu` | 引用五种内置图，它们的逻辑特殊，保留专用程序 |
+| 写法 | 例子 | 说明 | 状态 |
+|---|---|---|---|
+| `kprobe:FUNC` / `kretprobe:FUNC` | `kprobe:tcp_retransmit_skb` | 函数可能被内联，校验阶段会检查 | 已支持（M5） |
+| `uprobe:PATH:SYM` / `uretprobe:PATH:SYM` | `uprobe:/lib/x86_64-linux-gnu/libc.so.6:malloc` | PATH 可以是绝对路径、库名（如 `libc`）或 `pid:1234`（该进程的主程序），见 §9.3 | 已支持（M5） |
+| `tracepoint:CAT:NAME` | `tracepoint:block:block_rq_issue` | ABI 稳定，跨内核版本时优先选用 | 已支持（M5） |
+| `perf:TYPE:EVENT` | `perf:sw:page-faults`、`perf:hw:cache-misses` | 复用 `sampler.bpf.c` | M6 |
+| `builtin:NAME` | `builtin:offcpu` | 引用五种内置图，它们的逻辑特殊，保留专用程序 | M6 |
+| `usdt:PATH:PROVIDER:NAME` | — | 用户态静态探针 | 路线图 |
 
 **取值模式**
 
 | mode | 含义 | 适用探针 |
 |---|---|---|
 | `count` | 事件次数 × `sampling.every` | 全部 |
-| `latency` | 入口到返回的耗时，**栈在入口时抓取** | entry + exit 成对 |
-| `arg` | 第 N 个参数的值（例如 malloc 的 size） | kprobe / uprobe |
-| `retval` | 返回值（例如 read 读到的字节数） | kretprobe / uretprobe |
-| `field` | tracepoint 字段（例如 `bytes`） | tracepoint |
+| `latency` | 入口到返回的耗时，**栈在入口时抓取** | entry + exit 成对（见下表） |
+| `arg` | 第 N 个参数的值（1–6，例如 malloc 的 size） | kprobe / uprobe |
+| `retval` | 返回值（例如 read 读到的字节数）；负值（`-errno`）不计入 | kretprobe / uretprobe |
+| `field` | tracepoint 字段（例如 `bytes`），只接受 1/2/4/8 字节的整数 | tracepoint |
+
+`sampling.every > 1` 只用于 count（其他取值无法按跳过的次数补偿）；`filter.min/max` 不用于 count，latency 写时长，其他写整数。
+
+**latency 的入口 / 出口配对**（按线程配对，入口与出口可以是不同类型）
+
+| 入口 | 可用的出口 | 例子 |
+|---|---|---|
+| kprobe | kretprobe、kprobe、tracepoint | `vfs_fsync_range` → `kretprobe:vfs_fsync_range` |
+| uprobe | uretprobe、uprobe | `uprobe:libc:fsync` → `uretprobe:libc:fsync` |
+| tracepoint | tracepoint、kprobe、kretprobe | `raw_syscalls:sys_enter` → `raw_syscalls:sys_exit` |
+
+入口不能是返回探针。一行式写法中 kprobe / uprobe 省略 `--exit` 时，自动配上同一函数的 kretprobe / uretprobe。入口和出口不在同一线程上时（如块设备请求）需要按字段配对（`match`），尚未支持（M6）。
+
+**已验证的组合**（Ubuntu 22.04 / 内核 6.8 / arm64，数值与理论值一致，详见 §2.5）：
+
+| 探针 | count | latency | arg | retval | field |
+|---|---|---|---|---|---|
+| kprobe / kretprobe | ✓ | ✓（kprobe → kretprobe） | ✓ | ✓ | — |
+| uprobe / uretprobe | ✓ | ✓（uprobe → uretprobe） | ✓ | 未单独验证 | — |
+| tracepoint | ✓ | ✓（tracepoint → tracepoint） | — | — | ✓ |
+
+跨类型的 latency 配对（如 tracepoint → kretprobe）由同一套程序实现，尚未单独验证；x86_64 上的验证由 CI 进行（尚待首次运行）。
 
 ### 9.3 通用 BPF 程序（`bpf/probe.bpf.c`）
 

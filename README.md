@@ -97,7 +97,19 @@ sudo ufg record tracepoint:syscalls:sys_enter_write --value field:count -p 1234 
 | `retval` | 返回值（负值不计入） | kretprobe / uretprobe |
 | `field:NAME` | tracepoint 字段 | tracepoint |
 
-探针点的写法：`kprobe:FUNC`、`kretprobe:FUNC`、`uprobe:PATH:SYM`、`uretprobe:PATH:SYM`、`tracepoint:CAT:NAME`。uprobe 的 PATH 可以是绝对路径、库名（如 `libc`，配合 `-p` 时在该进程的映射中找）或 `pid:N`（该进程的主程序）。
+支持的探针点：
+
+| 写法 | 例子 | 位置 |
+|---|---|---|
+| `kprobe:FUNC` | `kprobe:vfs_fsync_range` | 内核函数入口 |
+| `kretprobe:FUNC` | `kretprobe:vfs_write` | 内核函数返回 |
+| `uprobe:PATH:SYM` | `uprobe:libc:malloc` | 用户态函数入口 |
+| `uretprobe:PATH:SYM` | `uretprobe:pid:1234:handle_request` | 用户态函数返回 |
+| `tracepoint:CAT:NAME` | `tracepoint:block:block_rq_issue` | 内核静态跟踪点，跨内核版本时最稳定 |
+
+uprobe 的 PATH 可以是绝对路径、库名（如 `libc`，配合 `-p` 时在该进程的映射中找）或 `pid:N`（该进程的主程序）。latency 的入口和出口按线程配对：kprobe 入口可配 kretprobe / kprobe / tracepoint，uprobe 入口可配 uretprobe / uprobe，tracepoint 入口可配 tracepoint / kprobe / kretprobe。
+
+尚不支持：`perf:` 事件探针、`builtin:` 引用内置图、入口与出口不在同一线程时按字段配对（如块设备请求）——计划在 M6；USDT 在路线图中。各组合的验证情况见 [DESIGN.md §9.2](DESIGN.md)。
 
 多个探针、复用的配置写成 YAML，每个探针在图中有自己的根 `[probe:<名字>]`：
 

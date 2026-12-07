@@ -2,7 +2,7 @@ GO      ?= go
 BIN     := bin/ufg
 BPFTOOL ?= bpftool
 
-.PHONY: all build build-linux test-linux-bin cdemo test vet fmt check demo generate vmlinux clean
+.PHONY: all build build-linux test-linux-bin cdemo test vet fmt check demo generate vm-test vmlinux clean
 
 all: check build
 
@@ -71,6 +71,11 @@ cdemo: $(SYSROOT)/usr/include/stdio.h
 	install -m 755 test/cdemo/run.sh test/cdemo/verify.py bin/cdemo/
 
 # CO-RE 用的内核类型头文件，只能在带 BTF 的 Linux 上生成（M2 起需要）
+# 在 Linux 虚拟机上跑完整测试（连接信息见 scripts/vm/vm.sh；VM_SECONDS 为每项演示的采集秒数）
+VM_SECONDS ?= 5
+vm-test:
+	scripts/vm/vm.sh test $(VM_SECONDS)
+
 vmlinux: bpf/vmlinux.h
 bpf/vmlinux.h:
 	$(BPFTOOL) btf dump file /sys/kernel/btf/vmlinux format c > $@

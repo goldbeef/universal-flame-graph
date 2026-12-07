@@ -1,0 +1,29 @@
+#!/usr/bin/expect -f
+# 建立后台 SSH master 连接，供 vm.sh 后续复用。由 vm.sh 调用，不要直接运行。
+#
+# 用法: connect.exp <login 文件> <control socket> <known_hosts 文件>
+#
+# login 文件中按 `set <名字> "<值>"` 的形式提供 user、host、port、ssh_password。
+# 密码只在本进程内存中使用：通过 expect 应答提示符输入，不出现在任何命令行参数里。
+set src   [lindex $argv 0]
+set sock  [lindex $argv 1]
+set known [lindex $argv 2]
+set fh [open $src r]; set text [read $fh]; close $fh
+set ssh_password ""
+foreach v {user host port ssh_password} {
+    regexp "set $v \"(\[^\"\]*)\"" $text -> $v
+}
+set timeout 30
+spawn ssh -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=$known -o LogLevel=ERROR \
+    -o ControlMaster=yes -o ControlPath=$sock -o ControlPersist=8h -p $port $user@$host true
+expect {
+    -re {[Pp]assword:} {
+        if {$ssh_password eq ""} { puts stderr "vm: password requested but ssh_password is not set"; exit 1 }
+        send "$ssh_password\r"
+        exp_continue
+    }
+    timeout { puts stderr "vm: ssh connection timed out"; exit 1 }
+    eof
+}
+catch wait result
+exit [lindex $result 3]

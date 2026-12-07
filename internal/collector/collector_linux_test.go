@@ -95,13 +95,15 @@ func TestOffCPU(t *testing.T) {
 	go func() {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
+		// 等探针挂好再开始：加载 BPF 程序要一两百毫秒，之前的睡眠不会被记到。
+		time.Sleep(300 * time.Millisecond)
 		for i := 0; i < 10; i++ {
 			ts := unix.NsecToTimespec(int64(100 * time.Millisecond))
 			unix.Nanosleep(&ts, nil)
 		}
 		close(done)
 	}()
-	p := record(t, &offCPU{}, opts, 1500*time.Millisecond)
+	p := record(t, &offCPU{}, opts, 2*time.Second)
 	<-done
 
 	user := weightOf(p, "unix.Nanosleep", profile.KindUser)

@@ -709,6 +709,7 @@ universal-flame-graph/
 │   └── vmlinux.h            # 生成，不入库
 ├── recipes/                 # 内置配方 *.yaml（go:embed）
 ├── scripts/fetch-sysroot.sh # 下载 Ubuntu 22.04 arm64 glibc sysroot，供交叉编译 C 演示程序
+├── scripts/vm/              # 在 Linux 虚拟机上一键测试（make vm-test）；连接信息运行时读自 login.ex
 ├── test/cdemo/              # C 演示程序 + run.sh（采集）+ verify.py（逐条核对栈）
 ├── cmd/ufg/main.go          # CLI
 └── internal/

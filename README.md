@@ -122,6 +122,29 @@ sudo bin/cdemo/run.sh bin/ufg-linux-arm64 5   # 在 Linux 上：采集全部演�
 
 `test/cdemo/` 的每个演示程序都有固定的调用链和已知的比例（如 2:1），`verify.py` 检查每条栈是否完整、有序、归属正确，并与 perf 交叉核对。
 
+### 在虚拟机上一键测试
+
+在 macOS 上开发时，用 `make vm-test` 在 Linux 虚拟机上跑完上面全部步骤：交叉编译 → 推送 → Go 集成测试（root 与普通用户各一遍）→ C 演示程序栈校验，任一步失败即返回非零。
+
+```bash
+make vm-test                  # 每项演示采集 5 秒
+make vm-test VM_SECONDS=3     # 更快
+scripts/vm/vm.sh sudo 'uname -r'                      # 在虚拟机上以 root 执行任意命令
+scripts/vm/vm.sh push bin/ufg-linux-arm64 ufg/        # 推送文件
+```
+
+连接信息放在仓库根目录的 `login.ex`（已在 `.gitignore` 中，**不要提交**；也可用 `UFG_VM_LOGIN` 指向别处），格式为：
+
+```
+set user "<用户名>"
+set host "127.0.0.1"
+set port "<SSH 端口>"
+set ssh_password "<SSH 密码>"      # 可选，不设置时使用 SSH 密钥
+set sudo_password "<sudo 密码>"    # 可选，不设置时要求免密 sudo
+```
+
+密码只在运行时读取：SSH 密码由 expect 应答提示符，sudo 密码经标准输入交给 `sudo -S`，都不出现在命令行参数中。首次连接时记录主机密钥（`bin/.vm/known_hosts`），之后密钥变化会拒绝连接。需要本机安装 `expect` 和 `rsync`；虚拟机需要 `python3`，on-cpu 与 pagefault 的对照还需要 `perf`（没有时跳过）。
+
 ## 目录
 
 ```

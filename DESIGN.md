@@ -368,6 +368,8 @@ type Symbolizer interface {
 | `html` | 嵌入 JSON 树和一个 JS 视图，支持缩放、搜索、icicle/倒置切换、按 Role 和 Kind 高亮 |
 | `pprof`（路线图） | 可以导入 Go 生态和 Grafana 等工具 |
 
+**on-cpu 的数值**：数据始终是样本数（folded 输出因此与 flamegraph.pl / BCC / perf 兼容）；已知采样频率时，标题和 tooltip 同时显示估算的 CPU 时间（样本数 ÷ 频率），例如 `Total: 491 samples ≈ 4.96s CPU @ 99Hz`、`path_a_leaf (331 samples ≈ 3.34s CPU, 67.41%)`。时间比样本数直观，并且不同采样频率下可以直接比较（样本数不能）；它是估算值，样本少时误差大，多核上可超过墙钟时间。`ufg record` 自动带上频率；`ufg render` 渲染 folded 文件时用 `--freq 99` 提供，否则只显示样本数。
+
 配色确定性：同一函数名在多次运行中保持同一颜色，颜色由「名称哈希 → 色系内偏移」得到，便于多张图对比。
 
 | Palette | 用户帧 | 内核帧 | 唤醒者 | 合成帧 |
@@ -386,6 +388,7 @@ type Symbolizer interface {
 ufg list                                    # 列出内置火焰图类型
 ufg record <type> [flags] -o out.svg        # 采集并渲染
 ufg render -i in.folded --type offcpu -o out.svg   # 离线渲染（跨平台）
+ufg render --type oncpu --freq 99 in.folded        # on-cpu：同时显示估算的 CPU 时间
 
 通用 flags:
   -p, --pid N          只看某进程          -t, --tid N        只看某线程
@@ -731,7 +734,7 @@ universal-flame-graph/
 ## 12. 开放问题
 
 1. **wakeup 图的方向**：目前是 `target → waker 栈（根 → 叶）`。是否改成像 Brendan 原版那样倒置（icicle）显示？
-2. **oncpu 的值是否换算成时间**：样本数 × (1/freq) 得到的 CPU 时间更直观，但不同 freq 之间不能直接比较。
+2. ~~**oncpu 的值是否换算成时间**~~：已定（2026-12-07）。数据仍存样本数，显示时附带估算的 CPU 时间，见 §5.4。（原先认为「时间在不同 freq 之间不能比较」是反的：不能直接比较的是样本数。）
 3. ~~**线程名还是进程名**~~：已定（2026-12-07）。默认「进程名 → 线程名」两层，相同时省略线程层；`--comm process|thread|both`，见 §3.3。
 4. **offwake 在无唤醒者时**：是否保留 `--` 分隔帧，让被抢占的那部分在图中可见？当前设计是保留。
 5. **ProbeSpec 格式**：用 YAML 便于手写；还是同时支持一行式写法（类似 bpftrace，例如 `ufg record 'uprobe:libc:malloc' --value arg1`），方便临时使用？

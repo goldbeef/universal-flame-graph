@@ -132,6 +132,7 @@ func runRender(args []string) error {
 	var out outputFlags
 	input := fs.String("i", "-", "input folded file (- for stdin)")
 	typ := fs.String("type", "", "flame graph type, sets title/unit/palette: "+strings.Join(profile.TypeNames(), "|"))
+	freq := fs.Uint64("freq", 0, "sampling frequency in Hz of a sample-count profile (e.g. 99), to also show estimated CPU time")
 	out.register(fs, "-")
 	fs.Usage = func() {
 		fmt.Fprintln(fs.Output(), "Usage: ufg render [flags] [input.folded]")
@@ -168,6 +169,12 @@ func runRender(args []string) error {
 	p, err := profile.ReadFolded(in, *typ)
 	if err != nil {
 		return err
+	}
+	if *freq > 0 {
+		if p.Unit != profile.UnitSamples {
+			return fmt.Errorf("--freq applies to sample-count profiles, not %s", p.Unit)
+		}
+		p.Meta[profile.MetaFrequency] = profile.FormatFrequency(*freq)
 	}
 	return out.write(p)
 }
@@ -288,7 +295,7 @@ func runRecord(args []string) error {
 	if dest == "-" {
 		dest = "stdout"
 	}
-	fmt.Fprintf(os.Stderr, "Recorded %d stacks, total %s in %s → %s\n", len(p.Samples), p.Unit.Format(p.Total()), p.Meta["duration"], dest)
+	fmt.Fprintf(os.Stderr, "Recorded %d stacks, total %s in %s → %s\n", len(p.Samples), p.FormatValue(p.Total()), p.Meta["duration"], dest)
 	if p.Lost > 0 {
 		var reasons []string
 		for k, v := range p.Meta {

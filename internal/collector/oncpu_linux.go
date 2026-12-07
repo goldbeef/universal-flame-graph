@@ -4,7 +4,6 @@ package collector
 
 import (
 	"errors"
-	"strconv"
 
 	"golang.org/x/sys/unix"
 
@@ -49,7 +48,7 @@ func (c *onCPU) Collect(sym symbolize.Symbolizer) (*profile.Profile, error) {
 	if err != nil {
 		return nil, err
 	}
-	meta := map[string]string{"frequency": strconv.FormatUint(c.opts.Frequency, 10) + "Hz"}
+	meta := map[string]string{profile.MetaFrequency: profile.FormatFrequency(c.opts.Frequency)}
 	return &profile.Profile{
 		Type:    "oncpu",
 		Unit:    profile.UnitSamples,

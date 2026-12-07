@@ -139,3 +139,30 @@ func TestUnitFormat(t *testing.T) {
 		}
 	}
 }
+
+func TestFormatValueCPUTime(t *testing.T) {
+	p := &Profile{Unit: UnitSamples, Meta: map[string]string{MetaFrequency: FormatFrequency(99)}}
+	if hz := p.Frequency(); hz != 99 {
+		t.Fatalf("Frequency = %d", hz)
+	}
+	cases := map[uint64]string{
+		331: "331 samples ≈ 3.343s CPU",
+		3:   "3 samples ≈ 30.303ms CPU",
+		0:   "0 samples ≈ 0s CPU",
+	}
+	for v, want := range cases {
+		if got := p.FormatValue(v); got != want {
+			t.Errorf("FormatValue(%d) = %q, want %q", v, got, want)
+		}
+	}
+	// 频率未知、非法，或不是样本计数时，只显示原始数值。
+	for _, q := range []*Profile{
+		{Unit: UnitSamples, Meta: map[string]string{}},
+		{Unit: UnitSamples, Meta: map[string]string{MetaFrequency: "fast"}},
+		{Unit: UnitFaults, Meta: map[string]string{MetaFrequency: "99Hz"}},
+	} {
+		if got, want := q.FormatValue(5), q.Unit.Format(5); got != want {
+			t.Errorf("FormatValue without usable frequency = %q, want %q", got, want)
+		}
+	}
+}

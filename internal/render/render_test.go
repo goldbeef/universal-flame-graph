@@ -107,6 +107,18 @@ func TestSVGLayout(t *testing.T) {
 	}
 }
 
+func TestSVGShowsCPUTime(t *testing.T) {
+	p := readTestdata(t, "oncpu.folded", "oncpu")
+	p.Meta[profile.MetaFrequency] = profile.FormatFrequency(99)
+	svg := renderSVG(t, p, Options{})
+	if !strings.Contains(svg, "Total: 770 samples ≈ 7.778s CPU @ 99Hz") {
+		t.Error("subtitle lacks CPU time")
+	}
+	if !strings.Contains(svg, "<title>all (770 samples ≈ 7.778s CPU, 100.00%)</title>") {
+		t.Error("tooltip lacks CPU time")
+	}
+}
+
 func TestSVGInverted(t *testing.T) {
 	p := readTestdata(t, "oncpu.folded", "oncpu")
 	fs := frames(renderSVG(t, p, Options{Inverted: true}))

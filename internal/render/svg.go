@@ -57,7 +57,10 @@ func (o *Options) applyDefaults(p *profile.Profile) {
 		}
 	}
 	if o.Subtitle == "" {
-		o.Subtitle = "Total: " + p.Unit.Format(p.Total())
+		o.Subtitle = "Total: " + p.FormatValue(p.Total())
+		if hz := p.Frequency(); hz > 0 {
+			o.Subtitle += " @ " + profile.FormatFrequency(hz)
+		}
 		if p.Lost > 0 {
 			o.Subtitle += fmt.Sprintf(" · Lost events: %d", p.Lost)
 		}
@@ -185,9 +188,9 @@ var width = %d, xpad = %g, fontSize = %g, minWidth = %g, total = %d;
 			y = height - ypad2 - float64(b.depth+1)*fh
 		}
 		fill := Color(opt.Palette, n.Frame)
-		info := fmt.Sprintf("%s (%s, %.2f%%", n.Frame.Name, p.Unit.Format(n.Total), 100*float64(n.Total)/total)
+		info := fmt.Sprintf("%s (%s, %.2f%%", n.Frame.Name, p.FormatValue(n.Total), 100*float64(n.Total)/total)
 		if n.Self > 0 && len(n.Children) > 0 {
-			info += ", self " + p.Unit.Format(n.Self)
+			info += ", self " + p.FormatValue(n.Self)
 		}
 		info += ")"
 		pf(`<g class="f" data-n="%s" data-s="%d" data-v="%d" data-d="%d"><title>%s</title><rect x="%.2f" y="%.1f" width="%.2f" height="%.1f" rx="2" fill="%s" data-c="%s"/><text x="%.2f" y="%.1f">%s</text></g>

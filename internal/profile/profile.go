@@ -8,6 +8,8 @@ package profile
 import (
 	"fmt"
 	"sort"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -79,6 +81,38 @@ type Profile struct {
 	Samples []Sample          // 已聚合或未聚合均可
 	Meta    map[string]string // 采集参数、主机名、内核版本等
 	Lost    uint64            // 内核侧丢弃的事件数（栈 ID 冲突、map 已满）
+}
+
+// MetaFrequency 是 Meta 中采样频率的键，值形如 "99Hz"（on-cpu 采集器写入，或 ufg render --freq）。
+const MetaFrequency = "frequency"
+
+// FormatFrequency 生成 Meta[MetaFrequency] 的值。
+func FormatFrequency(hz uint64) string { return strconv.FormatUint(hz, 10) + "Hz" }
+
+// Frequency 返回采样频率（Hz）。只有以样本计数且记录了频率的 profile 才有，否则为 0。
+func (p *Profile) Frequency() uint64 {
+	if p.Unit != UnitSamples {
+		return 0
+	}
+	hz, err := strconv.ParseUint(strings.TrimSuffix(p.Meta[MetaFrequency], "Hz"), 10, 64)
+	if err != nil {
+		return 0
+	}
+	return hz
+}
+
+// FormatValue 格式化一个数值。已知采样频率时，样本数后附上估算的 CPU 时间（样本数 ÷ 频率）：
+//
+//	331 samples ≈ 3.34s CPU
+//
+// 数据本身仍是样本数（folded 输出与 flamegraph.pl / BCC / perf 兼容），时间只用于显示：
+// 它比样本数直观，而且不同采样频率下的结果可以直接比较。多核上 CPU 时间可以超过墙钟时间。
+func (p *Profile) FormatValue(v uint64) string {
+	s := p.Unit.Format(v)
+	if hz := p.Frequency(); hz > 0 {
+		s += " ≈ " + UnitNanoseconds.Format(v*uint64(time.Second)/hz) + " CPU"
+	}
+	return s
 }
 
 // Total 返回所有样本的权重之和。

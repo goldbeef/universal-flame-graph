@@ -187,7 +187,11 @@ type Usage struct{ Prompt, Completion int }
 
 // Chat 发送一轮对话，返回模型的回复消息。
 func (c *Client) Chat(ctx context.Context, msgs []Message, tools []ToolDef) (Message, string, Usage, error) {
-	body, err := json.Marshal(chatRequest{Model: c.Model, Messages: msgs, Tools: tools, ToolChoice: "auto"})
+	creq := chatRequest{Model: c.Model, Messages: msgs, Tools: tools}
+	if len(tools) > 0 {
+		creq.ToolChoice = "auto" // 没有工具时不能带 tool_choice，OpenAI 会拒绝
+	}
+	body, err := json.Marshal(creq)
 	if err != nil {
 		return Message{}, "", Usage{}, err
 	}

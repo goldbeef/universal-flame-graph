@@ -213,6 +213,25 @@ sudo ufg record -f plan-20261207-150405.yaml -p 1234 -d 30s -o out.svg
 - 每次规划通常调用模型几次，消耗几千到一万多 token（实测一次：3 次调用，约 8.4k token）。
 - 模型调用 25 次仍未提交方案、或 3 次提交都不合格时，命令失败并说明原因，不会挂载任何探针。
 
+## 让大模型解读火焰图
+
+`ufg explain` 把一张火焰图交给大模型，让它说明时间 / 事件花在哪、可能的原因和下一步怎么查。模型服务的配置与「用大模型规划」相同（`OPENAI_BASE_URL`、`OPENAI_API_KEY`、`UFG_LLM_MODEL`，本地模型也可以），不需要 root，也不需要 Linux：
+
+```bash
+sudo ufg record oncpu -p 1234 -d 30s -o cpu.folded
+ufg explain --type oncpu --freq 99 cpu.folded
+ufg explain --type offcpu -q "为什么请求会卡几百毫秒" off.folded   # 带着问题问
+ufg explain cpu.svg                                              # 也可以直接给 ufg 生成的 SVG
+ufg explain --dry-run --type oncpu cpu.folded                    # 只打印要发送的内容，不联网
+```
+
+- 输入可以是 folded，也可以是 ufg 生成的 SVG（按内容识别）。SVG 里每个方块都记着名字、起始位置、数值和深度，ufg 据此还原出调用树；类型、单位、采样频率也记在 SVG 里，所以不用再给 `--type`、`--freq`。渲染时太窄（不到 0.1 像素）的方块被裁掉了，它们的权重算在父帧上，对解读影响很小。较早版本生成的 SVG 也能读：类型和频率从标题、副标题认出，但分不出内核帧和 JIT 帧。差分火焰图的 SVG 不能读（宽度只是其中一份的形状，变化在颜色里），请解读两份 folded。
+
+- 发给模型的是一段**摘要**，不是原始数据：按进程拆分的占比、叶子的类型（用户 / 内核 / JIT）、self 与 total 最高的各 20 个函数、最热的 12 条栈（占比不到 0.5% 的不列，太深的栈省略中间的帧），以及栈是否完整等数据质量提示。大小通常几 KB，一次调用；内置配方的名字也在里面，便于模型建议下一步用哪个配方。
+- 脱敏与规划器相同：主机名、`/home/<用户>/` 先换成占位符，模型的回答里再换回来。`--dry-run` 或 `--show-prompt` 可以看到发送的全部内容。
+- `--type` 告诉模型数值的含义（CPU 样本、阻塞时长、缺页次数……），`--freq` 让它能换算出 CPU 时间；自定义探针的图用 `--unit` 说明单位。`--lang` 指定回答的语言，默认中文。
+- 模型只看到摘要，回答里的判断要对照火焰图核实；它被要求区分「数据显示的」和「推测的」，并给出验证的办法。
+
 ## 自定义探针
 
 内置的五种图之外，可以把任意事件关联到栈。临时排查用一行式：
@@ -418,11 +437,13 @@ internal/spec/        ProbeSpec：解析、校验、运行环境检查、探针�
 internal/recipe/      配方库（recipes/*.yaml）、参数代入、按描述匹配配方
 internal/symbolize/   内核 / ELF / 调试文件 / JIT 符号化，demangle
 internal/profile/     统一数据模型与 folded 读写
-internal/render/      SVG 渲染与配色
+internal/render/      SVG 渲染与配色、差分火焰图
+internal/planner/     大模型规划器：OpenAI 兼容的客户端、查询工具、脱敏
+internal/explain/     大模型解读火焰图：摘要与提示词
 test/cdemo/           C 演示程序与栈正确性校验
 DESIGN.md             设计文档：架构、数据模型、验证结果、路线图
 ```
 
 ## 状态
 
-M1–M7 已完成：五种火焰图、用户态符号化（含调试文件、JIT、demangle）、栈正确性验证、自定义探针（ProbeSpec、USDT、perf 事件、按值配对）、配方库与按描述匹配配方，以及可选的大模型规划器（OpenAI）。之后加入了 `.eh_frame` 展开（`--unwind dwarf`）、栈很浅时的提示、差分火焰图（`ufg diff`）和 pprof 导出。arm64 与 x86_64 都已验证。其余计划见 [DESIGN.md §11](DESIGN.md)。
+M1–M7 已完成：五种火焰图、用户态符号化（含调试文件、JIT、demangle）、栈正确性验证、自定义探针（ProbeSpec、USDT、perf 事件、按值配对）、配方库与按描述匹配配方，以及可选的大模型规划器（OpenAI）。之后加入了 `.eh_frame` 展开（`--unwind dwarf`）、栈很浅时的提示、差分火焰图（`ufg diff`）、pprof 导出、本地模型（`OPENAI_BASE_URL`）和大模型解读火焰图（`ufg explain`）。arm64 与 x86_64 都已验证。其余计划见 [DESIGN.md §11](DESIGN.md)。

@@ -1,6 +1,9 @@
 package profile
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestTruncatedUserStacks(t *testing.T) {
 	proc := Frame{Name: "app", Kind: KindProcess}
@@ -21,5 +24,45 @@ func TestTruncatedUserStacks(t *testing.T) {
 	tr, judged := TruncatedUserStacks(p)
 	if tr != 57 || judged != 79 {
 		t.Errorf("TruncatedUserStacks = %d/%d, want 57/79", tr, judged)
+	}
+}
+
+func TestInferProcessFrames(t *testing.T) {
+	p, err := ReadFolded(strings.NewReader(`app;_start;main;work 10
+app;worker-1;start_thread;loop;work 5
+app;worker-1;loop;work 2
+app;deep_fn;work 1
+other;helper 1
+`), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := InferProcessFrames(p); n != 4 {
+		t.Errorf("changed %d samples, want 4", n)
+	}
+	// 每条栈根部被标成进程 / 线程帧的帧数；other 从未出现在完整的栈前面，不确定，不改
+	want := map[string]int{
+		"app;_start;main;work":                1,
+		"app;worker-1;start_thread;loop;work": 2,
+		"app;worker-1;loop;work":              2,
+		"app;deep_fn;work":                    1,
+		"other;helper":                        0,
+	}
+	for _, s := range p.Samples {
+		key, n := encodeStack(s.Stack), 0
+		for n < len(s.Stack) && s.Stack[n].Kind == KindProcess {
+			n++
+		}
+		if w, ok := want[key]; !ok || n != w {
+			t.Errorf("%s: %d process frames, want %d", key, n, w)
+		}
+	}
+	// 完整的栈不再被当成不完整：只剩 app;worker-1;loop 与 app;deep_fn（other;helper 没有进程帧，
+	// 根部 other 被当成函数，也算不完整）
+	if trunc, judged := TruncatedUserStacks(p); trunc != 4 || judged != 19 {
+		t.Errorf("truncated %d of %d, want 4 of 19", trunc, judged)
+	}
+	if InferProcessFrames(p) != 0 {
+		t.Error("second call should see the process frames and change nothing")
 	}
 }

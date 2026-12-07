@@ -3,6 +3,7 @@ package planner
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -118,5 +119,23 @@ func TestClientOpenAI(t *testing.T) {
 	}
 	if c.BaseURL != DefaultBaseURL || c.APIKey != "sk-x" || c.Model != DefaultModel || c.Server() != "OpenAI API" {
 		t.Errorf("OpenAI client = %+v", c)
+	}
+}
+
+// 没有工具时请求里不能带 tool_choice（OpenAI 会拒绝），有工具时带 auto。
+func TestChatToolChoice(t *testing.T) {
+	var bodies []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		bodies = append(bodies, string(b))
+		w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`))
+	}))
+	defer srv.Close()
+	c := &Client{BaseURL: srv.URL, Model: "m", HTTP: srv.Client()}
+	msgs := []Message{{Role: "user", Content: "hi"}}
+	c.Chat(context.Background(), msgs, nil)
+	c.Chat(context.Background(), msgs, []ToolDef{{Type: "function", Function: FunctionDef{Name: "f", Parameters: map[string]any{"type": "object"}}}})
+	if len(bodies) != 2 || strings.Contains(bodies[0], "tool_choice") || !strings.Contains(bodies[1], `"tool_choice":"auto"`) {
+		t.Errorf("request bodies:\n%s", strings.Join(bodies, "\n"))
 	}
 }

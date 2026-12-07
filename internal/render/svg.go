@@ -28,6 +28,8 @@ type Options struct {
 	// 说明为「名字 (数值, 占比)」。
 	FrameColor func(n *profile.Node) string
 	FrameInfo  func(n *profile.Node) string
+
+	diff bool // 差分火焰图：写进 SVG，ReadSVG 据此拒绝（数值只是形状）
 }
 
 const xpad = 10.0
@@ -184,7 +186,15 @@ var width = %d, xpad = %g, fontSize = %g, minWidth = %g, total = %d;
 `, width/2, ypad1+fh)
 	}
 
-	pf("<g id=\"frames\">\n")
+	// 数据属性：让 ReadSVG 能从 SVG 还原出 profile（ufg explain 可以直接读 SVG）
+	pf(`<g id="frames" data-type="%s" data-unit="%s"`, esc(p.Type), esc(string(p.Unit)))
+	if hz := p.Frequency(); hz > 0 {
+		pf(` data-freq="%d"`, hz)
+	}
+	if opt.diff {
+		pf(` data-diff="1"`)
+	}
+	pf(">\n")
 	total := float64(root.Total)
 	for _, b := range boxes {
 		n := b.node
@@ -211,9 +221,9 @@ var width = %d, xpad = %g, fontSize = %g, minWidth = %g, total = %d;
 			}
 			info += ")"
 		}
-		pf(`<g class="f" data-n="%s" data-s="%d" data-v="%d" data-d="%d"><title>%s</title><rect x="%.2f" y="%.1f" width="%.2f" height="%.1f" rx="2" fill="%s" data-c="%s"/><text x="%.2f" y="%.1f">%s</text></g>
+		pf(`<g class="f" data-n="%s" data-s="%d" data-v="%d" data-d="%d"%s><title>%s</title><rect x="%.2f" y="%.1f" width="%.2f" height="%.1f" rx="2" fill="%s" data-c="%s"/><text x="%.2f" y="%.1f">%s</text></g>
 `,
-			esc(n.Frame.Name), b.start, n.Total, b.depth, esc(info),
+			esc(n.Frame.Name), b.start, n.Total, b.depth, kindAttrs(n.Frame), esc(info),
 			x, y, bwid, fh-1, fill, fill,
 			x+3, y+fh-4.5, esc(fitText(n.Frame.Name, bwid, fs)))
 	}

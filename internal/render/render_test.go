@@ -48,7 +48,7 @@ func renderSVG(t *testing.T, p *profile.Profile, opt Options) string {
 	return buf.String()
 }
 
-var frameRe = regexp.MustCompile(`<g class="f" data-n="([^"]*)" data-s="(\d+)" data-v="(\d+)" data-d="(\d+)"><title>[^<]*</title><rect x="([\d.]+)" y="([\d.]+)" width="([\d.]+)"[^>]*fill="([^"]+)"`)
+var frameRe = regexp.MustCompile(`<g class="f" data-n="([^"]*)" data-s="(\d+)" data-v="(\d+)" data-d="(\d+)"[^>]*><title>[^<]*</title><rect x="([\d.]+)" y="([\d.]+)" width="([\d.]+)"[^>]*fill="([^"]+)"`)
 
 type frameAttr struct {
 	name    string

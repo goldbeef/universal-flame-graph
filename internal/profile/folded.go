@@ -130,3 +130,6 @@ func decodeStack(s string) []Frame {
 	}
 	return frames
 }
+
+// FoldedName 返回帧在 folded 中的写法（内核帧带 _[k] 等后缀）。
+func (f Frame) FoldedName() string { return encodeStack([]Frame{f}) }

@@ -90,6 +90,7 @@ func DiffSVG(w io.Writer, before, after *profile.Profile, opt DiffOptions) error
 	if opt.Palette == "" {
 		opt.Palette = "hot" // 只用于 applyDefaults，颜色由 FrameColor 决定
 	}
+	opt.diff = true
 	return svgTree(w, shape, root, opt.Options)
 }
 

@@ -74,3 +74,41 @@ func skipsMain(user []Frame) bool {
 	}
 	return false
 }
+
+// InferProcessFrames 为从 folded 读回的 profile 补上进程 / 线程帧的类型。folded 不记录帧的类型，
+// 栈根部的进程名、线程名读回来是普通的用户帧，会被当成函数（也让 TruncatedUserStacks 误判）。
+// 推断方法：完整的栈里，入口函数（_start、start_thread 等）之前的前一两帧就是进程 / 线程名；
+// 这样认出来的名字，在其他（不完整的）栈的根部出现时也按进程 / 线程帧处理。
+// 返回改动的样本数；profile 已经有进程帧（来自 ufg record）时不改动。
+func InferProcessFrames(p *Profile) int {
+	roots := map[string]bool{}
+	for _, s := range p.Samples {
+		if len(s.Stack) > 0 && s.Stack[0].Kind == KindProcess {
+			return 0
+		}
+		for i := 1; i <= 2 && i < len(s.Stack); i++ {
+			if s.Stack[i].Kind == KindUser && entryPoints[s.Stack[i].Name] {
+				for _, f := range s.Stack[:i] {
+					roots[f.Name] = true
+				}
+				break
+			}
+		}
+	}
+	changed := 0
+	for _, s := range p.Samples {
+		marked := false
+		for i := 0; i < 2 && i < len(s.Stack)-1; i++ {
+			f := &s.Stack[i]
+			if f.Kind != KindUser || !roots[f.Name] || entryPoints[f.Name] {
+				break
+			}
+			f.Kind = KindProcess
+			marked = true
+		}
+		if marked {
+			changed++
+		}
+	}
+	return changed
+}

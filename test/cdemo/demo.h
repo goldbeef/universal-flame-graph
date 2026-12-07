@@ -9,7 +9,9 @@
 #ifndef UFG_DEMO_H
 #define UFG_DEMO_H
 
+#ifndef _GNU_SOURCE /* clang++ 默认已定义 */
 #define _GNU_SOURCE
+#endif
 #include <stdint.h>
 #include <stdlib.h>
 #include <sys/syscall.h>

@@ -30,6 +30,9 @@ class Frame:
         self.kernel = raw.endswith("_[k]")
         if self.kernel:
             raw = raw[:-4]
+        self.jit = raw.endswith("_[j]")
+        if self.jit:
+            raw = raw[:-4]
         self.name = raw
 
 
@@ -486,12 +489,55 @@ def verify_comm_modes(out, secs):
               % (mode, g / 1e9, t / 1e9, ";".join(want)))
 
 
+def verify_cpp(out, secs):
+    print("[demangle] cpp_demo: C++ names are demangled (default short, and --demangle full)")
+    for name, suffix in (("cpp", ""), ("cpp-full", "(long)")):
+        samples = [s for s in load(os.path.join(out, name + ".folded")) if s[0][0].name == "cpp_demo"]
+        total = sum(v for _, v in samples)
+        weights = {}
+        for k, n in (("a", 2), ("b", 1)):
+            chain = ["main", "ufg::Engine::run_%s%s" % (k, suffix), "ufg::Worker<%d>::spin%s" % (n, suffix)]
+            t, g, bad = integrity(samples, chain[-1], lambda fr, c=chain: segment_ok(fr[1:], c, None))
+            weights[k] = g
+            check(t > 0 and g == t, "%s: %d/%d samples have the chain %s%s"
+                  % (name, g, t, " -> ".join(chain), "" if bad is None else " (first bad: %s)" % bad))
+        mangled = sum(v for fr, v in samples if any(f.name.startswith(("_Z", "_R")) for f in fr))
+        check(total > 0 and mangled == 0, "%s: %d of %d samples still contain mangled names (want 0)" % (name, mangled, total))
+        ratio = weights["a"] / max(weights["b"], 1)
+        check(1.6 <= ratio <= 2.5, "%s: run_a/run_b = %.2f (want about 2)" % (name, ratio))
+
+
+def verify_jit(out, secs):
+    print("[JIT] jit_demo: generated code is named from /tmp/perf-<pid>.map")
+    samples = [s for s in load(os.path.join(out, "jit.folded")) if s[0][0].name == "jit_demo"]
+    weights = {}
+    for k in ("a", "b"):
+        chain = ["main", "jit_outer", "jit_call", "jit_spin_" + k]
+
+        def valid(fr, c=chain):
+            ok, why = segment_ok(fr[1:], c, None)
+            if ok and not fr[-1].jit:
+                return False, "leaf %s is not marked as JIT" % fr[-1].name
+            return ok, why
+
+        t, g, bad = integrity(samples, chain[-1], valid)
+        weights[k] = g
+        check(t > 0 and g == t, "jit_spin_%s: %d/%d samples have the chain %s with a JIT leaf%s"
+              % (k, g, t, " -> ".join(chain), "" if bad is None else " (first bad: %s)" % bad))
+    total = sum(v for _, v in samples)
+    check(total > 0 and (weights["a"] + weights["b"]) / total >= 0.9,
+          "JIT chains cover %.1f%% of %d samples" % (100 * (weights["a"] + weights["b"]) / max(total, 1), total))
+    ratio = weights["a"] / max(weights["b"], 1)
+    check(1.6 <= ratio <= 2.5, "jit_spin_a/jit_spin_b = %.2f (want about 2)" % ratio)
+
+
 def main():
     out, secs = sys.argv[1], int(sys.argv[2])
     for fn in (verify_oncpu, verify_offcpu, verify_wakeup, verify_offwake,
                verify_wakepair_wakeup, verify_wakepair_offwake,
                verify_pagefault_minor, verify_pagefault_major,
-               verify_mutex_wakeup, verify_mutex_offwake, verify_debuginfo, verify_leaf, verify_comm_modes):
+               verify_mutex_wakeup, verify_mutex_offwake, verify_debuginfo, verify_leaf, verify_comm_modes,
+               verify_cpp, verify_jit):
         try:
             fn(out, secs)
         except FileNotFoundError as e:

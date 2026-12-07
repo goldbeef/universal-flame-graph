@@ -1,0 +1,116 @@
+package symbolize
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"ufg/internal/profile"
+)
+
+func TestParsePerfMap(t *testing.T) {
+	data := "7f0000001000 40 jit_a\n" +
+		"0x7f0000002000 0x20 LInterpreter; with spaces\n" +
+		"garbage\n" +
+		"7f0000003000 0 zero_size\n" +
+		"7f0000001000 40 jit_a_recompiled\n" // 同址后写入者覆盖
+	pm := &perfMap{syms: parsePerfMap([]byte(data))}
+	cases := map[uint64]string{
+		0x7f0000001000: "jit_a_recompiled",
+		0x7f000000103f: "jit_a_recompiled",
+		0x7f0000002010: "LInterpreter; with spaces",
+		0x7f0000001040: "",
+		0x7f0000003000: "",
+	}
+	for addr, want := range cases {
+		got, ok := pm.lookup(addr)
+		if got != want || ok != (want != "") {
+			t.Errorf("lookup(%#x) = %q, %v; want %q", addr, got, ok, want)
+		}
+	}
+}
+
+// fakeJITProc 伪造 /proc/<pid>：一个匿名可执行映射、status（NSpid 与 Uid），
+// 以及位于进程挂载命名空间内的 /tmp/perf-<nspid>.map。
+func fakeJITProc(t *testing.T, uid int, perfMap string) (procRoot string) {
+	t.Helper()
+	procRoot = t.TempDir()
+	dir := filepath.Join(procRoot, "4242")
+	if err := os.MkdirAll(filepath.Join(dir, "root", "tmp"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write := func(name, data string) {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("maps", "7f0000000000-7f0000010000 rwxp 00000000 00:00 0\n")
+	write("status", fmt.Sprintf("Name:\tjava\nUid:\t%d\t%d\t%d\t%d\nNSpid:\t4242\t7\n", uid, uid, uid, uid))
+	write("root/tmp/perf-7.map", perfMap) // 容器内的 pid 是 7
+	return procRoot
+}
+
+func TestJITResolve(t *testing.T) {
+	root := fakeJITProc(t, os.Getuid(), "7f0000001000 100 Interpreter\n7f0000002000 80 _ZN2v88internal7Builtin4CallEv\n")
+	d := &Default{ProcRoot: root}
+	d.Prefetch(4242)
+	if f := d.User(4242, 0x7f0000001010); f != (profile.Frame{Name: "Interpreter", Kind: profile.KindJIT}) {
+		t.Errorf("JIT frame = %+v", f)
+	}
+	if f := d.User(4242, 0x7f0000002010); f.Name != "v8::internal::Builtin::Call" || f.Kind != profile.KindJIT {
+		t.Errorf("demangled JIT frame = %+v", f)
+	}
+	if f := d.User(4242, 0x7f0000009000); f != unknown {
+		t.Errorf("address outside perf map = %+v", f)
+	}
+
+	// JIT 运行时追加了新方法：未命中的地址会触发重新读取。
+	mapPath := filepath.Join(root, "4242", "root", "tmp", "perf-7.map")
+	f, err := os.OpenFile(mapPath, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fmt.Fprintln(f, "7f0000003000 40 LateCompiled")
+	f.Close()
+	if f := d.User(4242, 0x7f0000003008); f.Name != "LateCompiled" {
+		t.Errorf("appended JIT method = %+v", f)
+	}
+}
+
+// TestJITRejectsForeignOwner：/tmp 人人可写，属主既不是进程用户也不是 root 的 perf map 不可信。
+func TestJITRejectsForeignOwner(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("as root every file passes the owner check")
+	}
+	root := fakeJITProc(t, os.Getuid()+1, "7f0000001000 100 Forged\n")
+	d := &Default{ProcRoot: root}
+	if f := d.User(4242, 0x7f0000001010); f.Name == "Forged" {
+		t.Errorf("perf map owned by another user was trusted: %+v", f)
+	}
+}
+
+func TestDemangleModes(t *testing.T) {
+	cases := []struct{ in, short, full string }{
+		{"_ZN3foo3barEi", "foo::bar", "foo::bar(int)"},
+		{"_ZN3foo3barEi.constprop.0", "foo::bar", "foo::bar(int) [clone .constprop.0]"},
+		{"_ZN4core3fmt5write17h0123456789abcdefE", "core::fmt::write", "core::fmt::write"}, // Rust 旧式，去掉哈希
+		{"_RNvCs1234_7mycrate4main", "mycrate::main", "mycrate::main"},                     // Rust v0
+		{"main", "main", "main"},
+		{"_Zfoo_not_mangled", "_Zfoo_not_mangled", "_Zfoo_not_mangled"},
+	}
+	for _, c := range cases {
+		if got := demangleName(c.in, DemangleShort); got != c.short {
+			t.Errorf("short %q = %q, want %q", c.in, got, c.short)
+		}
+		if got := demangleName(c.in, DemangleFull); got != c.full {
+			t.Errorf("full %q = %q, want %q", c.in, got, c.full)
+		}
+		if got := demangleName(c.in, DemangleNone); got != c.in {
+			t.Errorf("none %q = %q", c.in, got)
+		}
+	}
+	if ValidDemangle("short") != nil || ValidDemangle("yes") == nil {
+		t.Error("ValidDemangle")
+	}
+}

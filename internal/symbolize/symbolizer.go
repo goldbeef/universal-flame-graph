@@ -1,14 +1,15 @@
 // Package symbolize 把指令地址翻译为函数名。
 //
 // 内核地址用 /proc/kallsyms；用户态地址通过 /proc/<pid>/maps 找到所属 ELF，
-// 再查 .symtab / .dynsym；被 strip 的文件按 build-id / .gnu_debuglink 查找调试文件。
-// perf-PID.map（JIT）与 demangle 在 M4 加入。
+// 再查 .symtab / .dynsym；被 strip 的文件按 build-id / .gnu_debuglink 查找调试文件；
+// C++ / Rust 符号按 Demangle 还原。匿名映射中的 JIT 代码查 /tmp/perf-<pid>.map（perfmap.go）。
 package symbolize
 
 import (
 	"fmt"
 	"os"
 	"path"
+	"strings"
 	"sync"
 
 	"ufg/internal/profile"
@@ -25,6 +26,7 @@ type Default struct {
 	Kallsyms  *Kallsyms
 	ProcRoot  string   // 默认 "/proc"，测试时可替换
 	DebugDirs []string // 调试文件根目录，默认 DefaultDebugDirs；见 debuginfo.go
+	Demangle  string   // DemangleShort（默认，空值等同）| DemangleFull | DemangleNone；见 demangle.go
 
 	mu    sync.Mutex
 	procs map[uint32]*procInfo
@@ -36,6 +38,7 @@ type procInfo struct {
 	maps     []mapping
 	err      error
 	reloaded bool // 地址未命中时最多重新读取一次 maps（应对 dlopen）
+	jit      *perfMap
 }
 
 type userKey struct {
@@ -101,7 +104,14 @@ func (d *Default) resolve(tgid uint32, ip uint64) profile.Frame {
 		}
 	}
 	switch {
-	case m == nil || m.path == "":
+	case m == nil || m.path == "" || strings.HasPrefix(m.path, "[anon"):
+		// 匿名映射（含 [anon:名字]）里通常是 JIT 代码。
+		if name, ok := d.jitLookup(tgid, p, ip); ok {
+			return profile.Frame{Name: d.demangle(name), Kind: profile.KindJIT}
+		}
+		if m != nil && m.special() {
+			return profile.Frame{Name: m.path, Kind: profile.KindUser}
+		}
 		return unknown
 	case m.special():
 		return profile.Frame{Name: m.path, Kind: profile.KindUser}
@@ -112,9 +122,35 @@ func (d *Default) resolve(tgid uint32, ip uint64) profile.Frame {
 	}
 	addr := m.file.fileOffsetToAddr(ip - m.start + m.offset)
 	if name, ok := m.file.lookup(addr); ok {
-		return profile.Frame{Name: name, Kind: profile.KindUser}
+		return profile.Frame{Name: d.demangle(name), Kind: profile.KindUser}
 	}
 	return profile.Frame{Name: module, Kind: profile.KindUnknown}
+}
+
+func (d *Default) demangle(name string) string {
+	mode := d.Demangle
+	if mode == "" {
+		mode = DemangleShort
+	}
+	return demangleName(name, mode)
+}
+
+// jitLookup 在进程的 perf map 中查找 ip。未命中且文件已更新（或此前不存在）时重新读取：
+// JIT 运行时会持续追加新编译的代码。结果按 (tgid, ip) 缓存，因此每个地址最多触发一次检查。
+func (d *Default) jitLookup(tgid uint32, p *procInfo, ip uint64) (string, bool) {
+	if p.jit != nil {
+		if name, ok := p.jit.lookup(ip); ok {
+			return name, true
+		}
+		if !p.jit.stale() {
+			return "", false
+		}
+	}
+	if pm := loadPerfMap(d.procRoot(), tgid); pm != nil {
+		p.jit = pm
+		return pm.lookup(ip)
+	}
+	return "", false
 }
 
 func (d *Default) procRoot() string {
@@ -130,6 +166,9 @@ func (d *Default) proc(tgid uint32) *procInfo {
 		return p
 	}
 	p := d.loadProc(tgid)
+	if p.err == nil {
+		p.jit = loadPerfMap(d.procRoot(), tgid) // 预取时一并读取，进程退出后容器内的文件就读不到了
+	}
 	if d.procs == nil {
 		d.procs = map[uint32]*procInfo{}
 	}

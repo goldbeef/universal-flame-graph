@@ -15,3 +15,11 @@ func fileID(path string, fi os.FileInfo) string {
 	}
 	return path
 }
+
+// fileOwner 返回文件属主的 uid。
+func fileOwner(fi os.FileInfo) (uint32, bool) {
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+		return st.Uid, true
+	}
+	return 0, false
+}

@@ -198,6 +198,7 @@ func runRecord(args []string) error {
 		period      = fs.Uint64("period", def.Period, "pagefault: record one stack every N faults")
 		stackStore  = fs.Uint("stack-storage", uint(def.StackStorage), "stack table entries (~1KB kernel memory each); the aggregation map gets 4x as many keys. Raise it if events are lost")
 		comm        = fs.String("comm", def.Comm, "names at the root of each stack: both (process, then thread when it differs), process, or thread")
+		demangle    = fs.String("demangle", symbolize.DemangleShort, "C++/Rust symbols: short (no parameters or clone suffixes), full, or none")
 		debugDirs   = fs.String("debug-dir", strings.Join(symbolize.DefaultDebugDirs, ","), "comma-separated roots searched for separate debug files of stripped binaries (by build-id and .gnu_debuglink)")
 	)
 	out.register(fs, "")
@@ -265,6 +266,10 @@ func runRecord(args []string) error {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "ufg: warning:", err)
 	}
+	if err := symbolize.ValidDemangle(*demangle); err != nil {
+		return err
+	}
+	sym.Demangle = *demangle
 	sym.DebugDirs = []string{}
 	for _, d := range strings.Split(*debugDirs, ",") {
 		if d = strings.TrimSpace(d); d != "" {

@@ -58,9 +58,11 @@ $(SYSROOT)/usr/include/stdio.h:
 	scripts/fetch-sysroot.sh $(SYSROOT)
 cdemo: $(SYSROOT)/usr/include/stdio.h
 	@mkdir -p bin/cdemo
-	for d in oncpu_demo offcpu_demo wake_demo wakepair_demo pagefault_demo mutex_demo leaf_demo; do \
+	for d in oncpu_demo offcpu_demo wake_demo wakepair_demo pagefault_demo mutex_demo leaf_demo jit_demo; do \
 		$(LLVM)/clang $(CDEMO_CFLAGS) -o bin/cdemo/$$d test/cdemo/$$d.c || exit 1; \
 	done
+	# C++：只用语言特性，sysroot 里没有 libstdc++
+	$(LLVM)/clang++ $(CDEMO_CFLAGS) -fno-exceptions -fno-rtti -nostdlib++ -o bin/cdemo/cpp_demo test/cdemo/cpp_demo.cpp
 	# 调试文件验证：去掉符号表的 oncpu_demo，符号放在 .debug/ 下，经 .gnu_debuglink 关联
 	@mkdir -p bin/cdemo/.debug
 	$(LLVM)/llvm-objcopy --only-keep-debug bin/cdemo/oncpu_demo bin/cdemo/.debug/oncpu_demo_stripped.debug

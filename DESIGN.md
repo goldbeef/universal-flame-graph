@@ -106,7 +106,10 @@
 - **已知限制**：短命进程在被预取前退出时无法符号化（v2 用 exec/exit 钩子解决）；进程频繁创建时栈表冲突较多，可用 `--stack-storage` 缓解。
 - **调试文件**：被 strip 的二进制按 build-id / `.gnu_debuglink` 查找调试文件并合并符号表（§5.3）。单元测试用 `internal/symbolize/testdata/debuginfo/` 中的样本覆盖全部查找位置及 CRC、build-id 不匹配时的拒绝；集成验证见下方 `oncpu_demo_stripped`。
 - **无帧记录的叶子函数（arm64）**：叶子函数没有建立帧记录时，调用者的返回地址只在 LR 中，仅靠帧指针回溯会丢掉叶子的直接调用者（例如 `__pthread_mutex_unlock_usercnt → __lll_lock_wake` 中的前者）。BPF 侧经 `bpf_task_pt_regs` 记下用户态 LR（`stack_key.user_lr`），用户态在「LR ≠ 栈中第二帧、LR 不在叶子函数内、LR 可解析」时补上这一帧（`insertLeafCaller`），因此不会像 perf 那样产生重复帧。需要 5.15+（更早的内核自动跳过）；x86 尚未支持。
-- **未写**：`probe.bpf.c` 及 spec、recipe、planner（M5 起）；交互式 HTML、JIT map、demangle（M4）。
+- **M4 进行中**：
+  - 已完成：C++ / Rust 符号还原（`--demangle short|full|none`）；JIT 符号（`/tmp/perf-<pid>.map`）。C demo 验证：`cpp_demo` 默认得到 `main → ufg::Engine::run_a → ufg::Worker<2>::spin`，`--demangle full` 得到带参数的 `ufg::Engine::run_a(long)`，均无残留的 mangled 名字；`jit_demo` 在匿名映射中生成两段相同的代码，按 perf map 区分为 `jit_spin_a` / `jit_spin_b`（比例约 2:1），JIT 帧标为 `_[j]`，其调用者 `jit_call` 由 LR 补回。
+  - 未完成：交互式 HTML、进程退出前快照。
+- **未写**：`probe.bpf.c` 及 spec、recipe、planner（M5 起）。
 
 ---
 
@@ -268,7 +271,7 @@ offwake 采用 Brendan Gregg offwaketime 的经典布局：唤醒者的栈倒着
 
 ```bash
 make cdemo build-linux                         # Mac 上交叉编译演示程序和 ufg
-# Linux 上（root）：采集全部 14 份 folded 到 out/，并逐条校验
+# Linux 上（root）：采集全部 19 份 folded 到 out/，并逐条校验
 ./run.sh ../ufg-linux-arm64 5
 # 任意平台：把 folded 渲染为 SVG
 ufg render --type offwake -o wakepair-offwake.svg out/wakepair-offwake.folded
@@ -289,6 +292,8 @@ SVG 可交互：点击方块放大该层，点 `all` 复原；`Ctrl-F` 或右上
 | `pagefault-major.svg` | `pagefault_demo` | 只有一座塔 `main → major_outer → major_read`，匿名内存路径不出现 |
 | `mutex-wakeup.svg`<br>`mutex-offwake.svg` | `mutex_demo` | 唤醒者是 `holder_unlock_a/b` 里的 `pthread_mutex_unlock → futex_wake`，约 2:1；offwake 阻塞侧为 `waiter_lock → pthread_mutex_lock → futex_wait → schedule`。libc 内部函数显示为 `[libc.so.6]`，装上 `libc6-dbg` 后显示真实函数名 |
 | `leaf-oncpu.svg`<br>`leaf-offcpu.svg` | `leaf_demo` | 叶子 `naked_spin` / `naked_nanosleep` 没有帧记录，图中仍是完整的 `main → *_outer → *_mid → naked_*`（`*_mid` 由 LR 补回） |
+| `cpp.svg`<br>`cpp-full.svg` | `cpp_demo` | 可读的 C++ 名字 `ufg::Engine::run_a → ufg::Worker<2>::spin`；`--demangle full` 时带参数 `(long)` |
+| `jit.svg` | `jit_demo` | 顶端是 JIT 帧 `jit_spin_a` / `jit_spin_b`（2:1），名字来自 `/tmp/perf-<pid>.map` |
 | `oncpu-stripped.svg`<br>`oncpu-stripped-nodebug.svg` | `oncpu_demo_stripped` | 前者与 `oncpu.svg` 相同（符号来自调试文件）；后者是移走调试文件后的对照，演示函数全部变成 `[oncpu_demo_stripped]` |
 
 **读图时容易误解的两点**（以 `wakepair-offwake.svg` 为例，均非缺陷）：
@@ -354,8 +359,8 @@ type Symbolizer interface {
 | 用户 ELF | 读 `/proc/<pid>/maps` 找到映射；通过 `/proc/<pid>/root/<path>` 打开 ELF，这样容器内的二进制也能读到；file offset 经 PT_LOAD 换算成 vaddr；在 `.symtab` 和 `.dynsym` 中二分查找；按 build-id 缓存 |
 | 调试信息 | 文件没有 `.symtab`（被 strip）时查找单独的调试文件并合并其 `.symtab`，规则与 GDB 一致：先按 build-id 找 `<debug-dir>/.build-id/xx/yyyy.debug`（校验文件内 build-id），再按 `.gnu_debuglink` 找 `<二进制目录>/<名字>`、`<二进制目录>/.debug/<名字>`、`<debug-dir>/<二进制目录>/<名字>`（校验 CRC32）。每个路径先在 `/proc/<pid>/root` 下找，再在宿主机上找。`debug-dir` 默认 `/usr/lib/debug`，可用 `--debug-dir` 修改。Ubuntu 上装 `libc6-dbg` 等 `*-dbg`/`*-dbgsym` 包即可还原 libc 内部函数名 |
 | 同址别名 | 同一地址常有多个名字（glibc 的 `read` / `__libc_read` / `__GI___libc_read`），按固定规则选一个，结果与符号读入顺序无关：有大小的优先 → 排除 glibc 内部别名 `__GI_`/`__EI_` → 开头下划线少的优先 → GLOBAL > WEAK > LOCAL → 名字短的优先 → 字典序。下划线规则先于绑定规则，因此显示 `read` 而非 `__libc_read`（perf 先比绑定，常显示后者） |
-| JIT | 读取 `/tmp/perf-<pid>.map`（Java 的 perf-map-agent、Node 的 `--perf-basic-prof`、.NET 等） |
-| C++/Rust | demangle（v1 可选，依赖 `github.com/ianlancetaylor/demangle`） |
+| JIT | 地址落在匿名映射（含 `[anon:…]`）时读取 perf map（Java 的 perf-map-agent、Node 的 `--perf-basic-prof`、.NET 的 `DOTNET_PerfMapEnabled` 等），帧类型为 JIT（folded 中 `_[j]`）。文件名用进程在自己 PID 命名空间中的 pid（`/proc/<pid>/status` 的 NSpid），先在 `/proc/<pid>/root/tmp/` 下找，再找宿主机 `/tmp/`。与 perf 一样只接受属于该进程用户或 root 的文件（`/tmp` 人人可写，可被他人伪造），并限制文件大小与名字长度。地址未命中且文件有更新时重新读取，因为 JIT 会持续追加；预取时一并读取 |
+| C++/Rust | 用 `github.com/ianlancetaylor/demangle` 还原 Itanium C++（`_Z…`）和 Rust（旧式与 v0）符号，ELF 与 JIT 名字都适用。`--demangle short`（默认）去掉参数列表和 `[clone .cold]` 等后缀：火焰图方块通常放不下参数，同一函数的克隆体也应合并；`full` 保留完整签名，用于区分重载；`none` 保留原始符号。Rust 旧式符号末尾的哈希总会去掉 |
 | 失败 | 输出 `[unknown]` 或 `module+0xoff` |
 
 **进程提前退出**：off-cpu 场景下短命进程很常见，采集结束时 `/proc/<pid>` 可能已经不在了。v1 的缓解办法是在采集过程中周期性（例如每秒）对新出现的 tgid 快照一次 maps。v2 改为挂 `sched_process_exec/exit`，在进程退出前完成快照。
@@ -397,6 +402,7 @@ ufg render --type oncpu --freq 99 in.folded        # on-cpu：同时显示估算
   -o, --output FILE    按扩展名推断格式（.svg/.html/.folded），或用 --format 指定
   --user-only / --kernel-only / --include-idle
   --comm both|process|thread   栈根部用进程名、线程名或两者（默认 both，见 §3.3）
+  --demangle short|full|none   C++/Rust 符号的显示方式（默认 short：不带参数）
   --debug-dir /usr/lib/debug   调试文件根目录，逗号分隔（build-id 与 .gnu_debuglink 查找）
   --title, --width 1200, --min-width 0.1, --inverted
 

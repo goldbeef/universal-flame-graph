@@ -62,6 +62,9 @@ func TestStrippedFileMetadata(t *testing.T) {
 // TestFindDebugFile 覆盖所有查找位置以及 CRC / build-id 不匹配时的拒绝。
 func TestFindDebugFile(t *testing.T) {
 	ef := loadELF(fixture("lib.so"))
+	if ef.err != nil || len(ef.buildID) == 0 || ef.debugLink == nil {
+		t.Fatalf("fixture lib.so unusable (err %v, build-id %x, debuglink %+v)", ef.err, ef.buildID, ef.debugLink)
+	}
 	id := hex.EncodeToString(ef.buildID)
 	buildIDPath := func(id string) string { return fmt.Sprintf("/dbg/.build-id/%s/%s.debug", id[:2], id[2:]) }
 	cases := []struct {

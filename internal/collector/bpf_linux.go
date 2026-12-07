@@ -30,11 +30,13 @@ type stackKey struct {
 	TID         uint32
 	UserStackID int32
 	KernStackID int32
-	Comm        [16]byte
-	UserLR      uint64 // 用户态链接寄存器，见 insertLeafCaller
+	Comm        [16]byte // 线程名
+	PComm       [16]byte // 进程名
+	UserLR      uint64   // 用户态链接寄存器，见 insertLeafCaller
 }
 
-func (k *stackKey) comm() string { return cString(k.Comm[:]) }
+func (k *stackKey) comm() string  { return cString(k.Comm[:]) }
+func (k *stackKey) pcomm() string { return cString(k.PComm[:]) }
 
 // cString 截取到第一个 NUL 为止。
 func cString(b []byte) string {
@@ -52,6 +54,7 @@ type bpfSession struct {
 	links   []link.Link
 	perfFDs []int
 	stacks  map[int32][]uint64
+	comm    string // --comm，见 commFrames
 }
 
 // commonVars 返回 bpf/common.h 中所有程序共享的 .rodata 参数。
@@ -80,6 +83,9 @@ func schedVars(o Options) map[string]any {
 
 // load 写入 .rodata 参数、调整栈表容量并加载 BPF 对象。
 func load(spec *ebpf.CollectionSpec, vars map[string]any, o Options) (*bpfSession, error) {
+	if err := ValidComm(o.Comm); err != nil {
+		return nil, err
+	}
 	if o.StackStorage > 0 {
 		if ms, ok := spec.Maps["stacks"]; ok {
 			ms.MaxEntries = o.StackStorage
@@ -113,7 +119,7 @@ func load(spec *ebpf.CollectionSpec, vars map[string]any, o Options) (*bpfSessio
 		}
 		return nil, err
 	}
-	return &bpfSession{coll: coll, stacks: map[int32][]uint64{}}, nil
+	return &bpfSession{coll: coll, stacks: map[int32][]uint64{}, comm: o.Comm}, nil
 }
 
 func (s *bpfSession) program(name string) (*ebpf.Program, error) {
@@ -258,12 +264,12 @@ func (s *bpfSession) lost(meta map[string]string) uint64 {
 }
 
 // frames 把一段「线程 + 栈」展开为根 → 叶的帧序列：
-// comm ; user[n-1] … user[0] ; kern[m-1] … kern[0]
+// 进程名 ; 线程名 ; user[n-1] … user[0] ; kern[m-1] … kern[0]（根部按 --comm，见 commFrames）
 func (s *bpfSession) frames(sym symbolize.Symbolizer, k *stackKey) []profile.Frame {
 	user := insertLeafCaller(s.stack(k.UserStackID), k.UserLR, func(ip uint64) profile.Frame { return sym.User(k.TGID, ip) })
 	kern := s.stack(k.KernStackID)
-	out := make([]profile.Frame, 0, 1+len(user)+len(kern))
-	out = append(out, profile.Frame{Name: k.comm(), Kind: profile.KindProcess})
+	out := make([]profile.Frame, 0, 2+len(user)+len(kern))
+	out = append(out, commFrames(s.comm, k.pcomm(), k.comm())...)
 	for i := len(user) - 1; i >= 0; i-- {
 		out = append(out, sym.User(k.TGID, user[i]))
 	}

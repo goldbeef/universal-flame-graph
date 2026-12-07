@@ -44,6 +44,20 @@ def load(path):
     return samples
 
 
+def head(fr, n):
+    return ";".join(f.name for f in fr[:n])
+
+
+def root_ok(fr, names):
+    """fr 是否以 names（进程名、线程名等根部帧）开头。"""
+    return [f.name for f in fr[:len(names)]] == names
+
+
+def waker_tail_ok(waker, names):
+    """offwake 的唤醒者一侧是倒置的，根部帧（进程、线程）在末尾；names 按根 → 叶给出。"""
+    return [f.name for f in reversed(waker[-len(names):])] == names if len(waker) >= len(names) else False
+
+
 def find_contiguous(names, chain):
     for i in range(len(names) - len(chain) + 1):
         if names[i:i + len(chain)] == chain:
@@ -202,9 +216,10 @@ def verify_wakeup(out, secs):
     chain = ["writer_outer", "writer_notify"]
 
     def valid(fr):
-        if fr[0].name != "ufg-reader" or len(fr) < 2 or fr[1].name != "ufg-writer":
-            return False, "root is %s;%s, want ufg-reader;ufg-writer" % (fr[0].name, fr[1].name if len(fr) > 1 else "-")
-        return segment_ok(fr[2:], chain, WRITE_PATH, ("try_to_wake_up",))
+        want = ["wake_demo", "ufg-reader", "wake_demo", "ufg-writer"]  # 被唤醒者 进程;线程，唤醒者 进程;线程
+        if not root_ok(fr, want):
+            return False, "root is %s, want %s" % (head(fr, 4), ";".join(want))
+        return segment_ok(fr[4:], chain, WRITE_PATH, ("try_to_wake_up",))
 
     t, g, bad = integrity(samples, "writer_notify", valid)
     check(t > 0 and g == t, "%.3fs/%.3fs: ufg-reader <- ufg-writer, chain %s, kernel %s, leaf try_to_wake_up%s"
@@ -218,21 +233,21 @@ def verify_offwake(out, secs):
     samples = load(os.path.join(out, "offwake.folded"))
 
     def valid(fr):
-        if fr[0].name != "ufg-reader":
-            return False, "root is %s" % fr[0].name
+        if not root_ok(fr, ["wake_demo", "ufg-reader"]):
+            return False, "root is %s" % head(fr, 2)
         sep = next((i for i, f in enumerate(fr) if f.name == "--"), -1)
         if sep < 0:
             return False, "no separator"
-        ok, why = segment_ok(fr[1:sep], ["reader_outer", "reader_inner"], READ_PATH, ("__schedule", "schedule"))
+        ok, why = segment_ok(fr[2:sep], ["reader_outer", "reader_inner"], READ_PATH, ("__schedule", "schedule"))
         if not ok:
             return False, "blocked side: " + why
         waker = fr[sep + 1:]
         if not waker or not all(f.waker for f in waker):
             return False, "waker side frames missing waker role"
-        if waker[-1].name != "ufg-writer":
-            return False, "waker comm is %s" % waker[-1].name
+        if not waker_tail_ok(waker, ["wake_demo", "ufg-writer"]):
+            return False, "waker root is %s" % ";".join(f.name for f in reversed(waker[-2:]))
         # 唤醒者一侧是倒置的：叶子在前。翻转回根 → 叶后用同样的规则检查。
-        ok, why = segment_ok(list(reversed(waker[:-1])), ["writer_outer", "writer_notify"], WRITE_PATH, ("try_to_wake_up",))
+        ok, why = segment_ok(list(reversed(waker[:-2])), ["writer_outer", "writer_notify"], WRITE_PATH, ("try_to_wake_up",))
         return ok, ("waker side: " + why) if not ok else ""
 
     t, g, bad = integrity(samples, "reader_inner", lambda fr: valid(fr) if any(f.name == "writer_notify" for f in fr) else (True, ""))
@@ -251,11 +266,12 @@ def verify_wakepair_wakeup(out, secs):
         comm, chain = "pr-waker-" + k, ["waker_%s_outer" % k, "waker_%s_notify" % k]
 
         def valid(fr, comm=comm, chain=chain, other=other):
-            if fr[0].name != "pr-reader" or len(fr) < 2 or fr[1].name != comm:
-                return False, "root is %s;%s, want pr-reader;%s" % (fr[0].name, fr[1].name if len(fr) > 1 else "-", comm)
+            want = ["wakepair_demo", "pr-reader", "wakepair_demo", comm]
+            if not root_ok(fr, want):
+                return False, "root is %s, want %s" % (head(fr, 4), ";".join(want))
             if any(f.name.startswith("waker_%s_" % other) for f in fr):
                 return False, "frames of waker_%s under %s" % (other, comm)
-            return segment_ok(fr[2:], chain, WRITE_PATH, ("try_to_wake_up",))
+            return segment_ok(fr[4:], chain, WRITE_PATH, ("try_to_wake_up",))
 
         t, g, bad = integrity(samples, chain[-1], valid)
         weights[k] = g
@@ -274,18 +290,18 @@ def verify_wakepair_offwake(out, secs):
     weights, crossed = {"a": 0, "b": 0}, 0
     for k, other in (("a", "b"), ("b", "a")):
         def valid(fr, k=k):
-            if fr[0].name != "pr-reader":
-                return False, "root is %s" % fr[0].name
+            if not root_ok(fr, ["wakepair_demo", "pr-reader"]):
+                return False, "root is %s" % head(fr, 2)
             sep = next((i for i, f in enumerate(fr) if f.name == "--"), -1)
             if sep < 0:
                 return False, "no separator"
-            ok, why = segment_ok(fr[1:sep], ["reader_loop", "reader_%s_wait" % k], READ_PATH, ("__schedule", "schedule"))
+            ok, why = segment_ok(fr[2:sep], ["reader_loop", "reader_%s_wait" % k], READ_PATH, ("__schedule", "schedule"))
             if not ok:
                 return False, "blocked side: " + why
             waker = fr[sep + 1:]
-            if not waker or waker[-1].name != "pr-waker-" + k or not all(f.waker for f in waker):
-                return False, "waker side is %s, want pr-waker-%s" % (waker[-1].name if waker else "-", k)
-            ok, why = segment_ok(list(reversed(waker[:-1])), ["waker_%s_outer" % k, "waker_%s_notify" % k], WRITE_PATH, ("try_to_wake_up",))
+            if not all(f.waker for f in waker) or not waker_tail_ok(waker, ["wakepair_demo", "pr-waker-" + k]):
+                return False, "waker root is %s, want wakepair_demo;pr-waker-%s" % (";".join(f.name for f in reversed(waker[-2:])), k)
+            ok, why = segment_ok(list(reversed(waker[:-2])), ["waker_%s_outer" % k, "waker_%s_notify" % k], WRITE_PATH, ("try_to_wake_up",))
             return ok, ("waker side: " + why) if not ok else ""
 
         t, g, bad = integrity(samples, "reader_%s_wait" % k, valid)
@@ -370,11 +386,12 @@ def verify_mutex_wakeup(out, secs):
         chain = ["holder_loop", "hold_" + k, "holder_unlock_" + k]
 
         def valid(fr, chain=chain, other=other):
-            if fr[0].name != "mx-waiter" or len(fr) < 2 or fr[1].name != "mx-holder":
-                return False, "root is %s;%s, want mx-waiter;mx-holder" % (fr[0].name, fr[1].name if len(fr) > 1 else "-")
+            want = ["mutex_demo", "mx-waiter", "mutex_demo", "mx-holder"]
+            if not root_ok(fr, want):
+                return False, "root is %s, want %s" % (head(fr, 4), ";".join(want))
             if any(f.name.endswith("_" + other) and f.name.startswith("hold") for f in fr):
                 return False, "frames of path %s mixed in" % other
-            return segment_ok(fr[2:], chain, FUTEX_WAKE, ("try_to_wake_up",), libc_tail=True)
+            return segment_ok(fr[4:], chain, FUTEX_WAKE, ("try_to_wake_up",), libc_tail=True)
 
         t, g, bad = integrity(samples, chain[-1], valid)
         weights[k] = g
@@ -393,18 +410,18 @@ def verify_mutex_offwake(out, secs):
     weights = {"a": 0, "b": 0}
 
     def valid(fr):
-        if fr[0].name != "mx-waiter":
-            return False, "root is %s" % fr[0].name
+        if not root_ok(fr, ["mutex_demo", "mx-waiter"]):
+            return False, "root is %s" % head(fr, 2)
         sep = next((i for i, f in enumerate(fr) if f.name == "--"), -1)
         if sep < 0:
             return False, "no separator"
-        ok, why = segment_ok(fr[1:sep], ["waiter_loop", "waiter_lock"], FUTEX_WAIT, ("__schedule", "schedule"), libc_tail=True)
+        ok, why = segment_ok(fr[2:sep], ["waiter_loop", "waiter_lock"], FUTEX_WAIT, ("__schedule", "schedule"), libc_tail=True)
         if not ok:
             return False, "blocked side: " + why
         waker = fr[sep + 1:]
-        if not waker or waker[-1].name != "mx-holder" or not all(f.waker for f in waker):
-            return False, "waker side is %s, want mx-holder" % (waker[-1].name if waker else "-")
-        side = list(reversed(waker[:-1]))
+        if not all(f.waker for f in waker) or not waker_tail_ok(waker, ["mutex_demo", "mx-holder"]):
+            return False, "waker root is %s, want mutex_demo;mx-holder" % ";".join(f.name for f in reversed(waker[-2:]))
+        side = list(reversed(waker[:-2]))
         k = "a" if any(f.name == "holder_unlock_a" for f in side) else "b"
         ok, why = segment_ok(side, ["holder_loop", "hold_" + k, "holder_unlock_" + k], FUTEX_WAKE, ("try_to_wake_up",), libc_tail=True)
         return ok, ("waker side: " + why) if not ok else ""
@@ -454,12 +471,27 @@ def verify_leaf(out, secs):
               % (name, g, t, " -> ".join(chain), "" if bad is None else " (first bad: %s)" % bad))
 
 
+def verify_comm_modes(out, secs):
+    print("[--comm] wakepair_demo wakeup graph recorded with each --comm mode")
+    expect = {
+        "wakepair-wakeup": ("both", ["wakepair_demo", "pr-reader", "wakepair_demo", "pr-waker-a"]),
+        "wakepair-wakeup-thread": ("thread", ["pr-reader", "pr-waker-a"]),
+        "wakepair-wakeup-process": ("process", ["wakepair_demo", "wakepair_demo"]),
+    }
+    for name, (mode, want) in expect.items():
+        samples = [s for s in load(os.path.join(out, name + ".folded")) if any(f.name == "waker_a_notify" for f in s[0])]
+        t = sum(v for _, v in samples)
+        g = sum(v for fr, v in samples if root_ok(fr, want) and len(fr) > len(want) and fr[len(want)].name not in ("pr-reader", "pr-waker-a", "wakepair_demo"))
+        check(t > 0 and g == t, "--comm %-7s: %.3fs/%.3fs of waker_a stacks start with exactly %s"
+              % (mode, g / 1e9, t / 1e9, ";".join(want)))
+
+
 def main():
     out, secs = sys.argv[1], int(sys.argv[2])
     for fn in (verify_oncpu, verify_offcpu, verify_wakeup, verify_offwake,
                verify_wakepair_wakeup, verify_wakepair_offwake,
                verify_pagefault_minor, verify_pagefault_major,
-               verify_mutex_wakeup, verify_mutex_offwake, verify_debuginfo, verify_leaf):
+               verify_mutex_wakeup, verify_mutex_offwake, verify_debuginfo, verify_leaf, verify_comm_modes):
         try:
             fn(out, secs)
         except FileNotFoundError as e:

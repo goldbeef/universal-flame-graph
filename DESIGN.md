@@ -119,7 +119,9 @@ struct stack_key {            // 一段「线程 + 栈」
     __u32 tgid, tid;
     __s32 user_stack_id;      // <0: 无用户栈
     __s32 kern_stack_id;      // <0: 无内核栈
-    char  comm[16];
+    char  comm[16];           // 线程名
+    char  pcomm[16];          // 进程名（group_leader->comm，在内核里读，短命进程也拿得到）
+    __u64 user_lr;            // 用户态 LR，补回无帧记录叶子的调用者（§2.5）
 };
 ```
 
@@ -127,7 +129,7 @@ struct stack_key {            // 一段「线程 + 栈」
 |---|---|---|
 | oncpu / pagefault | `stack_key` | 命中次数 |
 | offcpu | `stack_key`（阻塞线程） | 阻塞纳秒 |
-| wakeup | `{stack_key waker; char target_comm[16]}` | 被唤醒者的阻塞纳秒 |
+| wakeup | `{stack_key waker; char target_comm[16]; char target_pcomm[16]}` | 被唤醒者的阻塞纳秒 |
 | offwake | `{stack_key target; stack_key waker}` | 阻塞纳秒 |
 
 Go 侧用布局相同的 struct 直接解码，不依赖 bpf2go 生成的类型名，这样四个程序可以共用一套读取代码。
@@ -149,15 +151,25 @@ type Profile struct { Type string; Unit Unit; Samples []Sample; Meta map[string]
 每段栈展开成「根 → 叶」的顺序：
 
 ```
-[comm] ; user[n-1] … user[0] ; kern[m-1] … kern[0]
+[进程名] ; [线程名] ; user[n-1] … user[0] ; kern[m-1] … kern[0]
 ```
+
+根部的进程/线程帧由 `--comm` 决定：
+
+| `--comm` | 根部 | 用途 |
+|---|---|---|
+| `both`（默认） | 进程名 → 线程名；两者相同（单线程程序、主线程）时只保留进程名 | 先按进程看占比，展开后看线程分工 |
+| `process` | 只有进程名 | 全系统概览 |
+| `thread` | 只有线程名 | 与 BCC / perf 的 folded 输出一致，便于对照 |
+
+多线程程序只用线程名时会在根部散成几十块（Java 的 `GC Thread#0..7`、`C2 CompilerThre` 等），看不出整个进程的占比；只用进程名又看不到线程分工。默认的两层结构兼顾两者，且不影响单线程程序。注意：「进程名」是线程组 leader 的 comm，主线程若用 `pthread_setname_np` 改了名，进程名也随之改变。带编号的线程名（`GC Thread#0..7`）暂不合并，以免误合并本应区分的线程。
 
 内核返回的 IP 数组以叶子为首，所以要反转。用户栈在前、内核栈在后，因为调用方向是 syscall 从用户态进入内核。
 
 | 类型 | 一条样本的帧序列 |
 |---|---|
 | oncpu / offcpu / pagefault | `seg(self)` |
-| wakeup | `target_comm` → `seg(waker)` |
+| wakeup | 被唤醒者的进程/线程帧 → `seg(waker)` |
 | offwake | `seg(target)` → `--` → `reverse(seg(waker))` |
 
 offwake 采用 Brendan Gregg offwaketime 的经典布局：唤醒者的栈倒着叠在阻塞栈上方，两段的叶子在 `--` 处相接。下半部分回答「在等什么」，上半部分回答「是谁、从哪条路径解除了等待」。
@@ -211,7 +223,7 @@ offwake 采用 Brendan Gregg offwaketime 的经典布局：唤醒者的栈倒着
 | 为何用 sched_waking | 它在 `try_to_wake_up` 入口、唤醒者上下文中触发。`sched_wakeup` 在远程唤醒（ttwu_queue）时可能运行在目标 CPU 上，此时 current 不再是真正的唤醒者 |
 | key / value | `{waker stack_key, target_comm}` → wakee 的阻塞纳秒 |
 | 过滤语义 | `-p/-t/--state` 作用于 **wakee**；唤醒者不过滤，它可能是中断上下文里被打断的任意任务 |
-| 帧序列 | `target_comm` → waker comm → waker 栈 |
+| 帧序列 | 被唤醒者的进程/线程帧 → 唤醒者的进程/线程帧 → 唤醒者栈 |
 | 配色 | `wakeup`：青色系 |
 
 ### 4.4 Off-Wake
@@ -270,8 +282,8 @@ SVG 可交互：点击方块放大该层，点 `all` 复原；`Ctrl-F` 或右上
 |---|---|---|
 | `oncpu.svg` | `oncpu_demo` | `path_a` / `path_b` 两座塔，宽度约 2:1；每座塔自下而上为 `oncpu_demo → _start → __libc_start_main → main → path_x_outer → path_x_middle → path_x_leaf` |
 | `offcpu.svg` | `offcpu_demo` | 两条睡眠路径，宽度约 2:1；用户帧 `sleep_x_inner` 之上接内核路径 `__arm64_sys_nanosleep → hrtimer_nanosleep → do_nanosleep → schedule` |
-| `wakeup.svg`<br>`wakepair-wakeup.svg` | `wake_demo`<br>`wakepair_demo` | 底部是被唤醒线程（`ufg-reader` / `pr-reader`），其上是唤醒者的 comm 和栈：`writer_notify → … → pipe_write → … → try_to_wake_up`；wakepair 中 `pr-waker-a` 与 `pr-waker-b` 两座塔约 2:1，互不混杂 |
-| `offwake.svg`<br>`wakepair-offwake.svg` | `wake_demo`<br>`wakepair_demo` | 下半截蓝色是阻塞侧（`reader_x_wait → … → pipe_read → schedule`），中间灰色 `--` 为分隔，上半截青色是倒置的唤醒侧（`try_to_wake_up` 在下，唤醒者 comm 在塔顶）；`reader_a_wait` 上方只有 `pr-waker-a`，`reader_b_wait` 上方只有 `pr-waker-b` |
+| `wakeup.svg`<br>`wakepair-wakeup.svg` | `wake_demo`<br>`wakepair_demo` | 底部是被唤醒者的进程名和线程名（`wake_demo;ufg-reader`），其上是唤醒者的进程名、线程名和栈：`writer_notify → … → pipe_write → … → try_to_wake_up`；wakepair 中 `pr-waker-a` 与 `pr-waker-b` 两座塔约 2:1，互不混杂 |
+| `offwake.svg`<br>`wakepair-offwake.svg` | `wake_demo`<br>`wakepair_demo` | 下半截蓝色是阻塞侧（`reader_x_wait → … → pipe_read → schedule`），中间灰色 `--` 为分隔，上半截青色是倒置的唤醒侧（`try_to_wake_up` 在下，唤醒者的线程名、进程名在塔顶）；`reader_a_wait` 上方只有 `pr-waker-a`，`reader_b_wait` 上方只有 `pr-waker-b` |
 | `pagefault-minor.svg` | `pagefault_demo` | 缺页落在 `minor_a_touch` / `minor_b_touch`，宽度 2:1 |
 | `pagefault-major.svg` | `pagefault_demo` | 只有一座塔 `main → major_outer → major_read`，匿名内存路径不出现 |
 | `mutex-wakeup.svg`<br>`mutex-offwake.svg` | `mutex_demo` | 唤醒者是 `holder_unlock_a/b` 里的 `pthread_mutex_unlock → futex_wake`，约 2:1；offwake 阻塞侧为 `waiter_lock → pthread_mutex_lock → futex_wait → schedule`。libc 内部函数显示为 `[libc.so.6]`，装上 `libc6-dbg` 后显示真实函数名 |
@@ -380,6 +392,7 @@ ufg render -i in.folded --type offcpu -o out.svg   # 离线渲染（跨平台）
   -d, --duration 10s   采集时长（Ctrl-C 可提前结束）
   -o, --output FILE    按扩展名推断格式（.svg/.html/.folded），或用 --format 指定
   --user-only / --kernel-only / --include-idle
+  --comm both|process|thread   栈根部用进程名、线程名或两者（默认 both，见 §3.3）
   --debug-dir /usr/lib/debug   调试文件根目录，逗号分隔（build-id 与 .gnu_debuglink 查找）
   --title, --width 1200, --min-width 0.1, --inverted
 
@@ -719,7 +732,7 @@ universal-flame-graph/
 
 1. **wakeup 图的方向**：目前是 `target → waker 栈（根 → 叶）`。是否改成像 Brendan 原版那样倒置（icicle）显示？
 2. **oncpu 的值是否换算成时间**：样本数 × (1/freq) 得到的 CPU 时间更直观，但不同 freq 之间不能直接比较。
-3. **线程名还是进程名**：`comm` 是线程名，多线程程序会分散成很多根节点。是否默认合并成进程名，再提供 `--per-thread`？
+3. ~~**线程名还是进程名**~~：已定（2026-12-07）。默认「进程名 → 线程名」两层，相同时省略线程层；`--comm process|thread|both`，见 §3.3。
 4. **offwake 在无唤醒者时**：是否保留 `--` 分隔帧，让被抢占的那部分在图中可见？当前设计是保留。
 5. **ProbeSpec 格式**：用 YAML 便于手写；还是同时支持一行式写法（类似 bpftrace，例如 `ufg record 'uprobe:libc:malloc' --value arg1`），方便临时使用？
 6. **大模型是否允许探针组合**：例如一次规划同时挂入口探针和「中间关键点」探针，生成多根火焰图。这样能力更强，但校验和开销预估更复杂。

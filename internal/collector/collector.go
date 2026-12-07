@@ -42,6 +42,8 @@ type Options struct {
 	StateMask uint32        // offcpu 等：StateR|StateS|StateD 的组合
 	MinBlock  time.Duration // offcpu 等：短于此的阻塞不计
 	MaxBlock  time.Duration // offcpu 等：长于此的阻塞不计，0 表示不限
+
+	Comm string // 栈根部的名字：CommBoth | CommProcess | CommThread，见 commFrames
 }
 
 // DefaultOptions 返回默认参数。
@@ -55,6 +57,7 @@ func DefaultOptions() Options {
 		Period:       1,
 		StateMask:    StateAll,
 		MinBlock:     time.Microsecond,
+		Comm:         CommBoth,
 	}
 }
 

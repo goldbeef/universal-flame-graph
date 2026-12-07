@@ -26,7 +26,8 @@ struct stack_key {
 	__u32 tid;
 	__s32 user_stack_id;	/* <0 表示无用户栈 */
 	__s32 kern_stack_id;	/* <0 表示无内核栈 */
-	char comm[TASK_COMM_LEN];
+	char comm[TASK_COMM_LEN];	/* 线程名 */
+	char pcomm[TASK_COMM_LEN];	/* 进程名：线程组 leader 的 comm */
 	__u64 user_lr;		/* 用户态链接寄存器（arm64 x30）；0 表示未取得。见 current_user_lr */
 };
 
@@ -115,6 +116,9 @@ static __always_inline void fill_current_key(void *ctx, struct stack_key *key)
 	key->tgid = id >> 32;
 	key->tid = (__u32)id;
 	bpf_get_current_comm(&key->comm, sizeof(key->comm));
+	/* 在内核里读进程名，而不是事后读 /proc/<pid>/comm：短命进程届时可能已经退出。 */
+	struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+	BPF_CORE_READ_STR_INTO(&key->pcomm, task, group_leader, comm);
 
 	key->user_stack_id = -1;
 	if (user_stacks) {

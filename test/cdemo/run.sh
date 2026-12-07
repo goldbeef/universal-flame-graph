@@ -46,6 +46,8 @@ record wake_demo      wakeup    wakeup
 record wake_demo      offwake   offwake
 record wakepair_demo  wakeup    wakepair-wakeup
 record wakepair_demo  offwake   wakepair-offwake
+record wakepair_demo  wakeup    wakepair-wakeup-thread  --comm thread
+record wakepair_demo  wakeup    wakepair-wakeup-process --comm process
 record pagefault_demo pagefault pagefault-minor --fault minor
 record pagefault_demo pagefault pagefault-major --fault major
 record mutex_demo     wakeup    mutex-wakeup

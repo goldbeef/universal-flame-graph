@@ -113,3 +113,39 @@ func TestInsertLeafCaller(t *testing.T) {
 		}
 	}
 }
+
+func TestCommFrames(t *testing.T) {
+	names := func(fs []profile.Frame) []string {
+		var out []string
+		for _, f := range fs {
+			if f.Kind != profile.KindProcess {
+				t.Errorf("frame %q has kind %d, want KindProcess", f.Name, f.Kind)
+			}
+			out = append(out, f.Name)
+		}
+		return out
+	}
+	cases := []struct {
+		mode, pcomm, comm string
+		want              []string
+	}{
+		{CommBoth, "java", "GC Thread#0", []string{"java", "GC Thread#0"}},
+		{CommBoth, "redis-server", "redis-server", []string{"redis-server"}}, // 单线程：不重复
+		{CommBoth, "", "kworker/0:1", []string{"kworker/0:1"}},               // 进程名缺失时退化为线程名
+		{CommProcess, "java", "GC Thread#0", []string{"java"}},
+		{CommThread, "java", "GC Thread#0", []string{"GC Thread#0"}},
+	}
+	for _, c := range cases {
+		if got := names(commFrames(c.mode, c.pcomm, c.comm)); !slices.Equal(got, c.want) {
+			t.Errorf("commFrames(%s, %q, %q) = %q, want %q", c.mode, c.pcomm, c.comm, got, c.want)
+		}
+	}
+	for _, m := range CommModes {
+		if ValidComm(m) != nil {
+			t.Errorf("ValidComm(%q) failed", m)
+		}
+	}
+	if ValidComm("pid") == nil {
+		t.Error(`ValidComm("pid") succeeded`)
+	}
+}

@@ -1,6 +1,8 @@
 package collector
 
 import (
+	"fmt"
+	"slices"
 	"strings"
 
 	"ufg/internal/profile"
@@ -76,4 +78,42 @@ func insertLeafCaller(user []uint64, lr uint64, resolve func(uint64) profile.Fra
 	out := make([]uint64, 0, len(user)+1)
 	out = append(out, user[0], lr)
 	return append(out, user[1:]...)
+}
+
+// 栈根部的名字（--comm）。
+const (
+	CommBoth    = "both"    // 进程名 → 线程名；两者相同时只保留进程名
+	CommProcess = "process" // 只用进程名（线程组 leader 的 comm）
+	CommThread  = "thread"  // 只用线程名（与 BCC / perf 的 folded 输出一致）
+)
+
+// CommModes 是 --comm 的可选值。
+var CommModes = []string{CommBoth, CommProcess, CommThread}
+
+// ValidComm 检查 --comm 的取值。
+func ValidComm(mode string) error {
+	if slices.Contains(CommModes, mode) {
+		return nil
+	}
+	return fmt.Errorf("invalid --comm %q (want %s)", mode, strings.Join(CommModes, "|"))
+}
+
+// commFrames 生成栈根部的进程/线程帧。pcomm 为进程名，comm 为线程名；
+// pcomm 为空（读取失败）时退化为线程名。
+//
+// 默认（both）先按进程合并，展开后再按线程区分：多线程程序不会在根部散成几十块，
+// 线程分工（IO 线程、工作线程）也依然可见；单线程程序线程名等于进程名，不会多出一层。
+func commFrames(mode, pcomm, comm string) []profile.Frame {
+	if pcomm == "" {
+		pcomm = comm
+	}
+	proc := profile.Frame{Name: pcomm, Kind: profile.KindProcess}
+	thread := profile.Frame{Name: comm, Kind: profile.KindProcess}
+	switch {
+	case mode == CommThread:
+		return []profile.Frame{thread}
+	case mode == CommProcess || comm == pcomm:
+		return []profile.Frame{proc}
+	}
+	return []profile.Frame{proc, thread}
 }

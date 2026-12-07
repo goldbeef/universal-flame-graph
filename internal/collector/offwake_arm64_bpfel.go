@@ -26,6 +26,7 @@ type offwakeStackKey struct {
 	UserStackId int32
 	KernStackId int32
 	Comm        [16]int8
+	Pcomm       [16]int8
 	UserLr      uint64
 }
 

@@ -22,9 +22,11 @@ type wakeupWakeupKey struct {
 		UserStackId int32
 		KernStackId int32
 		Comm        [16]int8
+		Pcomm       [16]int8
 		UserLr      uint64
 	}
-	TargetComm [16]int8
+	TargetComm  [16]int8
+	TargetPcomm [16]int8
 }
 
 // Names of all BPF objects in the ELF.

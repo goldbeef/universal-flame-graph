@@ -17,8 +17,9 @@ type wakeUp struct {
 
 // wakeupKey 与 bpf/wakeup.bpf.c 中的 struct wakeup_key 布局一致。
 type wakeupKey struct {
-	Waker      stackKey
-	TargetComm [16]byte
+	Waker       stackKey
+	TargetComm  [16]byte // 被唤醒线程的线程名
+	TargetPComm [16]byte // 被唤醒线程的进程名
 }
 
 func (c *wakeUp) Start(opts Options) error {
@@ -67,7 +68,7 @@ func (c *wakeUp) Collect(sym symbolize.Symbolizer) (*profile.Profile, error) {
 	)
 	it := m.Iterate()
 	for it.Next(&k, &v) {
-		stack := []profile.Frame{{Name: cString(k.TargetComm[:]), Kind: profile.KindProcess}}
+		stack := commFrames(c.s.comm, cString(k.TargetPComm[:]), cString(k.TargetComm[:]))
 		stack = append(stack, c.s.frames(sym, &k.Waker)...)
 		samples = append(samples, profile.Sample{Stack: stack, Value: v})
 	}

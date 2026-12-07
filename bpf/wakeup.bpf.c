@@ -13,10 +13,11 @@
  */
 #include "common.h"
 
-/* 与 internal/collector/types_linux.go 中的 wakeupKey 保持相同布局。 */
+/* 与 internal/collector/wakeup_linux.go 中的 wakeupKey 保持相同布局。 */
 struct wakeup_key {
 	struct stack_key waker;
-	char target_comm[TASK_COMM_LEN];
+	char target_comm[TASK_COMM_LEN];	/* 被唤醒线程的线程名 */
+	char target_pcomm[TASK_COMM_LEN];	/* 被唤醒线程的进程名 */
 };
 
 struct {
@@ -71,6 +72,7 @@ int BPF_PROG(sched_waking, struct task_struct *p)
 	/* 唤醒者可能是中断/软中断上下文里被打断的任意任务（含 idle），不做 task 过滤。 */
 	fill_current_key(ctx, &key.waker);
 	bpf_probe_read_kernel_str(&key.target_comm, sizeof(key.target_comm), p->comm);
+	BPF_CORE_READ_STR_INTO(&key.target_pcomm, p, group_leader, comm);
 	add_value(&counts, &key, delta);
 	return 0;
 }

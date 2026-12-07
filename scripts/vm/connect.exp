@@ -3,15 +3,26 @@
 #
 # 用法: connect.exp <login 文件> <control socket> <known_hosts 文件>
 #
-# login 文件中按 `set <名字> "<值>"` 的形式提供 user、host、port、ssh_password。
+# login 文件中按 `set <名字> "<值>"` 的形式提供 user、host、port、ssh_password，
+# 或用简单写法 `ssh USER@HOST [-p PORT]` 与 `pass: <密码>`（见 vm.sh）。
 # 密码只在本进程内存中使用：通过 expect 应答提示符输入，不出现在任何命令行参数里。
 set src   [lindex $argv 0]
 set sock  [lindex $argv 1]
 set known [lindex $argv 2]
 set fh [open $src r]; set text [read $fh]; close $fh
 set ssh_password ""
-foreach v {user host port ssh_password} {
-    regexp "set $v \"(\[^\"\]*)\"" $text -> $v
+set port 22
+if {[regexp {(?n)^set user } $text]} {
+    foreach v {user host port ssh_password} {
+        regexp "set $v \"(\[^\"\]*)\"" $text -> $v
+    }
+} else {
+    # 简单写法：ssh USER@HOST [-p PORT] 与 pass: <密码>
+    if {![regexp {(?n)^\s*ssh\s+(?:.*\s)?([^\s@]+)@([^\s@]+)} $text -> user host]} {
+        puts stderr "vm: $src: want `ssh USER@HOST` or `set user ...`"; exit 1
+    }
+    regexp {(?n)^\s*ssh\s.*-p\s*([0-9]+)} $text -> port
+    regexp {(?ni)^\s*pass(?:word)?\s*[:=]\s*([^\n]*[^\s])} $text -> ssh_password
 }
 set timeout 30
 spawn ssh -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=$known -o LogLevel=ERROR \

@@ -26,7 +26,7 @@
 |---|---|
 | 内核 | Linux 5.5+，开启 BTF（存在 `/sys/kernel/btf/vmlinux`）；推荐 5.8+。5.15+ 时还能补回无帧记录叶子函数的调用者 |
 | 权限 | root，或 `CAP_BPF` + `CAP_PERFMON`（5.8+） |
-| 架构 | arm64 已完整验证（Ubuntu 22.04，内核 6.8）；amd64 可以构建，CI 已配置在 x86_64 上做同样的验证，但**尚未实际运行** |
+| 架构 | arm64（Ubuntu 22.04，内核 6.8）与 amd64（Ubuntu 24.04，内核 7.0）都已完整验证 |
 | 构建 | Go 1.27+。BPF 程序已预编译入库，普通构建不需要 clang |
 
 `ufg render` 不依赖 eBPF，可以在 macOS 等任意平台上渲染 folded 文件。
@@ -123,7 +123,7 @@ sudo ufg plan --run "数据库刷盘慢" -p 1234 -d 30s -o fsync.svg   # 直接�
 
 ```bash
 sudo ufg record 'uprobe:libc:malloc' --value arg1 --unit bytes -p 1234 -o malloc.svg   # 谁在申请内存，按字节数
-sudo ufg record kprobe:vfs_fsync_range --value latency --min 1ms -o fsync.svg            # 哪条路径的 fsync 慢
+sudo ufg record kprobe:vfs_read --value latency --min 1ms -o read.svg                    # 哪条路径的 read 慢
 sudo ufg record tracepoint:tcp:tcp_retransmit_skb -o retrans.svg                         # 谁在触发 TCP 重传
 sudo ufg record tracepoint:syscalls:sys_enter_write --value field:count -p 1234 -o w.svg # 按写入字节数
 sudo ufg record perf:sw:context-switches -p 1234 -o cs.svg                               # 谁在频繁切换上下文
@@ -212,7 +212,9 @@ eBPF 沿帧指针回溯用户栈，栈的质量取决于被观测的程序：
 已知限制：
 - 没有帧指针的程序，用户栈只有一两层（`.eh_frame` 展开在路线图中）。
 - 活不到 200ms 的短命进程可能无法符号化，显示为 `[unknown]`；长期运行的服务不受影响。
-- 叶子函数没有帧记录时，arm64 上靠 LR 补回其调用者；amd64 上暂未处理，这一层会缺失。
+- 叶子函数没有帧记录时，靠返回地址补回其调用者（arm64 取 LR，amd64 取栈顶，且要求它前面紧挨一条 call 指令）；不满足条件时这一层会缺失。
+- 较新的内核（实测 7.0）上，`syscalls:sys_enter_write` 这类带用户缓冲区的系统调用入口事件，BPF 只能看到一小部分；ufg 检查时会警告，改用 `sys_exit_*`、`raw_syscalls:sys_enter` 或 kprobe。
+- `kprobe:` 依赖内核内部函数，可能因内联而不触发（例如 7.0 上 fsync 不再经过 `vfs_fsync_range` 的入口）；跨内核版本时优先用 tracepoint。
 
 ## 开发
 
@@ -259,6 +261,8 @@ set port "<SSH 端口>"
 set ssh_password "<SSH 密码>"      # 可选，不设置时使用 SSH 密钥
 set sudo_password "<sudo 密码>"    # 可选，不设置时要求免密 sudo
 ```
+
+也可以用简单写法（`ssh USER@HOST [-p PORT]` 一行，加 `pass: <密码>` 一行；sudo 先试免密，不行时用同一个密码），例如在另一台 x86 机器上测试：`UFG_VM_LOGIN=x86.txt make vm-test`（`x86.txt` 同样不入库）。每个登录文件的连接状态分开存放。
 
 密码只在运行时读取：SSH 密码由 expect 应答提示符，sudo 密码经标准输入交给 `sudo -S`，都不出现在命令行参数中。首次连接时记录主机密钥（`bin/.vm/known_hosts`），之后密钥变化会拒绝连接。需要本机安装 `expect` 和 `rsync`；虚拟机需要 `python3`，on-cpu 与 pagefault 的对照还需要 `perf`（没有时跳过）。
 

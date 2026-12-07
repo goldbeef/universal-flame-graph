@@ -393,15 +393,12 @@ func runRecord(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if *duration > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, *duration)
-		defer cancel()
 		fmt.Fprintf(os.Stderr, "Recording %s for %s (Ctrl-C to stop early)...\n", typ, *duration)
 	} else {
 		fmt.Fprintf(os.Stderr, "Recording %s until Ctrl-C...\n", typ)
 	}
 
-	p, err := collector.Record(ctx, c, opts, sym, 200*time.Millisecond)
+	p, err := collector.Record(ctx, c, opts, sym, 200*time.Millisecond, *duration)
 	if err != nil {
 		return err
 	}

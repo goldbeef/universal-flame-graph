@@ -130,9 +130,11 @@ type Prefetcher interface {
 	Prefetch(tgid uint32)
 }
 
-// Record 驱动一次完整采集：启动、等待 ctx 结束（超时或信号）、停止、读取。
+// Record 驱动一次完整采集：启动、采集 d 时长（d 为 0 时直到 ctx 结束）、停止、读取。
+// d 从探针挂好之后才开始计时：加载 BPF 可能要几百毫秒到一秒多（小内存机器上更久），
+// 不能把它算进用户要求的时长里。ctx 结束（如 Ctrl-C）时提前停止。
 // 采集期间每隔 poll 把新出现的进程交给符号化器预取，减少短命进程无法符号化的情况。
-func Record(ctx context.Context, c Collector, opts Options, sym symbolize.Symbolizer, poll time.Duration) (*profile.Profile, error) {
+func Record(ctx context.Context, c Collector, opts Options, sym symbolize.Symbolizer, poll, d time.Duration) (*profile.Profile, error) {
 	if err := c.Start(opts); err != nil {
 		c.Close()
 		return nil, err
@@ -163,10 +165,18 @@ func Record(ctx context.Context, c Collector, opts Options, sym symbolize.Symbol
 	}
 	tick := time.NewTicker(poll)
 	defer tick.Stop()
+	var timeout <-chan time.Time
+	if d > 0 {
+		timer := time.NewTimer(d)
+		defer timer.Stop()
+		timeout = timer.C
+	}
 wait:
 	for {
 		select {
 		case <-ctx.Done():
+			break wait
+		case <-timeout:
 			break wait
 		case <-tick.C:
 			prefetch()

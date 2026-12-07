@@ -4,7 +4,7 @@
  *   main → spin_outer  → spin_mid  → naked_spin       在用户态自旋（on-cpu）
  *   main → sleep_outer → sleep_mid → naked_nanosleep  直接发起 nanosleep（off-cpu）
  *
- * naked_* 是 naked 函数：没有序言，不建立帧记录，返回地址只在 LR（x30）中。
+ * naked_* 是 naked 函数：没有序言，不建立帧记录，返回地址只在 LR（arm64 x30）或栈顶 [sp]（x86_64）中。
  * 仅靠帧指针回溯时会得到 main → *_outer → naked_*，中间的 *_mid 丢失；
  * ufg 记录 LR 后应还原出完整的 main → *_outer → *_mid → naked_*。
  * 两段交替运行，各占约一半时间。

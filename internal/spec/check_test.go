@@ -26,6 +26,7 @@ ffff800080400000 t mod_fn	[ext4]
 	write(t, filepath.Join(tracing, "events/block/block_rq_issue/format"), blockRqIssueFormat)
 	write(t, filepath.Join(tracing, "events/syscalls/sys_exit_read/format"), sysExitReadFormat)
 	write(t, filepath.Join(tracing, "events/block/block_rq_complete/format"), blockRqCompleteFormat)
+	write(t, filepath.Join(tracing, "events/syscalls/sys_enter_write/format"), sysEnterWrite70Format)
 	old := DebugFS
 	DebugFS = debug
 	t.Cleanup(func() { DebugFS = old })
@@ -73,6 +74,9 @@ func TestCheck(t *testing.T) {
 		{"probes: [{entry: 'tracepoint:block:block_rq_issue', exit: 'tracepoint:block:block_rq_complete', match: [dev, sector]}]\nvalue: {mode: latency}\n", nil},
 		{"probes: [{entry: 'tracepoint:block:block_rq_issue', exit: 'tracepoint:block:block_rq_complete', match: [dev, bytes]}]\nvalue: {mode: latency}\n", []string{"block_rq_complete", "match:", "bytes"}},
 		{"probes: [{entry: 'tracepoint:block:block_rq_issue', exit: 'tracepoint:block:block_rq_complete', match: rwbs}]\nvalue: {mode: latency}\n", []string{"block_rq_issue", "not an integer", "block_rq_complete", "not an integer"}},
+		// 带 __data_loc 的系统调用入口事件：警告会漏事件，给出替代。
+		{"probes: [{entry: 'tracepoint:syscalls:sys_enter_write'}]\n", []string{"warning:", "miss", "syscalls:sys_exit_write"}},
+		{"probes: [{entry: 'tracepoint:syscalls:sys_exit_read'}]\n", nil},
 		// 两个探针各自报告。
 		{"probes: [{name: a, entry: 'kprobe:nope1'}, {name: b, entry: 'kprobe:nope2'}]\n", []string{"probe a:", "probe b:"}},
 	}
@@ -120,7 +124,7 @@ func TestLists(t *testing.T) {
 		t.Errorf("kernel functions %v, %v", fns, err)
 	}
 	tps, err := env.Tracepoints()
-	if err != nil || strings.Join(tps, ",") != "block:block_rq_complete,block:block_rq_issue,syscalls:sys_exit_read" {
+	if err != nil || strings.Join(tps, ",") != "block:block_rq_complete,block:block_rq_issue,syscalls:sys_enter_write,syscalls:sys_exit_read" {
 		t.Errorf("tracepoints %v, %v", tps, err)
 	}
 	syms, stripped, err := UserFunctions("../symbolize/testdata/debuginfo/lib.so")

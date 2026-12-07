@@ -78,7 +78,7 @@ func runRecipe(t *testing.T, name string, set map[string]string, work func()) (*
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() { <-done; time.Sleep(100 * time.Millisecond); cancel() }()
 	go func() { time.Sleep(10 * time.Second); cancel() }()
-	p, err := collector.Record(ctx, c, opts, sym, 200*time.Millisecond)
+	p, err := collector.Record(ctx, c, opts, sym, 200*time.Millisecond, 0)
 	if err != nil {
 		t.Fatalf("recipe %s: %v", name, err)
 	}

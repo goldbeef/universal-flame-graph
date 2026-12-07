@@ -3,16 +3,21 @@ kind: Recipe
 name: fsync-latency
 summary: 哪条代码路径的 fsync 慢
 description: |
-  fsync / fdatasync / msync / sync_file_range 最终都经过 vfs_fsync_range。宽度是在其中
-  花掉的时间，栈在进入时抓取，所以能看到是谁、从哪里要求落盘。
+  fsync 与 fdatasync 系统调用从进入到返回的时间，两者分开显示。栈在进入时抓取，所以能看到是谁、
+  从哪里要求落盘。
+  用系统调用 tracepoint 而不是 kprobe:vfs_fsync_range：在较新的内核上（如 7.0）vfs_fsync 把
+  vfs_fsync_range 内联了，fsync 不再经过它的入口。msync、sync_file_range 不在统计之内。
 keywords: [fsync, fdatasync, 刷盘, 落盘, sync, 持久化, 写入慢, durability, flush, 磁盘]
 params:
   min: {type: duration, default: "0", help: 只统计不短于它的调用，例如 1ms}
 spec: |
   probes:
     - name: fsync
-      entry: kprobe:vfs_fsync_range
-      exit:  kretprobe:vfs_fsync_range
+      entry: tracepoint:syscalls:sys_enter_fsync
+      exit:  tracepoint:syscalls:sys_exit_fsync
+    - name: fdatasync
+      entry: tracepoint:syscalls:sys_enter_fdatasync
+      exit:  tracepoint:syscalls:sys_exit_fdatasync
   value: {mode: latency}
   filter: {min: {{ .min }}}
   stack: user+kernel

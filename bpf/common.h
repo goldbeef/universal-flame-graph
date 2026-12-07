@@ -89,8 +89,52 @@ static __always_inline bool task_allowed(__u32 tgid, __u32 tid)
  *
  * task_pt_regs 保存的是任务最近一次从用户态进入内核时的寄存器：对系统调用、缺页、
  * 用户态被时钟中断打断都适用。bpf_task_pt_regs 需要 5.15+，旧内核上返回 0（不补帧）。
- * x86 的返回地址在栈顶而非寄存器中，暂不支持。
+ *
+ * x86_64 没有链接寄存器，叶子还没建立帧记录（或根本不建立）时，返回地址在栈顶 [sp]。
+ * 但函数中间的 [sp] 多半是局部变量或保存的寄存器，所以只有当它前面紧挨着一条 call 指令
+ * 时才当作候选返回地址（x86_after_call）；用户态的 insertLeafCaller 再做同样的校验。
  */
+#if defined(__TARGET_ARCH_x86)
+#define X86_PT_REGS_SP	(19 * 8)	/* struct pt_regs 中 sp 的偏移（arch/x86/include/asm/ptrace.h） */
+
+/*
+ * b 是地址 ret 之前的 8 个字节（b[7] 紧挨 ret）。判断 ret 前面是否恰好是一条 call 指令：
+ * E8 rel32（5 字节），或 FF /2 的间接调用（2–7 字节，含 SIB、disp8/disp32、RIP 相对寻址）。
+ */
+static __always_inline bool x86_after_call(const __u8 *b)
+{
+	if (b[3] == 0xE8)
+		return true;
+#pragma unroll
+	for (int k = 2; k <= 7; k++) {
+		__u8 modrm, mod, rm;
+		int len = 2;
+
+		if (b[8 - k] != 0xFF)
+			continue;
+		modrm = b[9 - k];
+		if (((modrm >> 3) & 7) != 2)	/* reg 字段为 2：call */
+			continue;
+		mod = modrm >> 6;
+		rm = modrm & 7;
+		if (mod != 3 && rm == 4) {	/* 带 SIB 字节 */
+			if (k < 3)
+				continue;
+			len++;
+			if (mod == 0 && (b[10 - k] & 7) == 5)
+				len += 4;
+		}
+		if (mod == 1)
+			len += 1;
+		else if (mod == 2 || (mod == 0 && rm == 5))
+			len += 4;
+		if (len == k)
+			return true;
+	}
+	return false;
+}
+#endif
+
 static __always_inline __u64 current_user_lr(void)
 {
 #if defined(__TARGET_ARCH_arm64)
@@ -102,6 +146,20 @@ static __always_inline __u64 current_user_lr(void)
 	if (!regs)
 		return 0;
 	return BPF_CORE_READ(regs, regs[30]);
+#elif defined(__TARGET_ARCH_x86)
+	if (!bpf_core_enum_value_exists(enum bpf_func_id, BPF_FUNC_task_pt_regs))
+		return 0;
+	unsigned long regs = (unsigned long)bpf_task_pt_regs(bpf_get_current_task_btf());
+	__u64 sp = 0, ret = 0;
+	__u8 b[8];
+
+	if (!regs || bpf_probe_read_kernel(&sp, sizeof(sp), (void *)(regs + X86_PT_REGS_SP)))
+		return 0;
+	if (!sp || bpf_probe_read_user(&ret, sizeof(ret), (void *)sp))
+		return 0;
+	if (ret < 8 || bpf_probe_read_user(b, sizeof(b), (void *)(ret - 8)))
+		return 0;
+	return x86_after_call(b) ? ret : 0;
 #else
 	return 0;
 #endif

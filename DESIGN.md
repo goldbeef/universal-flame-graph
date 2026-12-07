@@ -102,10 +102,10 @@
   - mutex 争用（`mutex_demo`，经过真实的 glibc `pthread_mutex_lock/unlock`）：wakeup 中 `mx-waiter ← mx-holder`，唤醒者栈 `hold_x → holder_unlock_x → (libc) → __arm64_sys_futex → futex_wake → wake_up_q → try_to_wake_up`，两个解锁点之比 1.98；offwake 阻塞侧 `waiter_lock → pthread_mutex_lock → (libc) → futex_wait → futex_wait_queue → schedule`，两侧栈 100% 完整；
   - 无帧记录叶子（`leaf_demo`，naked 函数）：on-cpu 与 off-cpu 都还原出 `main → *_outer → *_mid → naked_*`，修复前的版本缺少 `*_mid`；其余 demo 的叶子都有帧记录，校验其调用链没有出现重复帧；
   - 调试文件（`oncpu_demo_stripped`）：strip 后的 oncpu_demo，符号只在 `.debug/oncpu_demo_stripped.debug` 中，ufg 经 `.gnu_debuglink` 还原出 100% 完整的调用链；移走调试文件的对照组中样本全部只剩 `[oncpu_demo_stripped]`。
-- 以上均在 Ubuntu 22.04 / 内核 6.8 / arm64 上验证。
+- 以上均在 Ubuntu 22.04 / 内核 6.8 / arm64 上验证；x86_64 的验证见下方「x86_64」。
 - **已知限制**：短命进程在被预取前退出时无法符号化（v2 用 exec/exit 钩子解决）；进程频繁创建时栈表冲突较多，可用 `--stack-storage` 缓解。
 - **调试文件**：被 strip 的二进制按 build-id / `.gnu_debuglink` 查找调试文件并合并符号表（§5.3）。单元测试用 `internal/symbolize/testdata/debuginfo/` 中的样本覆盖全部查找位置及 CRC、build-id 不匹配时的拒绝；集成验证见下方 `oncpu_demo_stripped`。
-- **无帧记录的叶子函数（arm64）**：叶子函数没有建立帧记录时，调用者的返回地址只在 LR 中，仅靠帧指针回溯会丢掉叶子的直接调用者（例如 `__pthread_mutex_unlock_usercnt → __lll_lock_wake` 中的前者）。BPF 侧经 `bpf_task_pt_regs` 记下用户态 LR（`stack_key.user_lr`），用户态在「LR ≠ 栈中第二帧、LR 不在叶子函数内、LR 可解析」时补上这一帧（`insertLeafCaller`），因此不会像 perf 那样产生重复帧。需要 5.15+（更早的内核自动跳过）；x86 尚未支持。
+- **无帧记录的叶子函数（arm64）**：叶子函数没有建立帧记录时，调用者的返回地址只在 LR 中，仅靠帧指针回溯会丢掉叶子的直接调用者（例如 `__pthread_mutex_unlock_usercnt → __lll_lock_wake` 中的前者）。BPF 侧经 `bpf_task_pt_regs` 记下用户态 LR（`stack_key.user_lr`），用户态在「LR ≠ 栈中第二帧、LR 不在叶子函数内、LR 可解析」时补上这一帧（`insertLeafCaller`），因此不会像 perf 那样产生重复帧。需要 5.15+（更早的内核自动跳过）。x86_64 没有链接寄存器，返回地址在栈顶：BPF 读出用户态 `[sp]`，只有当它前面紧挨一条 call 指令（`E8 rel32`，或 `FF /2` 的各种间接调用）时才作为候选，再交给同一个 `insertLeafCaller`。函数中间的 `[sp]` 多半是局部变量或保存的寄存器，call 指令的检查把它们挡在外面。
 - **M4 已完成**（交互式 HTML 与进程退出前快照移入路线图，见 §11）：
   - 已完成：C++ / Rust 符号还原（`--demangle short|full|none`）；JIT 符号（`/tmp/perf-<pid>.map`）。C demo 验证：`cpp_demo` 默认得到 `main → ufg::Engine::run_a → ufg::Worker<2>::spin`，`--demangle full` 得到带参数的 `ufg::Engine::run_a(long)`，均无残留的 mangled 名字；`jit_demo` 在匿名映射中生成两段相同的代码，按 perf map 区分为 `jit_spin_a` / `jit_spin_b`（比例约 2:1），JIT 帧标为 `_[j]`，其调用者 `jit_call` 由 LR 补回。
 - **M5 已完成**：自定义探针（§9）。`internal/spec`（ProbeSpec 的 YAML 与一行式解析、静态校验、运行环境检查、开销估算）、`bpf/probe.bpf.c`（kprobe/kretprobe、uprobe/uretprobe、tracepoint；count / latency / arg / retval / field）、`ufg record -f spec.yaml` 与 `ufg record <探针点> --value …`、`ufg probe ls kernel|tracepoint|user`。验证：
@@ -118,6 +118,13 @@
   - 配方（`internal/recipe`）：15 个配方全部能用默认参数代入并通过校验；字符串参数不能借引号、换行、花括号改动 spec；规划器的 27 条「描述 → 配方」用例全部命中（含应当给出多个候选、应当不命中的描述）。集成测试（`recipe_linux_test.go`）在已知负载上核对数值：syscall-latency（10 × 20ms nanosleep，209–216ms）、futex-wait（10 × 20ms 超时等待，214ms）、context-switches（50 次睡眠，精确 50）、mmap-growth（20 × 3MB，精确 62914560 字节）、page-faults（5000，every 10 时仍为 5000）、cpu（116 个样本）；fsync-latency、block-io-latency 只核对「非零且不超过运行时间」与 `min` 过滤；cache-misses 在没有硬件计数器的虚拟机里给出明确的错误。C demo 中 `--recipe malloc-bytes` 代替一行式的 `--value arg1`，比例仍精确为 4 : 1。
   - tcp-retransmit：在虚拟机的 `lo` 上临时加 `tc qdisc … netem loss 5%`，用 Python 在回环上做 4 秒 TCP 传输，全系统按配方采集，计数与同一时段 `/proc/net/snmp` 的 RetransSegs 增量完全相同（两次分别为 131 / 131、320 / 320）；第二次中 308 次的内核栈经过 `tcp_ack`（快速重传 / RACK），12 次经过 `tcp_retransmit_timer`（超时重传）。约一半事件发生在软中断里，当前任务是 swapper，与配方说明一致。测完删除 netem。这个测试会改动网络配置，没有放进自动化测试。
   - direct-reclaim：不制造整机内存压力（可能触发 OOM、杀掉 sshd），而是在临时 cgroup（`memory.max=64M`）里用 dd 写 256MB 缓冲文件，压力只落在这个 cgroup 上。回收停顿（22.4ms）全部记在 `memcg` 探针、`dd → write → ext4_buffered_write_iter → generic_perform_write → …` 下，整机直接回收为 0；用一行式 count 数 `mm_vmscan_memcg_reclaim_begin` 得到 1806 次，与该 cgroup `memory.events` 的 `max` 计数（1806）完全相同。测完删除 cgroup 与文件。整机直接回收（`direct` 探针）没有实测。
+- **x86_64**：在 AWS 上的 Ubuntu 24.04（内核 7.0，2 核、412MB 内存）上跑完整的 `make vm-test`（`UFG_VM_LOGIN=x86.txt`），Go 集成测试（collector、symbolize、recipe）与 C demo 栈校验全部通过；修复后在 arm64 VM 上重跑同样全部通过。第一次运行暴露的问题与处理：
+  - **`-d` 把加载时间算进了采集时长**：这台机器加载 BPF 约 0.7 秒，`-d 3s` 实际只采了约 2.3 秒（缺页总数比 perf stat 少 20%）。`collector.Record` 改为从探针挂好之后才开始计时；修复后缺页总数与 perf stat 完全相同（3840）。测试负载也改为等 `Start` 返回再开始，不再固定等几百毫秒。
+  - **x86 上叶子的调用者丢失**：JIT 代码（没有帧记录）丢了 `jit_call`，USDT 位于序言之前（shrink-wrapping）时丢了 `serve`。用上述 `[sp]` + call 指令检查补回后，JIT、USDT、`leaf_demo`（第一次在 x86 上运行）的链全部 100% 完整，比例分别为 2.09、2.03。
+  - **内核 7.0 的系统调用入口 tracepoint 漏事件**：`sys_enter_write` 等带有拷贝用户缓冲区内容的字段（`__data_loc char[] __buf_val`），BPF 程序只能看到一小部分事件。同一循环里每轮一次 lseek、一次 write：`sys_enter_lseek` 208 次、`sys_exit_write` 209 次，`sys_enter_write` 只有 2–11 次。字段本身读得对（count 每次都是 1000）。环境检查对这类 tracepoint 给出警告并建议 `sys_exit_*`、`raw_syscalls:sys_enter` 或 kprobe；测试改用 `sys_exit_write` 的 `ret` 字段，按值配对的测试改为 `flock(fd, LOCK_SH)` → `fcntl(fd, F_GETFD)` 按 `[fd, cmd]` 配对。
+  - **`vfs_fsync_range` 被内联**：内核 7.0 中 `vfs_fsync` 内联了 `vfs_fsync_range`，fsync 不再经过它的入口（kprobe 计数 0，`do_fsync` 与 `sys_enter_fsync` 都是 37）。fsync-latency 配方改用 `sys_enter/exit_fsync` 与 `sys_enter/exit_fdatasync` 两个 tracepoint 探针；不再覆盖 msync、sync_file_range。
+  - **内核 6.16 起匿名管道函数改名**：`pipe_write` / `pipe_read` 成为 `anon_pipe_write` / `anon_pipe_read`，verify.py 用后缀匹配两者。
+  - **多探针 spec 的耗时可以略超过 `-d`**：探针按顺序加载，第一个挂好后、其余还在加载时它已在记录（慢机器上约 0.5 秒），verify.py 的上限放宽到 1.15 倍。
 - **未写**：大模型规划器（M7）；USDT 参数。
 
 ---
@@ -464,7 +471,7 @@ ufg render -i offwaketime.folded --type offwake -o ow.svg     # 渲染 BCC 的�
 - Ubuntu 24.04 和 Fedora 38 起，发行版默认开启 `-fno-omit-frame-pointer`。
 - Go 默认保留帧指针。
 - Java 需要 `-XX:+PreserveFramePointer`；Node 需要 `--perf-basic-prof` 生成 JIT map。
-- 叶子函数没有帧记录时，它的直接调用者只在 LR 中。arm64 上 ufg 记录 LR 并在需要时补帧（§2.5）；x86 上返回地址位于栈顶，一般情况尚未处理，这一层仍会丢失。例外是 uprobe 入口：那一刻 `[sp]` 一定是返回地址，x86 上也能补回（§9.3）。
+- 叶子函数没有帧记录时，它的直接调用者只在 LR（arm64）或栈顶 `[sp]`（x86_64）中。ufg 记下它并在需要时补帧（§2.5）：x86_64 上只有当 `[sp]` 前面紧挨一条 call 指令时才采用；uprobe 入口那一刻 `[sp]` 一定是返回地址，不做这项检查（§9.3）。
 - v2 考虑基于 `.eh_frame` 的 BPF 栈展开，参考 opentelemetry-ebpf-profiler 和 parca-agent。
 
 ---
@@ -577,7 +584,9 @@ palette: io
 | tracepoint | ✓ | ✓（tracepoint → tracepoint） | — | — | ✓ |
 | usdt | ✓（有 / 无信号量，多位置） | ✓（usdt → usdt） | 未支持 | — | — |
 
-跨类型的 latency 配对（如 tracepoint → kretprobe）由同一套程序实现，尚未单独验证；x86_64 上的验证由 CI 进行（尚待首次运行）。
+跨类型的 latency 配对（如 tracepoint → kretprobe）由同一套程序实现，尚未单独验证。上表在 arm64（内核 6.8）与 x86_64（内核 7.0）上都已验证。
+
+> **系统调用入口 tracepoint**：较新的内核（实测 7.0）中，`sys_enter_write`、`sys_enter_openat` 等带用户缓冲区或字符串参数的事件会把用户内存的内容一并记录（`__data_loc` 字段），挂在上面的 BPF 程序只能看到一小部分事件。环境检查对这类事件给出警告；需要完整计数时用 `sys_exit_*`、`raw_syscalls:sys_enter` 或对应的 kprobe。
 
 ### 9.3 通用 BPF 程序（`bpf/probe.bpf.c`）
 
@@ -620,7 +629,7 @@ kind: Recipe
 name: fsync-latency
 summary: 哪条代码路径的 fsync 慢
 description: |                  # 读图方法与局限，ufg recipes show 时显示
-  fsync / fdatasync / msync / sync_file_range 最终都经过 vfs_fsync_range……
+  fsync 与 fdatasync 系统调用从进入到返回的时间……
 keywords: [fsync, fdatasync, 刷盘, 落盘, sync, 持久化, 写入慢, ...]
 requires: {kernel: "5.5", note: "其他条件的说明"}   # 可选
 params:
@@ -628,8 +637,9 @@ params:
 spec: |
   probes:
     - name: fsync
-      entry: kprobe:vfs_fsync_range
-      exit:  kretprobe:vfs_fsync_range
+      entry: tracepoint:syscalls:sys_enter_fsync
+      exit:  tracepoint:syscalls:sys_exit_fsync
+    # 另有 fdatasync 一个探针
   value: {mode: latency}
   filter: {min: {{ .min }}}
   stack: user+kernel
@@ -648,7 +658,7 @@ spec: |
 |---|---|---|---|
 | tcp-retransmit | `tracepoint:tcp:tcp_retransmit_skb` | count | — |
 | syscall-latency | `raw_syscalls:sys_enter` → `sys_exit` | latency | min |
-| fsync-latency | `kprobe:vfs_fsync_range` → kretprobe | latency | min |
+| fsync-latency | `syscalls:sys_enter_fsync` → `sys_exit_fsync`、`sys_enter_fdatasync` → `sys_exit_fdatasync` | latency | min |
 | block-io-latency | `block:block_rq_issue` → `block_rq_complete`，`match: [dev, sector]` | latency | min |
 | malloc-bytes | `uprobe:{{lib}}:malloc` | arg 1（字节） | lib（默认 libc） |
 | mmap-growth | `syscalls:sys_enter_mmap` | field len（字节） | — |
@@ -781,7 +791,7 @@ universal-flame-graph/
 │   ├── probe.bpf.c          # 通用 kprobe/uprobe/tracepoint 程序（§9.3）
 │   └── vmlinux.h            # 生成，不入库
 ├── scripts/fetch-sysroot.sh # 下载 Ubuntu 22.04 glibc sysroot（arm64 / amd64），供在 macOS 上交叉编译 C 演示程序
-├── scripts/vm/              # 在 Linux 虚拟机上一键测试（make vm-test）；连接信息运行时读自 login.ex
+├── scripts/vm/              # 在 Linux 机器上一键测试（make vm-test）；连接信息运行时读自 login.ex（或 UFG_VM_LOGIN 指定的文件）
 ├── test/cdemo/              # C 演示程序 + run.sh（采集）+ verify.py（逐条核对栈）
 ├── cmd/ufg/main.go          # CLI
 └── internal/

@@ -38,13 +38,27 @@ func record(t *testing.T, c Collector, opts Options, d time.Duration) *profile.P
 	if err != nil {
 		t.Logf("warning: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), d)
-	defer cancel()
-	p, err := Record(ctx, c, opts, sym, 200*time.Millisecond)
+	p, err := Record(context.Background(), c, opts, sym, 200*time.Millisecond, d)
 	if err != nil {
 		t.Fatalf("Record: %v", err)
 	}
 	return p
+}
+
+// afterStart 在 c 的 Start 返回（探针已挂好）后再等 50ms 关闭返回的通道。负载应等它再开始：
+// 加载、挂载 BPF 在慢机器上可能超过一秒，固定等待几百毫秒不够。
+func afterStart(c Collector) (Collector, <-chan struct{}) {
+	n := notifyStart(c)
+	ready := make(chan struct{})
+	go func() {
+		select {
+		case <-n.started:
+		case <-time.After(10 * time.Second):
+		}
+		time.Sleep(50 * time.Millisecond)
+		close(ready)
+	}()
+	return n, ready
 }
 
 // weightOf 返回包含指定帧（按名称子串匹配）的样本权重之和。
@@ -99,18 +113,18 @@ func TestOffCPU(t *testing.T) {
 	opts := DefaultOptions()
 	opts.PID = uint32(os.Getpid())
 	done := make(chan struct{})
+	c, ready := afterStart(&offCPU{})
 	go func() {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
-		// 等探针挂好再开始：加载 BPF 程序要一两百毫秒，之前的睡眠不会被记到。
-		time.Sleep(300 * time.Millisecond)
+		<-ready // 等探针挂好再开始，之前的睡眠不会被记到
 		for i := 0; i < 10; i++ {
 			ts := unix.NsecToTimespec(int64(100 * time.Millisecond))
 			unix.Nanosleep(&ts, nil)
 		}
 		close(done)
 	}()
-	p := record(t, &offCPU{}, opts, 2*time.Second)
+	p := record(t, c, opts, 2*time.Second)
 	<-done
 
 	user := weightOf(p, "unix.Nanosleep", profile.KindUser)
@@ -173,13 +187,14 @@ func TestPageFault(t *testing.T) {
 			opts.PID = uint32(os.Getpid())
 			opts.Fault = tc.fault
 			errc := make(chan error)
+			c, ready := afterStart(&pageFault{})
 			go func() {
 				runtime.LockOSThread()
 				defer runtime.UnlockOSThread()
-				time.Sleep(200 * time.Millisecond) // 等待探针挂好
+				<-ready
 				errc <- touchPages(pages)
 			}()
-			p := record(t, &pageFault{}, opts, 800*time.Millisecond)
+			p := record(t, c, opts, 800*time.Millisecond)
 			if err := <-errc; err != nil {
 				t.Fatal(err)
 			}
@@ -199,13 +214,14 @@ func TestPageFaultPeriod(t *testing.T) {
 	opts.PID = uint32(os.Getpid())
 	opts.Period = 10
 	errc := make(chan error)
+	c, ready := afterStart(&pageFault{})
 	go func() {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
-		time.Sleep(200 * time.Millisecond)
+		<-ready
 		errc <- touchPages(pages)
 	}()
-	p := record(t, &pageFault{}, opts, 800*time.Millisecond)
+	p := record(t, c, opts, 800*time.Millisecond)
 	if err := <-errc; err != nil {
 		t.Fatal(err)
 	}
@@ -217,7 +233,7 @@ func TestPageFaultPeriod(t *testing.T) {
 }
 
 // pipePingPong 让 reader 线程在阻塞管道上反复等待，writer 线程每隔 gap 写一个字节唤醒它。
-func pipePingPong(t *testing.T, rounds int, gap time.Duration) {
+func pipePingPong(t *testing.T, ready <-chan struct{}, rounds int, gap time.Duration) {
 	t.Helper()
 	var fds [2]int
 	if err := unix.Pipe2(fds[:], unix.O_CLOEXEC); err != nil { // 阻塞模式
@@ -226,7 +242,7 @@ func pipePingPong(t *testing.T, rounds int, gap time.Duration) {
 	done := make(chan struct{})
 	go pipeReader(fds[0], rounds, done)
 	go func() {
-		time.Sleep(300 * time.Millisecond) // 等待探针挂好再开始唤醒
+		<-ready // 等待探针挂好再开始唤醒
 		pipeWriter(fds[1], rounds, gap)
 	}()
 	t.Cleanup(func() {
@@ -261,14 +277,15 @@ func TestWakeup(t *testing.T) {
 	requireRoot(t)
 	opts := DefaultOptions()
 	opts.PID = uint32(os.Getpid()) // 过滤作用于被唤醒者：本进程
-	pipePingPong(t, 10, 50*time.Millisecond)
-	p := record(t, &wakeUp{}, opts, 1500*time.Millisecond)
+	c, ready := afterStart(&wakeUp{})
+	pipePingPong(t, ready, 10, 50*time.Millisecond)
+	p := record(t, c, opts, 1500*time.Millisecond)
 
 	user := weightOf(p, "collector.pipeWriter", profile.KindUser)
 	kern := weightOf(p, "pipe_write", profile.KindKernel)
 	t.Logf("total %s, waker pipeWriter %s, kernel pipe_write %s, lost %d",
 		p.Unit.Format(p.Total()), time.Duration(user), time.Duration(kern), p.Lost)
-	// reader 每轮阻塞约 50ms，10 轮；第一轮还包含 300ms 的启动等待。
+	// reader 每轮阻塞约 50ms，10 轮；第一轮还包含等待探针挂好的时间。
 	if user < uint64(400*time.Millisecond) {
 		t.Errorf("waker pipeWriter weight %s, want >= 400ms", time.Duration(user))
 	}
@@ -286,8 +303,9 @@ func TestOffWake(t *testing.T) {
 	requireRoot(t)
 	opts := DefaultOptions()
 	opts.PID = uint32(os.Getpid())
-	pipePingPong(t, 10, 50*time.Millisecond)
-	p := record(t, &offWake{}, opts, 1500*time.Millisecond)
+	c, ready := afterStart(&offWake{})
+	pipePingPong(t, ready, 10, 50*time.Millisecond)
+	p := record(t, c, opts, 1500*time.Millisecond)
 
 	var paired uint64
 	for _, s := range p.Samples {
@@ -378,8 +396,8 @@ func recordProbe(t *testing.T, yaml string, work func()) *profile.Profile {
 	opts.PID = uint32(os.Getpid())
 	tid, wait := probeWorkload(t, c.started, work)
 	opts.TID = tid
-	// 超时从加载前算起：给加载、挂载留出余量，负载（最长 600ms）在挂好后才开始。
-	p := record(t, c, opts, 1500*time.Millisecond)
+	// 时长从探针挂好后算起；负载（最长 600ms）也在挂好后才开始。
+	p := record(t, c, opts, 1200*time.Millisecond)
 	wait()
 	return p
 }
@@ -420,11 +438,13 @@ func TestProbeModes(t *testing.T) {
 		name, yaml string
 		want       uint64
 	}{
-		{"count tracepoint", "probes: [{name: w, entry: 'tracepoint:syscalls:sys_enter_write'}]\n", probeWrites},
+		// 用 sys_exit_write 而不是 sys_enter_write：较新的内核（如 7.0）中后者还拷贝用户缓冲区，
+		// BPF 只能看到一小部分事件（见 spec.copiesUserData）。
+		{"count tracepoint", "probes: [{name: w, entry: 'tracepoint:syscalls:sys_exit_write'}]\n", probeWrites},
 		{"count kprobe", "probes: [{name: w, entry: 'kprobe:vfs_write'}]\n", probeWrites},
 		{"arg", "probes: [{name: w, entry: 'kprobe:vfs_write'}]\nvalue: {mode: arg, arg: 3}\n", probeWrites * probeWriteSize},
 		{"retval", "probes: [{name: w, entry: 'kretprobe:vfs_write'}]\nvalue: {mode: retval}\n", probeWrites * probeWriteSize},
-		{"field", "probes: [{name: w, entry: 'tracepoint:syscalls:sys_enter_write'}]\nvalue: {mode: field, field: count}\n", probeWrites * probeWriteSize},
+		{"field", "probes: [{name: w, entry: 'tracepoint:syscalls:sys_exit_write'}]\nvalue: {mode: field, field: ret}\n", probeWrites * probeWriteSize},
 		{"every", "probes: [{name: w, entry: 'kprobe:vfs_write'}]\nsampling: {every: 5}\n", probeWrites},
 		// 边界含在内：每次写 1000 字节，min 1000 / max 1000 全部保留，min 1001 / max 999 全部滤掉。
 		{"min keeps", "probes: [{name: w, entry: 'kprobe:vfs_write'}]\nvalue: {mode: arg, arg: 3}\nfilter: {min: 1000}\n", probeWrites * probeWriteSize},
@@ -579,28 +599,27 @@ func TestProbePerf(t *testing.T) {
 
 const matchRounds, matchGap = 10, 20 * time.Millisecond
 
-// matchWriter 在本线程（入口）写，matchReader 在另一个线程（出口）等 matchGap 后读同一个 fd、
-// 同样的字节数。每轮的字节数不同（4097+i），不会和 Go 运行时的 8 字节读写混淆。
+// matchWriter 在本线程（入口）对第 i 个 fd 调 flock(fd, LOCK_SH)，matchReader 在另一个线程（出口）
+// 等 matchGap 后对同一个 fd 调 fcntl(fd, F_GETFD)。两者的 tracepoint 都有 fd、cmd 字段（cmd 都是 1），
+// 都不拷贝用户内存；每轮的 fd 不同，入口与出口按值配对后，每对相隔约 matchGap。
 //
 //go:noinline
-func matchWriter(fd int, next chan<- int, done <-chan struct{}) {
-	buf := make([]byte, 4096+matchRounds+1)
-	for i := 1; i <= matchRounds; i++ {
-		unix.Write(fd, buf[:4096+i])
-		next <- 4096 + i
+func matchWriter(fds []int, next chan<- int, done <-chan struct{}) {
+	for _, fd := range fds {
+		unix.Flock(fd, unix.LOCK_SH)
+		next <- fd
 		<-done
 	}
 	close(next)
 }
 
-func matchReader(fd int, next <-chan int, done chan<- struct{}) {
+func matchReader(next <-chan int, done chan<- struct{}) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	buf := make([]byte, 4096+matchRounds+1)
-	for n := range next {
+	for fd := range next {
 		ts := unix.NsecToTimespec(int64(matchGap))
 		unix.Nanosleep(&ts, nil)
-		unix.Read(fd, buf[:n])
+		unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0)
 		done <- struct{}{}
 	}
 }
@@ -608,24 +627,31 @@ func matchReader(fd int, next <-chan int, done chan<- struct{}) {
 // TestProbeMatch：入口和出口在不同线程上时按值配对（match），按线程配对则一对也配不上。
 func TestProbeMatch(t *testing.T) {
 	requireRoot(t)
-	work := func() {
-		fd, err := unix.Open(os.DevNull, unix.O_RDWR|unix.O_CLOEXEC, 0)
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		defer unix.Close(fd)
-		next, done := make(chan int), make(chan struct{})
-		go matchReader(fd, next, done)
-		matchWriter(fd, next, done)
+	if unix.LOCK_SH != unix.F_GETFD {
+		t.Fatalf("test assumes LOCK_SH == F_GETFD (both 1)")
 	}
-	const pair = "entry: 'tracepoint:syscalls:sys_enter_write', exit: 'tracepoint:syscalls:sys_enter_read'"
+	work := func() {
+		var fds []int
+		for i := 0; i < matchRounds; i++ {
+			fd, err := unix.Open(os.DevNull, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer unix.Close(fd)
+			fds = append(fds, fd)
+		}
+		next, done := make(chan int), make(chan struct{})
+		go matchReader(next, done)
+		matchWriter(fds, next, done)
+	}
+	const pair = "entry: 'tracepoint:syscalls:sys_enter_flock', exit: 'tracepoint:syscalls:sys_enter_fcntl'"
 	for _, c := range []struct {
 		name, match string
 		pairs       bool
 	}{
-		{"fd and count", "match: [fd, count]", true},
-		{"count", "match: count", true},
+		{"fd and cmd", "match: [fd, cmd]", true},
+		{"fd", "match: fd", true},
 		{"by thread", "", false},
 	} {
 		t.Run(c.name, func(t *testing.T) {

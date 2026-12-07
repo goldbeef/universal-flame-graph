@@ -93,11 +93,17 @@ func (c *checker) point(s *ProbeSpec, p Probe, pt Point, entry bool) []Finding {
 	case KindKprobe, KindKretprobe:
 		return c.kernel(s, pt, entry)
 	case KindTracepoint:
-		if _, err := c.env.TracepointFormat(pt.Target, pt.Symbol); err != nil {
+		path, err := c.env.TracepointFormat(pt.Target, pt.Symbol)
+		if err != nil {
 			names, _ := c.env.Tracepoints()
 			return []Finding{errorf("tracepoint not found%s", suggest(names, pt.Target+":"+pt.Symbol, pt.Symbol))}
 		}
 		var out []Finding
+		if copiesUserData(pt, path) {
+			out = append(out, warnf("on this kernel %s:%s also copies user memory (a __data_loc field), and BPF programs miss "+
+				"most of its events (seen on Linux 7.0); use syscalls:sys_exit_%s, raw_syscalls:sys_enter, or a kprobe such as vfs_write",
+				pt.Target, pt.Symbol, strings.TrimPrefix(pt.Symbol, "sys_enter_")))
+		}
 		if entry && s.Value.Mode == ModeField {
 			if _, err := c.env.TracepointField(pt, s.Value.Field); err != nil {
 				out = append(out, errorf("%v", err))
@@ -124,6 +130,18 @@ func (c *checker) point(s *ProbeSpec, p Probe, pt Point, entry bool) []Finding {
 		}
 	}
 	return nil
+}
+
+// copiesUserData 报告系统调用入口 tracepoint 是否带有拷贝用户内存的字段（__data_loc，如
+// 内核 7.0 中 sys_enter_write 的 __buf_val）。这类事件在拷贝做不到时被丢弃，挂在上面的
+// BPF 程序只能看到一小部分（在 7.0 上实测：每 200 次 write 只看到 2–177 次，同一循环里的
+// lseek 一次不漏）。
+func copiesUserData(pt Point, formatPath string) bool {
+	if pt.Target != "syscalls" || !strings.HasPrefix(pt.Symbol, "sys_enter_") {
+		return false
+	}
+	data, err := os.ReadFile(formatPath)
+	return err == nil && strings.Contains(string(data), "__data_loc")
 }
 
 func (c *checker) kernel(s *ProbeSpec, pt Point, entry bool) []Finding {

@@ -54,6 +54,7 @@ func trimTracingLeaf(kern []profile.Frame) []profile.Frame {
 const userAddrMask = 1<<48 - 1
 
 // insertLeafCaller 在需要时把链接寄存器补成用户栈的第二帧。user 以叶子为首，lr 为 0 表示没有取得。
+// x86_64 上 lr 是栈顶 [sp] 中、前面紧挨一条 call 指令的值（BPF 侧已检查，见 bpf/common.h）。
 //
 // 内核沿帧指针回溯用户栈：user[0] 是 PC，其后是各帧记录中的返回地址。叶子函数若没有建立
 // 帧记录（libc 中的 __lll_lock_wake 这类小函数、手写汇编，或处在序言/尾声中），它的调用者

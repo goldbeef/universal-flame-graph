@@ -210,8 +210,13 @@ def verify_offcpu(out, secs):
     show(samples, lambda fr: any(f.name == "sleep_a_inner" for f in fr))
 
 
-WRITE_PATH = ["*sys_write", "vfs_write", "pipe_write"]
-READ_PATH = ["*sys_read", "vfs_read", "pipe_read", "schedule"]
+# 内核 6.16 起匿名管道的读写函数改名为 anon_pipe_write / anon_pipe_read，用后缀匹配两者。
+# 多探针的 spec 按顺序加载：第一个探针挂好后，后面的还在加载（慢机器上每个约 0.5 秒），这段时间
+# 第一个探针已经在记录，而 -d 从全部挂好后才开始计时，所以计入的耗时可以略超过 -d。
+LATENCY_SLACK = 1.15
+
+WRITE_PATH = ["*sys_write", "vfs_write", "*pipe_write"]
+READ_PATH = ["*sys_read", "vfs_read", "*pipe_read", "schedule"]
 
 
 def verify_wakeup(out, secs):
@@ -465,10 +470,7 @@ def verify_debuginfo(out, secs):
 
 def verify_leaf(out, secs):
     print("[frameless leaf] leaf_demo: callers of naked (frame-record-less) leaf functions must not be dropped")
-    if platform.machine() != "aarch64":
-        # 调用者靠 LR 补回，只实现了 arm64；x86_64 上返回地址在栈顶，尚未处理（DESIGN §7.3）。
-        print("  SKIP  only implemented on arm64 (machine is %s)" % platform.machine())
-        return
+    # 调用者靠返回地址补回：arm64 取 LR，x86_64 取栈顶 [sp]（前面须紧挨 call 指令），见 DESIGN §7.3。
     for name, mid, leaf, kpath in (("leaf-oncpu", "spin_mid", "naked_spin", None),
                                    ("leaf-offcpu", "sleep_mid", "naked_nanosleep", ["*sys_nanosleep", "hrtimer_nanosleep", "do_nanosleep", "schedule"])):
         samples = [s for s in load(os.path.join(out, name + ".folded")) if s[0][0].name == "leaf_demo"]
@@ -583,7 +585,7 @@ def verify_probe(out, secs):
     ratio = w["slow"] / max(w["fast"], 1)
     check(1.8 <= ratio <= 2.2, "latency slow_op/fast_op = %.2f (want about 2: 20ms vs 2 x 5ms)" % ratio)
     busy = (w["slow"] + w["fast"]) / 1e9
-    check(0.6 * secs <= busy <= secs, "slow_op + fast_op latency %.2fs of a %ds recording (want most of it)" % (busy, secs))
+    check(0.6 * secs <= busy <= LATENCY_SLACK * secs, "slow_op + fast_op latency %.2fs of a %ds recording (want most of it)" % (busy, secs))
 
 
 def verify_usdt(out, secs):
@@ -617,7 +619,7 @@ def verify_usdt(out, secs):
     ratio = w["slow"] / max(w["fast"], 1)
     check(1.8 <= ratio <= 2.2, "latency handle_slow/handle_fast = %.2f (want about 2: 20ms vs 2 x 5ms)" % ratio)
     busy = total / 1e9
-    check(0.6 * secs <= busy <= secs, "request latency %.2fs of a %ds recording (want most of it)" % (busy, secs))
+    check(0.6 * secs <= busy <= LATENCY_SLACK * secs, "request latency %.2fs of a %ds recording (want most of it)" % (busy, secs))
 
 
 def main():

@@ -47,6 +47,17 @@ format:
 print fmt: "%d,%d %s (%s) %llu + %u [%d]"
 `
 
+// 取自 Ubuntu 24.04 的 7.0 内核（x86_64）：多了拷贝用户缓冲区内容的 __buf_val。
+const sysEnterWrite70Format = `name: sys_enter_write
+format:
+	field:unsigned short common_type;	offset:0;	size:2;	signed:0;
+	field:int __syscall_nr;	offset:8;	size:4;	signed:1;
+	field:unsigned int fd;	offset:16;	size:8;	signed:0;
+	field:const char * buf;	offset:24;	size:8;	signed:0;
+	field:size_t count;	offset:32;	size:8;	signed:0;
+	field:__data_loc char[] __buf_val;	offset:40;	size:4;	signed:0;
+`
+
 const sysExitReadFormat = `name: sys_exit_read
 format:
 	field:unsigned short common_type;	offset:0;	size:2;	signed:0;

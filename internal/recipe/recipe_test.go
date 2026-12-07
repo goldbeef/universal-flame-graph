@@ -51,7 +51,7 @@ func TestInstantiate(t *testing.T) {
 		t.Fatal(err)
 	}
 	s, err := r.Instantiate(map[string]string{"min": "5ms"})
-	if err != nil || s.Filter.MinValue != 5_000_000 || s.Probes[0].ExitPoint.Kind != spec.KindKretprobe {
+	if err != nil || s.Filter.MinValue != 5_000_000 || s.Probes[0].ExitPoint.Kind != spec.KindTracepoint || len(s.Probes) != 2 {
 		t.Fatalf("%+v %v", s, err)
 	}
 	if s, _ := r.Instantiate(nil); s.Filter.MinValue != 0 {

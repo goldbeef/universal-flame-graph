@@ -177,9 +177,9 @@ func runPlan(args []string) error {
 	out := fs.String("o", "", "where to save an LLM-made plan (default plan-<time>.yaml)")
 	fs.Usage = func() {
 		fmt.Fprintln(fs.Output(), `Usage: ufg plan [flags] "DESCRIPTION" [record flags...]`)
-		fmt.Fprintln(fs.Output(), `  DESCRIPTION "" or - reads it from the terminal (one line) or from stdin (all of it)`)
+		fmt.Fprintln(fs.Output(), `  No DESCRIPTION (or "" or -): read it from the terminal (one line) or from stdin (all of it)`)
 		fmt.Fprintln(fs.Output(), `  e.g. ufg plan "谁在触发 TCP 重传"`)
-		fmt.Fprintln(fs.Output(), `       ufg plan --llm cloud -i ""                       # type the description at the prompt`)
+		fmt.Fprintln(fs.Output(), `       ufg plan --llm cloud -i                          # type the description at the prompt`)
 		fmt.Fprintln(fs.Output(), `       cat issue.txt | ufg plan --llm cloud --pid 1234 -   # an issue or alert text as the description`)
 		fmt.Fprintln(fs.Output(), `       ufg plan --llm cloud --pid 1234 "写日志偶尔卡几百毫秒"`)
 		fmt.Fprintln(fs.Output(), `       OPENAI_BASE_URL=http://127.0.0.1:11434/v1 ufg plan --llm cloud "谁在频繁打开文件"   # 本地模型`)
@@ -188,11 +188,12 @@ func runPlan(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if fs.NArg() == 0 {
-		fs.Usage()
-		return errors.New("missing description")
+	// 没写描述（或写成 "" / -）时从终端或标准输入读，见 readDescription
+	var text string
+	var rest []string
+	if fs.NArg() > 0 {
+		text, rest = strings.TrimSpace(fs.Arg(0)), fs.Args()[1:]
 	}
-	text, rest := strings.TrimSpace(fs.Arg(0)), fs.Args()[1:]
 	// plan 自己的参数要写在描述前面；描述之后的参数原样交给 record。
 	for _, a := range rest {
 		name := strings.TrimLeft(strings.SplitN(a, "=", 2)[0], "-")
@@ -401,7 +402,7 @@ const maxDescription = 8 << 10
 func readDescription(in io.Reader, terminal bool, prompt io.Writer) (string, error) {
 	var text string
 	if terminal {
-		fmt.Fprint(prompt, "Describe the problem (描述要排查的问题): ")
+		fmt.Fprint(prompt, "Describe the problem (描述要排查的问题; ufg plan -h for help): ")
 		line, err := bufio.NewReader(in).ReadString('\n')
 		if err != nil && err != io.EOF {
 			return "", err

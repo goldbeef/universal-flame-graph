@@ -21,12 +21,6 @@ import (
 	"ufg/internal/spec"
 )
 
-// isTerminal 判断 f 是否是终端（交互模式需要）。
-func isTerminal(f *os.File) bool {
-	st, err := f.Stat()
-	return err == nil && st.Mode()&os.ModeCharDevice != 0
-}
-
 // planInteractive 是 ufg plan -i：模型可以先提问；方案交出后由用户确认、提修改意见或手工编辑，
 // 直到采用（y）或放弃（q）。返回采用的方案；放弃时返回 nil。中途按 Ctrl-C 会保存最后一份通过校验的方案。
 // seed 非空时从这个（关键词匹配到的）配方开始：先显示它，不调用模型；提修改意见时才交给模型。

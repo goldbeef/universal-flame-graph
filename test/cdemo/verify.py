@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""校验 ufg 对 C 演示程序采集到的栈是否正确。
+"""Checks that the stacks ufg recorded for the C demos are right.
 
-用法: verify.py <输出目录> <每项采集秒数>
+Usage: verify.py <output dir> <seconds per recording>
 
-核心判据（每种图都检查）：凡是包含演示程序叶子函数的栈，必须
-  1. 带有完整、连续、顺序正确的用户态调用链，且叶子就是该函数；
-  2. 用户帧全部位于内核帧之前（或在唤醒者一侧整体倒置）；
-  3. 内核路径按预期顺序出现。
-另外核对两条路径的权重比例、总量，以及 on-cpu 与 perf 的一致性。
+The core rules (checked for every graph): every stack containing a demo leaf function must
+  1. carry the whole user call chain, contiguous and in order, with that function as the leaf;
+  2. have all user frames before the kernel frames (or all reversed on the waker side);
+  3. show the kernel path in the expected order.
+It also checks the weight ratio of the two paths, the totals, and on-cpu against perf.
 """
 import os
 import platform
@@ -53,12 +53,12 @@ def head(fr, n):
 
 
 def root_ok(fr, names):
-    """fr 是否以 names（进程名、线程名等根部帧）开头。"""
+    """Does fr start with names (root frames such as process and thread names)?"""
     return [f.name for f in fr[:len(names)]] == names
 
 
 def waker_tail_ok(waker, names):
-    """offwake 的唤醒者一侧是倒置的，根部帧（进程、线程）在末尾；names 按根 → 叶给出。"""
+    """The waker side of offwake is reversed, with the root frames (process, thread) at the end; names go root → leaf."""
     return [f.name for f in reversed(waker[-len(names):])] == names if len(waker) >= len(names) else False
 
 
@@ -70,7 +70,7 @@ def find_contiguous(names, chain):
 
 
 def in_order(names, wanted):
-    """wanted 中的名字按顺序（不要求相邻）出现在 names 中；以 * 开头表示后缀匹配。"""
+    """The names in wanted appear in names in order (not necessarily adjacent); a leading * matches a suffix."""
     i = 0
     for n in names:
         if i < len(wanted) and (n == wanted[i] or (wanted[i].startswith("*") and n.endswith(wanted[i][1:]))):
@@ -83,9 +83,9 @@ def is_libc(name):
 
 
 def segment_ok(frames, chain, kernel_path, kernel_leaf=None, libc_tail=False):
-    """frames 为一段「用户帧 + 内核帧」（根 → 叶）。返回 (是否正确, 原因)。
+    """frames is a run of user frames + kernel frames (root → leaf). Returns (ok, reason).
 
-    libc_tail：允许演示函数之后还有 libc 内部的帧（例如经 pthread_mutex_lock 进入 futex）。"""
+    libc_tail: allow libc-internal frames after the demo functions (e.g. into futex through pthread_mutex_lock)."""
     user = [f.name for f in frames if not f.kernel]
     kern = [f.name for f in frames if f.kernel]
     first_kernel = next((i for i, f in enumerate(frames) if f.kernel), len(frames))
@@ -107,7 +107,7 @@ def segment_ok(frames, chain, kernel_path, kernel_leaf=None, libc_tail=False):
 
 
 def integrity(samples, leaf, validate):
-    """包含 leaf 的样本中，栈完全正确的权重占比；同时返回第一个错误样本。"""
+    """The share of weight with fully correct stacks among samples containing leaf, and the first bad sample."""
     total = good = 0
     bad = None
     for frames, v in samples:
@@ -155,7 +155,7 @@ def verify_perf(out, ufg_ratio):
     if not os.path.exists(path):
         print("  SKIP  perf not available")
         return
-    # perf script：每个样本一行表头，随后每行一帧（叶子在前），空行分隔。
+    # perf script: a header line per sample, then one frame per line (leaf first), blank lines between.
     stacks, cur = [], None
     for line in open(path):
         if not line.strip():
@@ -170,10 +170,11 @@ def verify_perf(out, ufg_ratio):
                 cur.append(parts[1].split("+0x")[0])
     if cur:
         stacks.append(list(reversed(cur)))
-    # perf 在 arm64 上用帧指针展开时，会把采样时的 LR 作为一帧补进去（为没有帧记录的叶子函数
-    # 补上调用者）。演示程序的叶子函数有帧记录，于是调用者会出现两次：一次是帧链中的返回地址，
-    # 一次是 LR 减 1 的地址（如 path_a_middle+0xc 与 path_a_middle+0xb）。演示程序没有递归，
-    # 因此合并相邻的同名帧即可还原真实调用链。
+    # On arm64, perf's frame-pointer unwinding inserts the LR at sample time as a frame (to give leaf
+    # functions without frame records their caller). The demo leaves have frame records, so the caller
+    # shows up twice: once as the return address in the frame chain, once as LR minus 1 (such as
+    # path_a_middle+0xc and path_a_middle+0xb). The demos have no recursion, so merging adjacent frames
+    # of the same name restores the real call chain.
     stacks = [[f for i, f in enumerate(st) if i == 0 or f != st[i - 1]] for st in stacks]
     counts = {"a": 0, "b": 0}
     chains = {}
@@ -210,9 +211,10 @@ def verify_offcpu(out, secs):
     show(samples, lambda fr: any(f.name == "sleep_a_inner" for f in fr))
 
 
-# 内核 6.16 起匿名管道的读写函数改名为 anon_pipe_write / anon_pipe_read，用后缀匹配两者。
-# 多探针的 spec 按顺序加载：第一个探针挂好后，后面的还在加载（慢机器上每个约 0.5 秒），这段时间
-# 第一个探针已经在记录，而 -d 从全部挂好后才开始计时，所以计入的耗时可以略超过 -d。
+# Since kernel 6.16 the anonymous pipe functions are anon_pipe_write / anon_pipe_read; match both by suffix.
+# Multi-probe specs load in order: once the first probe is attached the others are still loading (about
+# 0.5s each on a slow machine), and the first probe already records meanwhile, while -d only starts
+# once all are attached, so the time counted may slightly exceed -d.
 LATENCY_SLACK = 1.15
 
 WRITE_PATH = ["*sys_write", "vfs_write", "*pipe_write"]
@@ -225,7 +227,7 @@ def verify_wakeup(out, secs):
     chain = ["writer_outer", "writer_notify"]
 
     def valid(fr):
-        want = ["wake_demo", "ufg-reader", "wake_demo", "ufg-writer"]  # 被唤醒者 进程;线程，唤醒者 进程;线程
+        want = ["wake_demo", "ufg-reader", "wake_demo", "ufg-writer"]  # wakee process;thread, waker process;thread
         if not root_ok(fr, want):
             return False, "root is %s, want %s" % (head(fr, 4), ";".join(want))
         return segment_ok(fr[4:], chain, WRITE_PATH, ("try_to_wake_up",))
@@ -255,7 +257,7 @@ def verify_offwake(out, secs):
             return False, "waker side frames missing waker role"
         if not waker_tail_ok(waker, ["wake_demo", "ufg-writer"]):
             return False, "waker root is %s" % ";".join(f.name for f in reversed(waker[-2:]))
-        # 唤醒者一侧是倒置的：叶子在前。翻转回根 → 叶后用同样的规则检查。
+        # the waker side is reversed, leaf first: flip it back to root → leaf and check with the same rules
         ok, why = segment_ok(list(reversed(waker[:-2])), ["writer_outer", "writer_notify"], WRITE_PATH, ("try_to_wake_up",))
         return ok, ("waker side: " + why) if not ok else ""
 
@@ -332,7 +334,7 @@ def pagefault_samples(out, name):
 
 
 def perf_stat(out, name, event):
-    """读取 perf stat -x, 的计数；不可用时返回 None。"""
+    """Reads the counts of perf stat -x,; None when unavailable."""
     path = os.path.join(out, name + ".stat")
     if not os.path.exists(path):
         return None
@@ -449,7 +451,7 @@ def verify_mutex_offwake(out, secs):
 
 def verify_debuginfo(out, secs):
     print("[debug file] oncpu_demo_stripped: symbols only in .debug/oncpu_demo_stripped.debug (.gnu_debuglink)")
-    comm = "oncpu_demo_stri"  # comm 最长 15 字节
+    comm = "oncpu_demo_stri"  # comm is at most 15 bytes
     samples = [s for s in load(os.path.join(out, "oncpu-stripped.folded")) if s[0][0].name == comm]
     total = sum(v for _, v in samples)
     good = 0
@@ -470,7 +472,8 @@ def verify_debuginfo(out, secs):
 
 def verify_leaf(out, secs):
     print("[frameless leaf] leaf_demo: callers of naked (frame-record-less) leaf functions must not be dropped")
-    # 调用者靠返回地址补回：arm64 取 LR，x86_64 取栈顶 [sp]（前面须紧挨 call 指令），见 DESIGN §7.3。
+    # the caller comes back from the return address: the LR on arm64, [sp] on x86_64 (right after a call
+    # instruction), see DESIGN §7.3
     for name, mid, leaf, kpath in (("leaf-oncpu", "spin_mid", "naked_spin", None),
                                    ("leaf-offcpu", "sleep_mid", "naked_nanosleep", ["*sys_nanosleep", "hrtimer_nanosleep", "do_nanosleep", "schedule"])):
         samples = [s for s in load(os.path.join(out, name + ".folded")) if s[0][0].name == "leaf_demo"]
@@ -542,14 +545,14 @@ MALLOC = ("malloc", "__libc_malloc")
 
 
 def probe_samples(out, name, probe):
-    """name.folded 中以 [probe:<probe>];probe_demo 开头的样本，去掉这两层根帧。"""
+    """The samples of name.folded starting with [probe:<probe>];probe_demo, without those two root frames."""
     return [(fr[2:], v) for fr, v in load(os.path.join(out, name + ".folded"))
             if root_ok(fr, ["[probe:%s]" % probe, "probe_demo"])]
 
 
 def chain_weights(samples, chains, leaf_alts=None):
-    """按调用链汇总权重：返回 {键: 权重}、总权重和第一个不匹配的样本。
-    leaf_alts：叶子的可选名字（如 malloc 的别名），链的最后一项用其中任意一个都算。"""
+    """Sums weights by call chain: returns {key: weight}, the total weight and the first sample that does not match.
+    leaf_alts: alternative leaf names (such as malloc aliases); any of them counts as the last item of the chain."""
     weights = {k: 0 for k in chains}
     bad = None
     for fr, v in samples:

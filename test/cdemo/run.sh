@@ -1,11 +1,11 @@
 #!/bin/bash
-# 运行 C 演示程序，用 ufg 采集各类火焰图，并用 verify.py 校验栈的正确性。
-# on-cpu 同时用 perf record -g、pagefault 同时用 perf stat 采集一份作为对照。
+# Runs the C demos, records each kind of flame graph with ufg, and checks the stacks with verify.py.
+# on-cpu is also recorded with perf record -g, and pagefault with perf stat, for comparison.
 #
-# 用法（Linux，root）：run.sh <ufg 二进制> [每项采集秒数，默认 5]
-# 环境变量 UFG_FLAGS 追加到每次 ufg record 的参数中，例如 UFG_FLAGS="--unwind dwarf"。
+# Usage (Linux, root): run.sh <ufg binary> [seconds per recording, default 5]
+# UFG_FLAGS is appended to every ufg record, e.g. UFG_FLAGS="--unwind dwarf".
 set -euo pipefail
-UFG=$(realpath "$1") # 在切换目录之前解析，相对路径才按调用者的当前目录计算
+UFG=$(realpath "$1") # resolve before changing directory, so relative paths follow the caller's cwd
 cd "$(dirname "$0")"
 cleanup() {
 	for d in oncpu_demo offcpu_demo wake_demo wakepair_demo pagefault_demo mutex_demo leaf_demo cpp_demo jit_demo probe_demo usdt_demo oncpu_demo_stri; do
@@ -18,7 +18,7 @@ D=${2:-5}
 OUT=out
 rm -rf "$OUT" && mkdir -p "$OUT"
 
-# record <demo> <type> <name> [ufg 参数...]：启动演示程序，等它进入稳态后按 pid 采集到 $OUT/<name>.folded。
+# record <demo> <type> <name> [ufg flags...]: start the demo, wait for it to settle, record it by pid into $OUT/<name>.folded.
 record() {
 	local demo=$1 type=$2 name=$3 pid perf_pid=
 	shift 3
@@ -29,13 +29,13 @@ record() {
 		oncpu)
 			perf record -q -F 99 -g -p "$pid" -o "$OUT/perf.data" -- sleep "$D" 2>>"$OUT/perf.log" &
 			perf_pid=$! ;;
-		pagefault-*) # 用 perf 的计数器作为缺页总数的参照
+		pagefault-*) # perf's counter is the reference for the total number of faults
 			perf stat -x, -e major-faults,minor-faults -o "$OUT/$name.stat" -p "$pid" -- sleep "$D" 2>>"$OUT/perf.log" &
 			perf_pid=$! ;;
 		esac
 	fi
 	"$UFG" record "$type" -p "$pid" -d "${D}s" --stack-storage 65536 -o "$OUT/$name.folded" ${UFG_FLAGS:-} "$@" 2>>"$OUT/ufg.log"
-	# 只等待 perf；演示程序无限运行，绝不能用不带参数的 wait。
+	# wait only for perf; demos run forever, so never a bare wait
 	[ -n "$perf_pid" ] && { wait "$perf_pid" 2>/dev/null || true; }
 	kill "$pid" 2>/dev/null || true
 	wait "$pid" 2>/dev/null || true
@@ -58,16 +58,16 @@ record leaf_demo      offcpu    leaf-offcpu
 record cpp_demo       oncpu     cpp
 record cpp_demo       oncpu     cpp-full --demangle full
 record jit_demo       oncpu     jit
-# 自定义探针：一行式 uprobe（count 与 arg），以及 YAML spec 中成对的 uprobe / uretprobe（latency）
+# custom probes: one-liner uprobes (count and arg), and uprobe / uretprobe pairs in a YAML spec (latency)
 record probe_demo     uprobe:libc:malloc probe-malloc-count
-# 配方 malloc-bytes 等同于 uprobe:libc:malloc --value arg1
+# the malloc-bytes recipe equals uprobe:libc:malloc --value arg1
 record probe_demo     --recipe=malloc-bytes probe-malloc-bytes
 record probe_demo     -f=probe_latency.yaml probe-latency
-# USDT：带信号量的 req__start（两处）、不带信号量的 tick 计数，以及 req__start → req__done 的 latency
+# USDT: req__start with a semaphore (two places), tick without one, and the latency req__start → req__done
 record usdt_demo      usdt:usdt_demo:ufgdemo:req__start usdt-req-count
 record usdt_demo      usdt:usdt_demo:ufgdemo_plain:tick usdt-tick-count
 record usdt_demo      -f=usdt_latency.yaml usdt-latency
-# 调试文件：符号只在 .debug/oncpu_demo_stripped.debug 中；再把它移走做一次对照
+# debug files: the symbols are only in .debug/oncpu_demo_stripped.debug; then move it away for comparison
 record oncpu_demo_stripped oncpu oncpu-stripped
 mv .debug .debug.off
 record oncpu_demo_stripped oncpu oncpu-stripped-nodebug

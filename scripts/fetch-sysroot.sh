@@ -1,8 +1,9 @@
 #!/bin/bash
-# 下载 Ubuntu 22.04 (jammy) 的 glibc / libgcc 开发包，解开为交叉编译用的 sysroot。
-# 用于在 macOS 上编译 test/cdemo 的 C 演示程序，生成的程序可直接在 Ubuntu 22.04 及更新版本上运行。
+# Downloads the glibc / libgcc development packages of Ubuntu 22.04 (jammy) and unpacks them into a
+# sysroot for cross builds: the C demos of test/cdemo are built with it on macOS and run on Ubuntu
+# 22.04 and later.
 #
-# 用法: scripts/fetch-sysroot.sh <输出目录> [arm64|amd64，默认 arm64]
+# Usage: scripts/fetch-sysroot.sh <output dir> [arm64|amd64, default arm64]
 set -euo pipefail
 out=${1:?usage: fetch-sysroot.sh <dir> [arm64|amd64]}
 arch=${2:-arm64}
@@ -18,18 +19,19 @@ debs=(
 	"pool/main/g/gcc-11/libgcc-11-dev_11.4.0-1ubuntu1~22.04.3_$arch.deb"
 	"pool/main/g/gcc-12/libgcc-s1_12.3.0-1ubuntu1~22.04.3_$arch.deb"
 	pool/main/libx/libxcrypt/libcrypt-dev_4.4.27-1_$arch.deb
-	pool/universe/s/systemtap/systemtap-sdt-dev_4.6-2_$arch.deb # <sys/sdt.h>，USDT 演示程序用
+	pool/universe/s/systemtap/systemtap-sdt-dev_4.6-2_$arch.deb # <sys/sdt.h>, for the USDT demo
 )
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$out"
-out=$(cd "$out" && pwd) # 下面在临时目录里解包，必须用绝对路径
+out=$(cd "$out" && pwd) # unpacking happens in a temporary directory, so make it absolute
 for d in "${debs[@]}"; do
 	echo "fetch $(basename "$d")"
 	curl -fsSL -o "$tmp/pkg.deb" "$mirror/$d"
 	(cd "$tmp" && rm -f data.tar.* && ar x pkg.deb && zstd -dcq data.tar.zst | tar -x -C "$out")
 done
-# 包里的绝对符号链接（如 /lib64/ld-linux-x86-64.so.2）会被解析到本机根目录，改写成 sysroot 内的相对链接
+# absolute symlinks in the packages (such as /lib64/ld-linux-x86-64.so.2) would resolve to the host's
+# root; rewrite them as relative links inside the sysroot
 find "$out" -type l | while read -r l; do
 	t=$(readlink "$l")
 	case $t in /*) ln -sfn "$(python3 -c 'import os,sys; print(os.path.relpath(sys.argv[1], os.path.dirname(sys.argv[2])))' "$out$t" "$l")" "$l" ;; esac

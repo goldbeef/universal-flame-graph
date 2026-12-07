@@ -1,4 +1,4 @@
-/* 不带信号量的探针：fix:tick（一个参数），只有一处。 */
+/* A probe without a semaphore: fix:tick (one argument), in one place. */
 #include <sys/sdt.h>
 
 void a(void);

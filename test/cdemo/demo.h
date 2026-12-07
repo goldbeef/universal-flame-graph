@@ -1,15 +1,15 @@
 /*
- * C 演示程序的公共部分：用于验证 ufg 采到的栈是否正确。
+ * Shared parts of the C demos, which verify that the stacks ufg records are right.
  *
- * 关键路径上的函数都标记 NOINLINE，并以 -fno-omit-frame-pointer
- * -mno-omit-leaf-frame-pointer -fno-optimize-sibling-calls 编译，保证每层都有帧记录、
- * 不被尾调用优化合并。系统调用用内联汇编直接发起，不经过 libc：Ubuntu 22.04 的 libc
- * 没有帧指针，会在栈中造成缺口，干扰对 ufg 本身的验证。
+ * Functions on the key paths are NOINLINE and built with -fno-omit-frame-pointer
+ * -mno-omit-leaf-frame-pointer -fno-optimize-sibling-calls, so every level has a frame record and
+ * none merge through tail calls. Syscalls are made directly with inline assembly, not through libc:
+ * Ubuntu 22.04's libc has no frame pointers and would leave gaps that confuse checks of ufg itself.
  */
 #ifndef UFG_DEMO_H
 #define UFG_DEMO_H
 
-#ifndef _GNU_SOURCE /* clang++ 默认已定义 */
+#ifndef _GNU_SOURCE /* clang++ defines it already */
 #define _GNU_SOURCE
 #endif
 #include <stdint.h>
@@ -59,14 +59,14 @@ static inline long raw_syscall6(long n, long a, long b, long c, long d, long e, 
 #endif
 }
 
-/* 直接发起 nanosleep 系统调用（不经过 libc）。 */
+/* Makes the nanosleep syscall directly (not through libc). */
 static inline void raw_sleep_ms(long ms)
 {
 	struct timespec ts = { .tv_sec = ms / 1000, .tv_nsec = (ms % 1000) * 1000000L };
 	raw_syscall3(SYS_nanosleep, (long)&ts, 0, 0);
 }
 
-/* 纯计算的忙循环，不调用任何函数，保证采样落在调用者自身。 */
+/* A pure compute busy loop that calls nothing, so samples land in the caller itself. */
 static inline uint64_t burn(uint64_t iters, uint64_t seed)
 {
 	for (uint64_t i = 0; i < iters; i++)
@@ -74,7 +74,7 @@ static inline uint64_t burn(uint64_t iters, uint64_t seed)
 	return seed;
 }
 
-/* 演示程序默认无限运行，由测试脚本结束；也可传入秒数。 */
+/* Demos run forever by default and the test script ends them; a number of seconds may be given. */
 static inline double run_seconds(int argc, char **argv)
 {
 	return argc > 1 ? atof(argv[1]) : 1e9;

@@ -1,17 +1,17 @@
 /*
- * mutex 争用演示：验证 futex 唤醒路径（与管道不同，唤醒发生在 pthread_mutex_unlock 中）。
+ * Mutex contention demo: checks the futex wakeup path (unlike pipes, the wakeup happens in pthread_mutex_unlock).
  *
- *   线程 mx-holder : holder_loop → hold_a（持锁 60ms）→ holder_unlock_a → pthread_mutex_unlock
- *                    holder_loop → hold_b（持锁 30ms）→ holder_unlock_b → pthread_mutex_unlock
- *   线程 mx-waiter : waiter_loop → waiter_lock → pthread_mutex_lock（阻塞在 futex 上）
+ *   thread mx-holder : holder_loop → hold_a (holds the lock 60ms) → holder_unlock_a → pthread_mutex_unlock
+ *                    holder_loop → hold_b (holds the lock 30ms) → holder_unlock_b → pthread_mutex_unlock
+ *   thread mx-waiter : waiter_loop → waiter_lock → pthread_mutex_lock (blocks on the futex)
  *
- * 两次持锁之间 holder 休眠 2ms，让 waiter 拿到并释放锁。故意使用真正的 pthread mutex（而非裸 futex），
- * 因为要验证的正是经过 glibc 的真实路径。
- * 期望：
- *   wakeup  图：mx-waiter ← mx-holder，唤醒者栈 holder_unlock_a / holder_unlock_b → … → futex_wake → … → try_to_wake_up，约 2:1；
- *   offwake 图：阻塞侧 waiter_loop → waiter_lock → …(libc) → futex_wait → schedule，-- 之后是 holder_unlock_x 的栈。
+ * Between holds the holder sleeps 2ms so the waiter gets and releases the lock. A real pthread mutex (not a bare futex) on purpose,
+ * since the real path through glibc is what is being checked.
+ * Expected:
+ *   wakeup  graph: mx-waiter ← mx-holder, waker stacks holder_unlock_a / holder_unlock_b → … → futex_wake → … → try_to_wake_up, about 2:1;
+ *   offwake graph: blocked side waiter_loop → waiter_lock → …(libc) → futex_wait → schedule, then -- and the holder_unlock_x stack.
  */
-#include "demo.h" /* 先包含：其中定义了 _GNU_SOURCE */
+#include "demo.h" /* first: it defines _GNU_SOURCE */
 #include <pthread.h>
 
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
@@ -37,7 +37,7 @@ NOINLINE void waiter_loop(void)
 	while (!stop) {
 		waiter_lock();
 		pthread_mutex_unlock(&mu);
-		raw_sleep_ms(1); /* 让 holder 先拿到锁，waiter 随后阻塞 */
+		raw_sleep_ms(1); /* let the holder take the lock first; the waiter then blocks */
 	}
 }
 

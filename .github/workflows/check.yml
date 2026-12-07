@@ -1,8 +1,11 @@
-# 在 Linux 与 macOS 上运行 make check（gofmt、go vet、单元测试）；
-# Linux 上再以 root 运行 eBPF 集成测试（GitHub 托管的 runner 支持免密 sudo，内核带 BTF）。
+# Runs make check (gofmt, go vet, unit tests) on Linux and macOS;
+# on Linux it also runs the eBPF integration tests as root (GitHub-hosted runners have passwordless
+# sudo and kernels with BTF).
 #
-# 最后用本机 clang 编译 C 演示程序，以 root 采集并逐条核对栈（test/cdemo）。
-# runner 是 x86_64，因此这里也是 ufg 在 amd64 上的实测；arm64 由 make vm-test 在虚拟机上覆盖（见 README）。
+# Finally it builds the C demos with the local clang, records them as root and checks every stack
+# (test/cdemo).
+# The runner is x86_64, so this is also ufg's real test on amd64; arm64 is covered by make vm-test
+# on a VM (see README).
 name: check
 
 on:
@@ -26,15 +29,15 @@ jobs:
           go-version-file: go.mod
       - name: make check
         run: make check
-      # macOS 上不编译 Linux 专用的采集器代码；Linux 任务额外检查 arm64 版本
-      # （BPF 生成物按架构区分，runner 本身是 amd64）。
+      # macOS does not compile the Linux-only collector code; the Linux job also checks arm64
+      # (the BPF objects differ by architecture, and the runner itself is amd64).
       - name: go vet (linux/arm64)
         if: runner.os == 'Linux'
         run: GOOS=linux GOARCH=arm64 go vet ./...
       - name: eBPF integration tests (root)
         if: runner.os == 'Linux'
         env:
-          UFG_REQUIRE_ROOT_TESTS: "1" # 不是 root 时判失败，而不是跳过
+          UFG_REQUIRE_ROOT_TESTS: "1" # fail, rather than skip, when not root
         run: |
           uname -a
           ls -l /sys/kernel/btf/vmlinux
@@ -42,16 +45,17 @@ jobs:
           go test -c -o "$RUNNER_TEMP/symbolize.test" ./internal/symbolize
           go test -c -o "$RUNNER_TEMP/recipe.test" ./internal/recipe
           sudo --preserve-env=UFG_REQUIRE_ROOT_TESTS "$RUNNER_TEMP/collector.test" -test.v
-          # 配方：在已知负载上核对数值（cache-misses 在没有硬件计数器的 runner 上只检查错误说明）
+          # recipes: check values on known workloads (cache-misses only checks its error message on runners
+          # without hardware counters)
           sudo --preserve-env=UFG_REQUIRE_ROOT_TESTS "$RUNNER_TEMP/recipe.test" -test.v
-          # symbolize 的测试按相对路径读取 testdata/
+          # the symbolize tests read testdata/ by relative path
           cd internal/symbolize && sudo "$RUNNER_TEMP/symbolize.test" -test.v
       - name: C demo stack verification (root)
         if: runner.os == 'Linux'
         run: |
-          # clang 编译演示程序；systemtap-sdt-dev 提供 USDT 演示用的 <sys/sdt.h>
+          # clang builds the demos; systemtap-sdt-dev provides <sys/sdt.h> for the USDT demo
           sudo apt-get update -q && sudo apt-get install -yq clang systemtap-sdt-dev
           clang --version | head -1
           make build cdemo
-          # perf 不是必需的：没有时跳过与 perf 的交叉核对
+          # perf is optional: without it the cross-check against perf is skipped
           sudo bin/cdemo/run.sh bin/ufg 3

@@ -1,12 +1,12 @@
 /*
- * Off-CPU 演示：两条固定调用链交替睡眠，时长为 2:1。
+ * Off-CPU demo: two fixed call chains sleep in turn, durations 2:1.
  *
  *   main → sleep_a_outer → sleep_a_inner → nanosleep(60ms)
  *   main → sleep_b_outer → sleep_b_inner → nanosleep(30ms)
  *
- * 期望：off-cpu 火焰图中用户栈完整、按序出现，其后接内核的
- * nanosleep → hrtimer_nanosleep → do_nanosleep → schedule；阻塞时间约为 2:1，
- * 两者之和接近采集时长。
+ * Expected: in the off-cpu graph the user stacks appear whole and in order, followed by the kernel's
+ * nanosleep → hrtimer_nanosleep → do_nanosleep → schedule; blocked time about 2:1,
+ * adding up to about the recording time.
  */
 #include "demo.h"
 

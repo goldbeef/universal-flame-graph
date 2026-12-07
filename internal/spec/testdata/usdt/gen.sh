@@ -1,8 +1,8 @@
 #!/bin/bash
-# 生成 USDT 解析测试用的 ELF（arm64 PIE）：用真实的 <sys/sdt.h>，
-# 一个带信号量的探针展开在两处，一个不带信号量的探针在一处。
+# Builds the ELF file (arm64 PIE) for the USDT parsing tests with the real <sys/sdt.h>:
+# a probe with a semaphore expanded in two places, and one without a semaphore in one place.
 #
-# 用法（在仓库根目录先 make cdemo，确保有 bin/sysroot-arm64）：
+# Usage (run make cdemo at the repository root first, for bin/sysroot-arm64):
 #   internal/spec/testdata/usdt/gen.sh
 set -euo pipefail
 cd "$(dirname "$0")"

@@ -1,4 +1,4 @@
-/* 带信号量的探针：fix:start 展开在 a() 与 b() 两处。 */
+/* A probe with a semaphore: fix:start expanded in both a() and b(). */
 #define _SDT_HAS_SEMAPHORES 1
 #include <sys/sdt.h>
 

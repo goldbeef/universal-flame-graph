@@ -1,34 +1,35 @@
 #!/bin/bash
-# 在 Linux 虚拟机上构建、测试 ufg。
+# Builds and tests ufg on a Linux VM.
 #
-#   vm.sh connect                    建立（或复用）后台 SSH 连接
-#   vm.sh disconnect                 关闭后台连接
-#   vm.sh run  <命令>                以普通用户执行
-#   vm.sh sudo <命令>                以 root 执行
-#   vm.sh push <本地文件...> <远端>  rsync 到虚拟机
-#   vm.sh test [秒数]                完整流程：交叉编译 → 推送 → Go 集成测试（root 与普通用户）
-#                                    → C 演示程序栈校验（每项采集秒数，默认 5）
+#   vm.sh connect                    open (or reuse) the background SSH connection
+#   vm.sh disconnect                 close the background connection
+#   vm.sh run  <command>             run as the normal user
+#   vm.sh sudo <command>             run as root
+#   vm.sh push <local files...> <remote>  rsync to the VM
+#   vm.sh test [seconds]             the whole flow: cross-compile → push → Go integration tests (root
+#                                    and normal user) → C demo stack checks (seconds per demo, default 5)
 #
-# 连接信息来自 login 文件（默认仓库根目录的 login.ex，可用 UFG_VM_LOGIN 指定；该文件不入库）。
-# 两种写法：
-#   1. 按 `set <名字> "<值>"` 提供：
-#        user host port            必需
-#        ssh_password              可选；不设置时使用 SSH 密钥
-#        sudo_password             可选；不设置时要求免密 sudo
-#   2. 简单写法（如 x86.txt）：
-#        ssh USER@HOST [-p PORT]   端口默认 22
-#        pass: <SSH 密码>          可选；sudo 先试免密，不行时用同一个密码
-# 例如在另一台机器上测试：UFG_VM_LOGIN=x86.txt make vm-test
-# 密码只在运行时读取：SSH 密码由 expect 应答提示符，sudo 密码经标准输入交给 sudo -S，
-# 都不出现在命令行参数中，也不会写入任何文件。
+# Connection details come from a login file (login.ex at the repository root by default, or
+# UFG_VM_LOGIN; the file is not committed). Two forms:
+#   1. `set <name> "<value>"` lines:
+#        user host port            required
+#        ssh_password              optional; SSH keys when unset
+#        sudo_password             optional; passwordless sudo is required when unset
+#   2. the simple form (as in x86.txt):
+#        ssh USER@HOST [-p PORT]   port 22 by default
+#        pass: <SSH password>      optional; sudo tries passwordless first, then the same password
+# For example, to test on another machine: UFG_VM_LOGIN=x86.txt make vm-test
+# Passwords are only read at run time: expect answers the SSH prompt, and the sudo password goes to
+# sudo -S on standard input; neither appears in command-line arguments or gets written to any file.
 #
-# 其他环境变量：UFG_VM_DIR 虚拟机上的工作目录（默认 ~/ufg）。
+# Other environment: UFG_VM_DIR, the working directory on the VM (default ~/ufg).
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 LOGIN=${UFG_VM_LOGIN:-$ROOT/login.ex}
-REMOTE=${UFG_VM_DIR:-ufg} # 相对路径即相对远端用户的主目录
-# 连接状态（control socket、known_hosts）按 login 文件分开存放，默认的 login.ex 沿用 bin/.vm。
+REMOTE=${UFG_VM_DIR:-ufg} # relative paths are relative to the remote user's home
+# Connection state (control socket, known_hosts) is kept per login file; the default login.ex keeps
+# using bin/.vm.
 if [ "$LOGIN" = "$ROOT/login.ex" ]; then
 	STATE=$ROOT/bin/.vm
 else
@@ -46,7 +47,7 @@ if grep -q '^set user ' "$LOGIN"; then
 	VM_HOST=$(val host)
 	VM_PORT=$(val port)
 else
-	# 简单写法：ssh USER@HOST [-p PORT]
+	# simple form: ssh USER@HOST [-p PORT]
 	SIMPLE=1
 	line=$(grep -m1 -E '^[[:space:]]*ssh[[:space:]]' "$LOGIN" || true)
 	VM_USER=$(sed -nE 's/.*[[:space:]]([^[:space:]@]+)@([^[:space:]]+).*/\1/p' <<<"$line")
@@ -54,7 +55,7 @@ else
 	VM_PORT=$(sed -nE 's/.*[[:space:]]-p[[:space:]]*([0-9]+).*/\1/p' <<<"$line")
 	VM_PORT=${VM_PORT:-22}
 fi
-# 密码只在需要时读出，直接经管道交给使用者，不放进变量以外的地方。
+# Passwords are read only when needed and piped straight to their user, kept nowhere but variables.
 ssh_password() {
 	if [ -n "$SIMPLE" ]; then
 		sed -nE 's/^[[:space:]]*pass(word)?[[:space:]]*[:=][[:space:]]*//Ip' "$LOGIN" | head -1 | sed 's/[[:space:]]*$//'
@@ -64,7 +65,7 @@ ssh_password() {
 }
 [ -n "$VM_USER" ] && [ -n "$VM_HOST" ] && [ -n "$VM_PORT" ] || die "$LOGIN must set user, host and port"
 mkdir -p "$STATE"
-# 远端工作目录的绝对写法，供 sudo 下使用
+# the absolute path of the remote working directory, for use under sudo
 case $REMOTE in /*) RDIR=$REMOTE ;; *) RDIR="~$VM_USER/$REMOTE" ;; esac
 
 SSH_OPTS=(-o LogLevel=ERROR -o ControlPath="$SOCK" -o UserKnownHostsFile="$KNOWN" -o StrictHostKeyChecking=accept-new -p "$VM_PORT")
@@ -72,13 +73,14 @@ SSH=(ssh "${SSH_OPTS[@]}" "$VM_USER@$VM_HOST")
 
 connect() {
 	ssh "${SSH_OPTS[@]}" -O check "$VM_USER@$VM_HOST" 2>/dev/null && return
-	# expect 会把 ssh 的交互过程打到标准输出，丢掉它，免得混进调用者截获的命令输出
+	# expect prints the ssh session to stdout; drop it so it does not mix into command output callers capture
 	expect "$ROOT/scripts/vm/connect.exp" "$LOGIN" "$SOCK" "$KNOWN" >/dev/null || die "cannot connect to $VM_USER@$VM_HOST:$VM_PORT"
 }
 
 remote() { connect; "${SSH[@]}" "$*"; }
 
-# sudo_password 输出 sudo 要用的密码；为空表示免密 sudo。简单写法先试免密，结果缓存在 SUDO_MODE。
+# sudo_password prints the password for sudo; empty for passwordless sudo. The simple form tries
+# passwordless first and caches the result in SUDO_MODE.
 SUDO_MODE=
 sudo_password() {
 	if [ -z "$SIMPLE" ]; then
@@ -129,7 +131,7 @@ run_test() {
 	push "$ROOT/bin/cdemo/" "$REMOTE/cdemo/"
 
 	echo "==> Go integration tests (root)"
-	# 每个测试都跑完再判结果，不因前一个失败而跳过后面的
+	# run every test before judging, so one failure does not skip the rest
 	remote_sudo "cd $RDIR/linux && s=0; for t in collector symbolize recipe; do echo \"--- \$t\"; ./\$t.test || s=1; done; exit \$s" || status=1
 	echo "==> Go tests (unprivileged: file-owner checks only run as non-root)"
 	remote "cd $REMOTE/linux && ./symbolize.test" || status=1

@@ -1,5 +1,5 @@
-# usdt_demo 的 latency 验证：入口和出口都是 USDT（带信号量），按线程配对；
-# 程序名 usdt_demo 在 -p 指定的进程的内存映射中解析。
+# Latency check for usdt_demo: entry and exit are both USDT (with semaphores), paired by thread;
+# the program name usdt_demo resolves in the memory map of the process given with -p.
 apiVersion: ufg/v1
 name: usdt-demo-req
 title: "usdt_demo: request latency (req__start → req__done)"

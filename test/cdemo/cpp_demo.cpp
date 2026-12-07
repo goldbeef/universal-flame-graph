@@ -1,12 +1,12 @@
 /*
- * C++ 符号还原（demangle）演示：命名空间、类成员函数与模板。
+ * C++ demangling demo: namespaces, member functions and templates.
  *
- *   main → ufg::Engine::run_a → ufg::Worker<2>::spin   2 份计算
- *   main → ufg::Engine::run_b → ufg::Worker<1>::spin   1 份计算
+ *   main → ufg::Engine::run_a → ufg::Worker<2>::spin   2 units of work
+ *   main → ufg::Engine::run_b → ufg::Worker<1>::spin   1 unit of work
  *
- * 期望（默认 --demangle short）：火焰图中是上面的可读名字，而不是 _ZN3ufg6Engine5run_aEv 之类；
- * --demangle full 时带参数列表，如 ufg::Engine::run_a()。
- * 只用语言特性、不依赖 libstdc++（交叉编译用的 sysroot 中没有它）。
+ * Expected (default --demangle short): the readable names above, not _ZN3ufg6Engine5run_aEv and such;
+ * with --demangle full, parameter lists too, such as ufg::Engine::run_a().
+ * Language features only, no libstdc++ (the cross sysroot does not have it).
  */
 #include "demo.h"
 

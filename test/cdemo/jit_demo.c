@@ -1,12 +1,12 @@
 /*
- * JIT 符号演示：在运行时生成代码，并像 JIT 运行时那样写 /tmp/perf-<pid>.map。
+ * JIT symbol demo: generates code at run time and writes /tmp/perf-<pid>.map like a JIT runtime.
  *
- *   main → jit_outer → jit_call → [JIT] jit_spin_a   每轮 2 份
- *   main → jit_outer → jit_call → [JIT] jit_spin_b   每轮 1 份
+ *   main → jit_outer → jit_call → [JIT] jit_spin_a   2 units per round
+ *   main → jit_outer → jit_call → [JIT] jit_spin_b   1 unit per round
  *
- * 两段 JIT 代码内容相同（一个自减循环），位于匿名可执行映射中的不同地址，只能靠 perf map 区分。
- * 它们没有帧记录，jit_call 依赖 LR 补帧才能出现在栈中。
- * 收到 SIGTERM / SIGINT 时删除 perf map 后退出。
+ * Both JIT functions are identical (a countdown loop) at different addresses of an anonymous executable mapping; only the perf map tells them apart.
+ * They have no frame records, so jit_call only appears in the stack when the LR frame is inserted.
+ * On SIGTERM / SIGINT it deletes the perf map and exits.
  */
 #include "demo.h"
 #include <signal.h>
@@ -44,7 +44,7 @@ NOINLINE void jit_outer(spin_fn f, long n) { jit_call(f, n); __asm__ volatile(""
 
 int main(int argc, char **argv)
 {
-	/* 两个函数放在不同的页，地址相距足够远。 */
+	/* The two functions live on different pages, far enough apart. */
 	char *code = mmap(NULL, 2 * 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	if (code == MAP_FAILED)
 		return 1;

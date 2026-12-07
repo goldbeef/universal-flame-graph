@@ -1,13 +1,13 @@
 /*
- * 无帧记录叶子函数演示：验证叶子的直接调用者不会从用户栈中丢失。
+ * Leaf functions without frame records: checks that the leaf's direct caller is not lost from user stacks.
  *
- *   main → spin_outer  → spin_mid  → naked_spin       在用户态自旋（on-cpu）
- *   main → sleep_outer → sleep_mid → naked_nanosleep  直接发起 nanosleep（off-cpu）
+ *   main → spin_outer  → spin_mid  → naked_spin       spins in user space (on-cpu)
+ *   main → sleep_outer → sleep_mid → naked_nanosleep  calls nanosleep directly (off-cpu)
  *
- * naked_* 是 naked 函数：没有序言，不建立帧记录，返回地址只在 LR（arm64 x30）或栈顶 [sp]（x86_64）中。
- * 仅靠帧指针回溯时会得到 main → *_outer → naked_*，中间的 *_mid 丢失；
- * ufg 记录 LR 后应还原出完整的 main → *_outer → *_mid → naked_*。
- * 两段交替运行，各占约一半时间。
+ * naked_* are naked functions: no prologue, no frame record, the return address only in the LR (arm64 x30) or at [sp] (x86_64).
+ * A frame-pointer walk alone gives main → *_outer → naked_*, losing *_mid;
+ * with the LR recorded, ufg must restore the whole main → *_outer → *_mid → naked_*.
+ * The two alternate, about half the time each.
  */
 #include "demo.h"
 #include <time.h>

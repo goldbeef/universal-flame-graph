@@ -1,5 +1,5 @@
-# probe_demo 的 latency 验证：同一个 spec 中两个 uprobe / uretprobe 成对的探针，
-# 程序名 probe_demo 在 -p 指定的进程的内存映射中解析。
+# Latency check for probe_demo: two uprobe / uretprobe pairs in one spec;
+# the program name probe_demo resolves in the memory map of the process given with -p.
 apiVersion: ufg/v1
 name: probe-demo-ops
 title: "probe_demo: slow_op vs fast_op latency"

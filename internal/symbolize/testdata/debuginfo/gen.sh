@@ -1,7 +1,8 @@
 #!/bin/sh
-# 生成调试文件测试样本（需要支持 aarch64 的 clang、lld 与 llvm-objcopy；macOS 上用 Homebrew 的 llvm 和 lld）：
-#   lib.so        已 strip，只有 .dynsym（exported_fn），带 build-id 与 .gnu_debuglink=lib.so.debug
-#   lib.so.debug  只含调试信息的文件，.symtab 中有静态函数 hidden_fn
+# Builds the debug file test samples (needs clang with aarch64, lld and llvm-objcopy; Homebrew's llvm
+# and lld on macOS):
+#   lib.so        stripped, only .dynsym (exported_fn), with a build-id and .gnu_debuglink=lib.so.debug
+#   lib.so.debug  debug info only, with the static function hidden_fn in .symtab
 set -e
 cd "$(dirname "$0")"
 LLVM=${LLVM:-$(brew --prefix llvm)/bin}

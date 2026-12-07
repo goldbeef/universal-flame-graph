@@ -1,4 +1,4 @@
-/* usdt_demo 中不带信号量的探针（见 usdt_demo.c）。 */
+/* The probe of usdt_demo without a semaphore (see usdt_demo.c). */
 #include <sys/sdt.h>
 #include "demo.h"
 

@@ -1,18 +1,18 @@
 /*
- * Wakeup / Off-Wake 演示：两个线程通过管道交替唤醒。
+ * Wakeup / off-wake demo: two threads wake each other in turn through a pipe.
  *
- *   线程 ufg-reader : reader_outer → reader_inner → read(pipe)       （阻塞等待）
- *   线程 ufg-writer : writer_outer → writer_wait  → nanosleep(50ms)
- *                     writer_outer → writer_notify → write(pipe)     （唤醒 reader）
+ *   thread ufg-reader : reader_outer → reader_inner → read(pipe)       (blocks)
+ *   thread ufg-writer : writer_outer → writer_wait  → nanosleep(50ms)
+ *                       writer_outer → writer_notify → write(pipe)     (wakes the reader)
  *
- * 期望：
- *   wakeup  图：ufg-reader → ufg-writer → … writer_outer → writer_notify → 内核 write 路径
- *               → pipe_write → … → try_to_wake_up（叶子）
- *   offwake 图：ufg-reader … reader_outer → reader_inner → 内核 read 路径 → pipe_read → … → schedule
+ * Expected:
+ *   wakeup  graph: ufg-reader → ufg-writer → … writer_outer → writer_notify → kernel write path
+ *                  → pipe_write → … → try_to_wake_up (the leaf)
+ *   offwake graph: ufg-reader … reader_outer → reader_inner → kernel read path → pipe_read → … → schedule
  *               → "--" → try_to_wake_up … pipe_write … vfs_write → writer_notify → writer_outer … → ufg-writer
- *   两种图中这条路径的权重都接近采集时长（reader 几乎一直在等）。
+ *   In both graphs this path weighs about the recording time (the reader waits almost all the time).
  */
-#include "demo.h" /* 先包含：其中定义了 _GNU_SOURCE */
+#include "demo.h" /* first: it defines _GNU_SOURCE */
 #include <pthread.h>
 #include <unistd.h>
 
@@ -39,7 +39,7 @@ NOINLINE void writer_outer(void)
 		writer_wait();
 		writer_notify();
 	}
-	close(fds[1]); /* reader 读到 EOF 后退出 */
+	close(fds[1]); /* the reader exits on EOF */
 }
 
 static void *reader_main(void *arg)

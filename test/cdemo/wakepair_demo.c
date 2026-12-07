@@ -1,19 +1,19 @@
 /*
- * 唤醒配对演示：验证 wakeup / offwake 不会把唤醒关系张冠李戴。
+ * Wakeup pairing demo: checks that wakeup / offwake never mix up who woke whom.
  *
- *   线程 pr-reader  : reader_loop → reader_a_wait → read(pipe A)   被 waker_a 唤醒，约等 60ms
- *                     reader_loop → reader_b_wait → read(pipe B)   被 waker_b 唤醒，约等 30ms
- *   线程 pr-waker-a : waker_a_outer → (等令牌) → sleep 60ms → waker_a_notify → write(pipe A)
- *   线程 pr-waker-b : waker_b_outer → (等令牌) → sleep 30ms → waker_b_notify → write(pipe B)
+ *   thread pr-reader  : reader_loop → reader_a_wait → read(pipe A)   woken by waker_a after ~60ms
+ *                       reader_loop → reader_b_wait → read(pipe B)   woken by waker_b after ~30ms
+ *   thread pr-waker-a : waker_a_outer → (wait for a token) → sleep 60ms → waker_a_notify → write(pipe A)
+ *   thread pr-waker-b : waker_b_outer → (wait for a token) → sleep 30ms → waker_b_notify → write(pipe B)
  *
- * reader 进入等待前先给对应的 waker 发令牌，保证每次只有「正确的」waker 去唤醒它。
- * 期望：
- *   wakeup  图：pr-reader ← pr-waker-a 的栈只含 waker_a_*，pr-reader ← pr-waker-b 只含 waker_b_*，
- *               两者权重约 2:1，合计接近采集时长；
- *   offwake 图：reader_a_wait 只与 waker_a_notify 配对，reader_b_wait 只与 waker_b_notify 配对，
- *               交叉配对的权重为 0。
+ * Before waiting, the reader hands a token to the matching waker, so only the "right" waker wakes it each time.
+ * Expected:
+ *   wakeup  graph: pr-reader ← pr-waker-a stacks contain only waker_a_*, pr-reader ← pr-waker-b only waker_b_*,
+ *                  weights about 2:1, adding up to about the recording time;
+ *   offwake graph: reader_a_wait pairs only with waker_a_notify, reader_b_wait only with waker_b_notify,
+ *                  and crossed pairs weigh 0.
  */
-#include "demo.h" /* 先包含：其中定义了 _GNU_SOURCE */
+#include "demo.h" /* first: it defines _GNU_SOURCE */
 #include <pthread.h>
 #include <unistd.h>
 
@@ -67,5 +67,5 @@ int main(int argc, char **argv)
 	pthread_create(&b, NULL, waker_b_main, NULL);
 	pthread_create(&r, NULL, reader_main, NULL);
 	raw_sleep_ms((long)(run_seconds(argc, argv) * 1000 > 2e9 ? 2e9 : run_seconds(argc, argv) * 1000));
-	return 0; /* 进程退出时所有线程随之结束 */
+	return 0; /* all threads end with the process */
 }

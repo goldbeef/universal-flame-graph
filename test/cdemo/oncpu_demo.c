@@ -1,15 +1,15 @@
 /*
- * On-CPU 演示：两条固定调用链交替执行，计算量为 2:1。
+ * On-CPU demo: two fixed call chains run in turn, work 2:1.
  *
- *   main → path_a_outer → path_a_middle → path_a_leaf   （2 份计算）
- *   main → path_b_outer → path_b_middle → path_b_leaf   （1 份计算）
+ *   main → path_a_outer → path_a_middle → path_a_leaf   (2 units of work)
+ *   main → path_b_outer → path_b_middle → path_b_leaf   (1 unit of work)
  *
- * 期望：on-cpu 火焰图中两条链各自完整、按序出现，样本数约为 2:1。
+ * Expected: in the on-cpu graph both chains appear whole and in order, samples about 2:1.
  */
 #include <stdio.h>
 #include "demo.h"
 
-#define UNIT (20ULL * 1000 * 1000) /* 一份计算的迭代次数 */
+#define UNIT (20ULL * 1000 * 1000) /* iterations per unit of work */
 
 volatile uint64_t sink;
 

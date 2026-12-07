@@ -59,7 +59,8 @@ record cpp_demo       oncpu     cpp-full --demangle full
 record jit_demo       oncpu     jit
 # 自定义探针：一行式 uprobe（count 与 arg），以及 YAML spec 中成对的 uprobe / uretprobe（latency）
 record probe_demo     uprobe:libc:malloc probe-malloc-count
-record probe_demo     uprobe:libc:malloc probe-malloc-bytes --value arg1
+# 配方 malloc-bytes 等同于 uprobe:libc:malloc --value arg1
+record probe_demo     --recipe=malloc-bytes probe-malloc-bytes
 record probe_demo     -f=probe_latency.yaml probe-latency
 # USDT：带信号量的 req__start（两处）、不带信号量的 tick 计数，以及 req__start → req__done 的 latency
 record usdt_demo      usdt:usdt_demo:ufgdemo:req__start usdt-req-count

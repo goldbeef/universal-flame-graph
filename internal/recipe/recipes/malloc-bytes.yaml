@@ -1,0 +1,19 @@
+apiVersion: ufg/v1
+kind: Recipe
+name: malloc-bytes
+summary: 谁在申请内存（malloc 字节数，按调用栈）
+description: |
+  每次 malloc 按申请的字节数计入。只统计申请，不知道是否释放：用来找分配热点，不是泄漏检测。
+  malloc 很频繁时开销可观，预探测会给出建议；一般配合 -p 使用。
+  使用 jemalloc / tcmalloc 等分配器的程序，用 --set lib= 指向它们的库。
+keywords: [malloc, 内存, memory, 分配, alloc, allocation, 申请, heap, 堆, 内存增长, bytes]
+params:
+  lib: {type: string, default: libc, help: 提供 malloc 的库（库名或路径）}
+spec: |
+  probes:
+    - name: malloc
+      entry: uprobe:{{ .lib }}:malloc
+  value: {mode: arg, arg: 1}
+  unit: bytes
+  stack: user
+  palette: mem

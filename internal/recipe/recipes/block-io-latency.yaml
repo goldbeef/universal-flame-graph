@@ -1,0 +1,23 @@
+apiVersion: ufg/v1
+kind: Recipe
+name: block-io-latency
+summary: 块设备 I/O 延迟（下发到完成），按下发时的调用栈
+description: |
+  从请求下发给驱动（block_rq_issue）到完成（block_rq_complete），按设备号与扇区配对，
+  而不是按线程：完成发生在中断里。
+  局限：栈是下发时的栈。同步 I/O 多在发起的进程里下发，栈指向业务代码；缓冲写、预读与合并
+  后的请求常由 kworker、jbd2 等内核线程下发，栈只到内核。请求在下发前被合并时，完成报告的
+  扇区可能对不上，这些请求不计入（入口表是 LRU，不会被占满）。
+keywords: [block, 块设备, 磁盘, disk, io, i/o, 延迟, latency, 慢盘, iops, 读写慢, 存储, storage]
+params:
+  min: {type: duration, default: "0", help: 只统计不短于它的请求，例如 5ms}
+spec: |
+  probes:
+    - name: blk
+      entry: tracepoint:block:block_rq_issue
+      exit:  tracepoint:block:block_rq_complete
+      match: [dev, sector]
+  value: {mode: latency}
+  filter: {min: {{ .min }}}
+  stack: user+kernel
+  palette: io

@@ -1,0 +1,6 @@
+apiVersion: ufg/v1
+kind: Recipe
+name: offwake
+summary: 阻塞与唤醒连在一起：等待者的栈接上唤醒者的栈
+keywords: [offwake, 阻塞与唤醒, 唤醒, 等锁, 谁持有锁, lock holder, 依赖, 等谁]
+builtin: offwake

@@ -1,0 +1,17 @@
+apiVersion: ufg/v1
+kind: Recipe
+name: cpu
+summary: CPU 时间花在哪里（按频率采样运行中的栈）
+description: |
+  软件 perf 事件 cpu-clock，按频率在每个 CPU 上采样，与内置的 oncpu 图相同。
+keywords: [cpu, 占用, 高, 热点, hot, 慢, 计算, 性能, perf, on-cpu, oncpu, 耗 cpu, 负载]
+params:
+  freq: {type: int, default: "99", help: 每个 CPU 每秒采样次数}
+spec: |
+  probes:
+    - name: cpu
+      entry: perf:sw:cpu-clock
+  value: {mode: count}
+  sampling: {freq: {{ .freq }}}
+  stack: user+kernel
+  palette: hot

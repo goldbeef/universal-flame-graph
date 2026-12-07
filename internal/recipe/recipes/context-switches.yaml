@@ -1,0 +1,18 @@
+apiVersion: ufg/v1
+kind: Recipe
+name: context-switches
+summary: 谁在频繁切换上下文（按调用栈计数）
+description: |
+  软件 perf 事件 context-switches：每次线程被切下 CPU（主动阻塞或被抢占）记一次。
+  看「切换得多」用它，看「等得久」用 offcpu。
+keywords: [context switch, 上下文切换, 切换, cs, 调度, schedule, 抢占, preempt, 线程多]
+params:
+  every: {type: int, default: "1", help: 每 N 次切换记录一次}
+spec: |
+  probes:
+    - name: cs
+      entry: perf:sw:context-switches
+  value: {mode: count}
+  sampling: {every: {{ .every }}}
+  stack: user+kernel
+  palette: wakeup

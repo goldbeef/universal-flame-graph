@@ -40,7 +40,10 @@ jobs:
           ls -l /sys/kernel/btf/vmlinux
           go test -c -o "$RUNNER_TEMP/collector.test" ./internal/collector
           go test -c -o "$RUNNER_TEMP/symbolize.test" ./internal/symbolize
+          go test -c -o "$RUNNER_TEMP/recipe.test" ./internal/recipe
           sudo --preserve-env=UFG_REQUIRE_ROOT_TESTS "$RUNNER_TEMP/collector.test" -test.v
+          # 配方：在已知负载上核对数值（cache-misses 在没有硬件计数器的 runner 上只检查错误说明）
+          sudo --preserve-env=UFG_REQUIRE_ROOT_TESTS "$RUNNER_TEMP/recipe.test" -test.v
           # symbolize 的测试按相对路径读取 testdata/
           cd internal/symbolize && sudo "$RUNNER_TEMP/symbolize.test" -test.v
       - name: C demo stack verification (root)

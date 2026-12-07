@@ -1,0 +1,20 @@
+apiVersion: ufg/v1
+kind: Recipe
+name: syscall-latency
+summary: 系统调用耗时（按调用栈）
+description: |
+  每个系统调用从进入到返回的时间，按发起调用的用户栈与内核入口汇总。阻塞类调用（read、
+  poll、futex 等）的等待时间也计在内：宽的方块可能是「慢」，也可能只是「在等」，结合
+  offcpu 图区分。全系统采集时事件很多，建议用 -p 限定进程。
+keywords: [syscall, 系统调用, 慢, latency, 耗时, 延迟, slow, 内核调用]
+params:
+  min: {type: duration, default: "0", help: 只统计不短于它的调用，例如 1ms}
+spec: |
+  probes:
+    - name: syscall
+      entry: tracepoint:raw_syscalls:sys_enter
+      exit:  tracepoint:raw_syscalls:sys_exit
+  value: {mode: latency}
+  filter: {min: {{ .min }}}
+  stack: user+kernel
+  palette: io

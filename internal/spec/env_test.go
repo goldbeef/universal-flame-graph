@@ -28,6 +28,25 @@ format:
 print fmt: "%d,%d %s %u (%s) %llu + %u %s,%u,%u [%s]"
 `
 
+// 取自 Ubuntu 24.04（6.8）arm64。
+const blockRqCompleteFormat = `name: block_rq_complete
+ID: 1120
+format:
+	field:unsigned short common_type;	offset:0;	size:2;	signed:0;
+	field:unsigned char common_flags;	offset:2;	size:1;	signed:0;
+	field:unsigned char common_preempt_count;	offset:3;	size:1;	signed:0;
+	field:int common_pid;	offset:4;	size:4;	signed:1;
+
+	field:dev_t dev;	offset:8;	size:4;	signed:0;
+	field:sector_t sector;	offset:16;	size:8;	signed:0;
+	field:unsigned int nr_sector;	offset:24;	size:4;	signed:0;
+	field:int error;	offset:28;	size:4;	signed:1;
+	field:char rwbs[8];	offset:32;	size:8;	signed:0;
+	field:__data_loc char[] cmd;	offset:40;	size:4;	signed:0;
+
+print fmt: "%d,%d %s (%s) %llu + %u [%d]"
+`
+
 const sysExitReadFormat = `name: sys_exit_read
 format:
 	field:unsigned short common_type;	offset:0;	size:2;	signed:0;

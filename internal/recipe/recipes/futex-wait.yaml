@@ -1,0 +1,20 @@
+apiVersion: ufg/v1
+kind: Recipe
+name: futex-wait
+summary: 锁等待：在 futex 上等了多久（按等待者的调用栈）
+description: |
+  pthread mutex / 条件变量 / Go、Java 运行时的锁在争用时都会进入 futex 等待。宽度是在
+  futex_wait 里等待的时间，栈是等待者的。要看「是谁占着锁」，用 offwake（唤醒者）。
+keywords: [futex, 锁, lock, mutex, 争用, 竞争, 锁竞争, contention, 等待, wait, 死锁, 卡住, 条件变量]
+requires: {kernel: "5.16"}
+params:
+  min: {type: duration, default: "0", help: 只统计不短于它的等待，例如 100us}
+spec: |
+  probes:
+    - name: futex
+      entry: kprobe:futex_wait
+      exit:  kretprobe:futex_wait
+  value: {mode: latency}
+  filter: {min: {{ .min }}}
+  stack: user+kernel
+  palette: offwake

@@ -87,7 +87,7 @@ run_test() {
 	push "$ROOT/bin/cdemo/" "$REMOTE/cdemo/"
 
 	echo "==> Go integration tests (root)"
-	remote_sudo "cd $RDIR/linux && ./collector.test && ./symbolize.test" || status=1
+	remote_sudo "cd $RDIR/linux && ./collector.test && ./symbolize.test && ./recipe.test" || status=1
 	echo "==> Go tests (unprivileged: file-owner checks only run as non-root)"
 	remote "cd $REMOTE/linux && ./symbolize.test" || status=1
 

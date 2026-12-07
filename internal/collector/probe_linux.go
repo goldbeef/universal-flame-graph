@@ -12,6 +12,7 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
+	"golang.org/x/sys/unix"
 
 	"ufg/internal/profile"
 	"ufg/internal/spec"
@@ -112,8 +113,11 @@ func (c *probeCollector) startProbe(base *ebpf.CollectionSpec, id uint32, o Opti
 
 // progFor 返回挂在 pt 上、承担 role（event / entry / exit）的程序名。
 func progFor(pt spec.Point, role string) string {
-	if pt.Kind == spec.KindTracepoint {
+	switch pt.Kind {
+	case spec.KindTracepoint:
 		return "tp_" + role
+	case spec.KindPerf:
+		return "pe_" + role // 只有 pe_event：perf 探针只用于 count
 	}
 	return "kp_" + role
 }
@@ -121,11 +125,16 @@ func progFor(pt spec.Point, role string) string {
 func (c *probeCollector) probeVars(id uint32, p spec.Probe, o Options) (map[string]any, error) {
 	v := commonVars(o)
 	// 事件常发生在中断上下文中，此时的当前任务可能是 idle（tid 0），不能像调度类图那样默认丢弃。
-	v["include_idle"] = true
+	// perf 事件（如 cpu-clock）与 on-cpu 图一致：idle 默认不计入。
+	v["include_idle"] = p.EntryPoint.Kind != spec.KindPerf || o.IncludeIdle
 	v["probe_id"] = id
 	v["min_value"] = c.spec.Filter.MinValue
 	v["max_value"] = c.spec.Filter.MaxValue
 	v["sample_every"] = c.spec.Sampling.Every
+	if p.EntryPoint.Kind == spec.KindPerf {
+		v["sample_every"] = uint32(1) // 内核已按周期 / 频率采样
+		v["event_weight"] = c.spec.Weight(p)
+	}
 	var comm [16]byte
 	copy(comm[:], c.spec.Filter.Comm)
 	v["targ_comm"] = comm
@@ -133,6 +142,10 @@ func (c *probeCollector) probeVars(id uint32, p spec.Probe, o Options) (map[stri
 	v["uprobe_entry"] = p.EntryPoint.Kind == spec.KindUprobe
 	if o.PID == 0 && o.TID == 0 {
 		v["self_tgid"] = uint32(os.Getpid())
+	}
+
+	if err := c.matchVars(v, p); err != nil {
+		return nil, err
 	}
 
 	switch c.spec.Value.Mode {
@@ -157,13 +170,42 @@ func (c *probeCollector) probeVars(id uint32, p spec.Probe, o Options) (map[stri
 	return v, nil
 }
 
+// matchVars 写入按值配对的参数：每个键在入口、出口上分别怎么读（参数序号或 tracepoint 字段）。
+func (c *probeCollector) matchVars(v map[string]any, p spec.Probe) error {
+	v["match_n"] = uint32(len(p.MatchKeys))
+	for _, side := range []struct {
+		prefix string
+		pt     spec.Point
+	}{{"entry_", p.EntryPoint}, {"exit_", p.ExitPoint}} {
+		var src, off, size [spec.MaxMatch]uint32
+		for i, k := range p.MatchKeys {
+			if k.Arg > 0 {
+				src[i], off[i], size[i] = valArg, uint32(k.Arg), 8
+				continue
+			}
+			fld, err := c.env.TracepointField(side.pt, k.Field)
+			if err != nil {
+				return fmt.Errorf("match: %s: %w", side.pt, err)
+			}
+			src[i], off[i], size[i] = valField, fld.Offset, fld.Size
+		}
+		v[side.prefix+"match_src"] = src
+		v[side.prefix+"match_off"] = off
+		v[side.prefix+"match_size"] = size
+	}
+	return nil
+}
+
 // attach 把 prog 挂到 pt 上。USDT 探针可能有多个位置，每处一个 link；出错时返回已挂上的部分。
 func (c *probeCollector) attach(prog *ebpf.Program, pt spec.Point, o Options) ([]link.Link, error) {
 	if prog == nil {
 		return nil, errors.New("BPF program not loaded")
 	}
-	if pt.Kind == spec.KindUSDT {
+	switch pt.Kind {
+	case spec.KindUSDT:
 		return c.attachUSDT(prog, pt, o)
+	case spec.KindPerf:
+		return nil, c.attachPerf(prog, pt)
 	}
 	var (
 		l   link.Link
@@ -202,6 +244,26 @@ func (c *probeCollector) attach(prog *ebpf.Program, pt spec.Point, o Options) ([
 		return nil, fmt.Errorf("attach %s: %w", pt, err)
 	}
 	return []link.Link{l}, nil
+}
+
+// attachPerf 在每个 CPU 上打开 perf 事件并挂上 prog；fd 记在 session 中，stop 时关闭。
+func (c *probeCollector) attachPerf(prog *ebpf.Program, pt spec.Point) error {
+	e, ok := spec.LookupPerf(pt)
+	if !ok {
+		return fmt.Errorf("unknown perf event %s", pt)
+	}
+	freq, period := c.spec.PerfSampling(spec.Probe{EntryPoint: pt})
+	attr := unix.PerfEventAttr{Type: e.Type, Config: e.Config, Sample: period}
+	if freq > 0 {
+		attr.Sample, attr.Bits = freq, unix.PerfBitFreq
+	}
+	if err := c.s.openPerfEventsProg(prog, attr); err != nil {
+		if e.Type == 0 && (errors.Is(err, unix.ENOENT) || errors.Is(err, unix.EOPNOTSUPP)) {
+			return fmt.Errorf("attach %s: %w (hardware counters are often unavailable in VMs)", pt, err)
+		}
+		return fmt.Errorf("attach %s: %w", pt, err)
+	}
+	return nil
 }
 
 // attachUSDT 在探针的每个位置上挂 uprobe（按文件偏移）。有信号量的探针把信号量的文件偏移
@@ -292,7 +354,13 @@ func (c *probeCollector) Collect(sym symbolize.Symbolizer) (*profile.Profile, er
 		"mode":  c.spec.Value.Mode,
 		"title": c.spec.DisplayTitle(),
 	}
-	if c.spec.Sampling.Every > 1 {
+	// 只有 cpu-clock 一个探针、按频率采样时，样本数可以换算成 CPU 时间（与 on-cpu 图一致）。
+	if ps := c.spec.Probes; len(ps) == 1 && ps[0].EntryPoint == (spec.Point{Kind: spec.KindPerf, Target: "sw", Symbol: "cpu-clock"}) {
+		if freq, _ := c.spec.PerfSampling(ps[0]); freq > 0 {
+			meta[profile.MetaFrequency] = profile.FormatFrequency(freq)
+		}
+	}
+	if c.spec.Sampling.Every > 1 && !c.spec.HasPerf() {
 		meta["every"] = strconv.FormatUint(uint64(c.spec.Sampling.Every), 10)
 	}
 	return &profile.Profile{
@@ -315,7 +383,9 @@ func Precheck(s *spec.ProbeSpec, o Options, sym symbolize.Symbolizer, d time.Dur
 	cp.Value = spec.Value{Mode: spec.ModeCount}
 	cp.Unit = ""
 	cp.Filter.Min, cp.Filter.Max = "", ""
-	cp.Sampling.Every = 1
+	if !s.HasPerf() {
+		cp.Sampling.Every = 1
+	}
 	if err := cp.Validate(); err != nil {
 		return nil, err
 	}

@@ -15,6 +15,7 @@ const (
 	KindUretprobe  Kind = "uretprobe"
 	KindTracepoint Kind = "tracepoint"
 	KindUSDT       Kind = "usdt" // 用户态静态探针（.note.stapsdt），挂在探针所在的地址上
+	KindPerf       Kind = "perf" // perf 事件（软件 / 硬件计数器），按周期或频率采样
 )
 
 // Point 是解析后的探针点，例如 kprobe:vfs_fsync_range、uprobe:/usr/lib/libc.so.6:malloc、
@@ -29,6 +30,7 @@ type Point struct {
 	// uprobe / uretprobe / usdt：可执行文件或库。可以是绝对路径、库名（如 libc，按目标进程的映射或
 	// 系统库目录解析），或 pid:N（该进程的主程序）。
 	// tracepoint：类别（CAT）。
+	// perf：sw 或 hw。
 	Target string
 	// usdt：provider。
 	Provider string
@@ -78,10 +80,24 @@ func ParsePoint(s string) (Point, error) {
 		if !validSymbol(p.Provider) {
 			return Point{}, fmt.Errorf("probe point %q: bad provider", s)
 		}
-	case "perf", "builtin":
-		return Point{}, fmt.Errorf("probe point %q: %s probes are not supported yet", s, kind)
+	case KindPerf:
+		typ, name, ok := strings.Cut(rest, ":")
+		if !ok || strings.Contains(name, ":") {
+			return Point{}, fmt.Errorf("probe point %q: want perf:sw:EVENT or perf:hw:EVENT", s)
+		}
+		if _, ok := PerfEvents[typ]; !ok {
+			return Point{}, fmt.Errorf("probe point %q: perf type %q: want sw or hw", s, typ)
+		}
+		name = canonicalPerf(name)
+		if _, ok := PerfEvents[typ][name]; !ok {
+			return Point{}, fmt.Errorf("probe point %q: unknown %s event (known: %s)", s, typ, strings.Join(PerfEventNames(typ), ", "))
+		}
+		// 事件名含 '-'，不走下面的符号名检查。
+		return Point{Kind: KindPerf, Target: typ, Symbol: name}, nil
+	case "builtin":
+		return Point{}, fmt.Errorf("probe point %q: builtin graphs are used as recipes (ufg record --recipe NAME), not as probes", s)
 	default:
-		return Point{}, fmt.Errorf("probe point %q: unknown type %q (want kprobe, kretprobe, uprobe, uretprobe, tracepoint or usdt)", s, kind)
+		return Point{}, fmt.Errorf("probe point %q: unknown type %q (want kprobe, kretprobe, uprobe, uretprobe, tracepoint, usdt or perf)", s, kind)
 	}
 	if !validSymbol(p.Symbol) || (p.Target != "" && strings.ContainsAny(p.Target, " \t;")) {
 		return Point{}, fmt.Errorf("probe point %q: bad name", s)

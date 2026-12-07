@@ -18,6 +18,8 @@ func TestParsePoint(t *testing.T) {
 		"usdt:/usr/sbin/mysqld:mysql:query__start":           {Kind: KindUSDT, Target: "/usr/sbin/mysqld", Provider: "mysql", Symbol: "query__start"},
 		"usdt:pid:42:python:function__entry":                 {Kind: KindUSDT, Target: "pid:42", Provider: "python", Symbol: "function__entry"},
 		"usdt:libpthread:libpthread:mutex_acquired":          {Kind: KindUSDT, Target: "libpthread", Provider: "libpthread", Symbol: "mutex_acquired"},
+		"perf:sw:page-faults":                                {Kind: KindPerf, Target: "sw", Symbol: "page-faults"},
+		"perf:hw:cache-misses":                               {Kind: KindPerf, Target: "hw", Symbol: "cache-misses"},
 	}
 	for in, want := range good {
 		got, err := ParsePoint(in)
@@ -37,7 +39,12 @@ func TestParsePoint(t *testing.T) {
 		"uprobe:pid:12a:f":          "bad pid",
 		"tracepoint:block":          "CATEGORY:NAME",
 		"tracepoint:a:b:c":          "CATEGORY:NAME",
-		"perf:sw:page-faults":       "not supported yet",
+		"perf:sw":                   "perf:sw:EVENT",
+		"perf:xx:cycles":            "want sw or hw",
+		"perf:sw:cycles":            "unknown sw event",
+		"perf:hw:cache-misss":       "known: branch-misses",
+		"perf:sw:a:b":               "perf:sw:EVENT",
+		"builtin:offcpu":            "used as recipes",
 		"usdt:/bin/x:n":             "usdt:PATH:PROVIDER:NAME",
 		"usdt:/bin/x::n":            "usdt:PATH:PROVIDER:NAME",
 		"usdt:pid:4x:p:n":           "bad pid",
@@ -125,7 +132,12 @@ func TestInvalid(t *testing.T) {
 		{head + "probes: [{entry: 'kprobe:f', exit: 'uretprobe:/bin/x:f'}]\nvalue: {mode: latency}\n", "cannot pair with a kernel entry"},
 		{head + "probes: [{entry: 'uprobe:/bin/x:f', exit: 'kretprobe:f'}]\nvalue: {mode: latency}\n", "cannot pair with a user entry"},
 		{head + "probes: [{entry: 'kprobe:f', exit: 'kretprobe:f'}]\n", "exit is only used with mode latency"},
-		{head + "probes: [{entry: 'tracepoint:a:b', exit: 'tracepoint:a:c', match: 'field:rq'}]\nvalue: {mode: latency}\n", "match"},
+		{head + "probes: [{entry: 'tracepoint:a:b', match: dev}]\n", "needs mode latency"},
+		{head + "probes: [{entry: 'tracepoint:a:b', exit: 'tracepoint:a:c', match: [a, b, c]}]\nvalue: {mode: latency}\n", "at most 2 keys"},
+		{head + "probes: [{entry: 'kprobe:f', exit: 'kretprobe:f', match: arg1}]\nvalue: {mode: latency}\n", "kretprobe:f has no arguments"},
+		{head + "probes: [{entry: 'kprobe:f', exit: 'tracepoint:a:c', match: dev}]\nvalue: {mode: latency}\n", "kprobe:f has no fields"},
+		{head + "probes: [{entry: 'kprobe:f', exit: 'kprobe:g', match: arg9}]\nvalue: {mode: latency}\n", "arg1..arg6"},
+		{head + "probes: [{entry: 'tracepoint:a:b', exit: 'tracepoint:a:c', match: 'a-b'}]\nvalue: {mode: latency}\n", "field name or argN"},
 		// arg / retval / field
 		{head + "probes: [{entry: 'kprobe:f'}]\nvalue: {mode: arg}\n", "value.arg 0"},
 		{head + "probes: [{entry: 'kprobe:f'}]\nvalue: {mode: arg, arg: 7}\n", "value.arg 7"},
@@ -219,5 +231,100 @@ func TestOneLiner(t *testing.T) {
 		if _, err := FromOneLiner(c.o); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%+v: error %v, want %q", c.o, err, c.want)
 		}
+	}
+}
+
+func TestPerfSpec(t *testing.T) {
+	// 别名归一化到标准名。
+	if p, err := ParsePoint("perf:hw:cycles"); err != nil || p.Symbol != "cpu-cycles" {
+		t.Errorf("alias: %+v %v", p, err)
+	}
+	parse := func(y string) (*ProbeSpec, error) { return Parse([]byte("apiVersion: ufg/v1\n" + y)) }
+
+	// 默认采样：cpu-clock 按 99 Hz（样本），page-faults 每次一个事件。
+	s, err := parse("probes: [{entry: 'perf:sw:cpu-clock'}]\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f, per := s.PerfSampling(s.Probes[0]); f != 99 || per != 0 || s.Weight(s.Probes[0]) != 1 || s.Unit != "samples" {
+		t.Errorf("cpu-clock: freq %d period %d weight %d unit %s", f, per, s.Weight(s.Probes[0]), s.Unit)
+	}
+	s, err = parse("probes: [{entry: 'perf:sw:page-faults'}]\nsampling: {every: 10}\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f, per := s.PerfSampling(s.Probes[0]); f != 0 || per != 10 || s.Weight(s.Probes[0]) != 10 || s.Unit != "faults" {
+		t.Errorf("page-faults every 10: freq %d period %d unit %s", f, per, s.Unit)
+	}
+	s, err = parse("probes: [{entry: 'perf:hw:cache-misses'}]\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, per := s.PerfSampling(s.Probes[0]); per != 10000 || s.Weight(s.Probes[0]) != 10000 || s.Unit != "misses" {
+		t.Errorf("cache-misses default period %d unit %s", per, s.Unit)
+	}
+	s, err = parse("probes: [{entry: 'perf:sw:page-faults'}]\nsampling: {freq: 49}\n")
+	if err != nil || s.Unit != "samples" || s.Weight(s.Probes[0]) != 1 {
+		t.Errorf("freq: %v %+v", err, s)
+	}
+	// 推导出的单位在重新校验时重算；显式给出的不变。
+	s, _ = parse("probes: [{entry: 'perf:sw:page-faults'}]\n")
+	s.Sampling.Freq = 49
+	if err := s.Validate(); err != nil || s.Unit != "samples" {
+		t.Errorf("revalidate with freq: %v unit %s", err, s.Unit)
+	}
+	s.SetUnit("hits")
+	if err := s.Validate(); err != nil || s.Unit != "hits" {
+		t.Errorf("explicit unit: %v unit %s", err, s.Unit)
+	}
+	// 混合单位退回 events。
+	s, err = parse("probes: [{name: a, entry: 'perf:sw:page-faults'}, {name: b, entry: 'perf:sw:context-switches'}]\n")
+	if err != nil || s.Unit != "events" {
+		t.Errorf("mixed units: %v %s", err, s.Unit)
+	}
+
+	for y, want := range map[string]string{
+		"probes: [{entry: 'perf:sw:page-faults'}]\nvalue: {mode: latency}\n":                   "only work with mode count",
+		"probes: [{entry: 'kprobe:f', exit: 'perf:sw:page-faults'}]\nvalue: {mode: latency}\n": "only work with mode count",
+		"probes: [{entry: 'kprobe:f'}]\nsampling: {freq: 99}\n":                                "every probe is a perf probe",
+		"probes: [{entry: 'perf:sw:page-faults'}]\nsampling: {freq: 99, every: 3}\n":           "mutually exclusive",
+	} {
+		if _, err := parse(y); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v, want %q", y, err, want)
+		}
+	}
+}
+
+func TestPerfOneLiner(t *testing.T) {
+	s, err := FromOneLiner(OneLiner{Entry: "perf:sw:faults"})
+	if err != nil || s.Probes[0].Name != "page-faults" || s.Unit != "faults" {
+		t.Fatalf("%+v %v", s, err)
+	}
+	if _, err := FromOneLiner(OneLiner{Entry: "perf:sw:page-faults", Value: "latency"}); err == nil {
+		t.Error("perf latency should fail")
+	}
+}
+
+func TestMatch(t *testing.T) {
+	for y, want := range map[string]string{
+		"match: [dev, sector]": "dev,sector",
+		"match: 'dev, sector'": "dev,sector",
+		"match: field:sector":  "sector",
+	} {
+		s, err := Parse([]byte("apiVersion: ufg/v1\nprobes: [{entry: 'tracepoint:block:block_rq_issue', exit: 'tracepoint:block:block_rq_complete', " + strings.TrimSuffix(y, "") + "}]\nvalue: {mode: latency}\n"))
+		if err != nil {
+			t.Fatalf("%s: %v", y, err)
+		}
+		var got []string
+		for _, k := range s.Probes[0].MatchKeys {
+			got = append(got, k.String())
+		}
+		if strings.Join(got, ",") != want {
+			t.Errorf("%s: keys %v, want %s", y, got, want)
+		}
+	}
+	s, err := Parse([]byte("apiVersion: ufg/v1\nprobes: [{entry: 'kprobe:blk_mq_start_request', exit: 'kprobe:blk_mq_end_request', match: arg1}]\nvalue: {mode: latency}\n"))
+	if err != nil || s.Probes[0].MatchKeys[0] != (MatchKey{Arg: 1}) {
+		t.Errorf("arg match: %v", err)
 	}
 }

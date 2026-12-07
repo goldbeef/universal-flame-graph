@@ -1,0 +1,16 @@
+apiVersion: ufg/v1
+kind: Recipe
+name: direct-reclaim
+summary: 内存直接回收的停顿（按触发回收的调用栈）
+description: |
+  内存不足时，分配内存的线程自己去回收页面（direct reclaim），在此期间停顿。宽度是停顿时间，
+  栈指向触发回收的分配点。没有内存压力时图是空的。
+keywords: [reclaim, 回收, 内存压力, memory pressure, oom, 内存不足, 卡顿, 停顿, stall, kswapd, 缓存]
+spec: |
+  probes:
+    - name: reclaim
+      entry: tracepoint:vmscan:mm_vmscan_direct_reclaim_begin
+      exit:  tracepoint:vmscan:mm_vmscan_direct_reclaim_end
+  value: {mode: latency}
+  stack: user+kernel
+  palette: mem

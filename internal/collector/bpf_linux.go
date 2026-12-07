@@ -185,6 +185,11 @@ func (s *bpfSession) openPerfEvents(name string, attr unix.PerfEventAttr) error 
 	if err != nil {
 		return err
 	}
+	return s.openPerfEventsProg(prog, attr)
+}
+
+// openPerfEventsProg 同 openPerfEvents，程序可以来自 loadShared 加载的集合。
+func (s *bpfSession) openPerfEventsProg(prog *ebpf.Program, attr unix.PerfEventAttr) error {
 	data, err := os.ReadFile("/sys/devices/system/cpu/online")
 	if err != nil {
 		return err

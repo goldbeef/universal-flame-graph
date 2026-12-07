@@ -1,0 +1,17 @@
+apiVersion: ufg/v1
+kind: Recipe
+name: tcp-retransmit
+summary: 谁在触发 TCP 重传（按调用栈计数）
+description: |
+  每次内核重传一个 TCP 段时记一次。重传大多由定时器在软中断里触发，此时的「当前进程」常常是
+  被打断的任意线程或 idle；内核栈能说明是超时重传（tcp_retransmit_timer）还是快速重传
+  （tcp_fastretrans_alert），用户栈只有在发送路径上直接重传时才有意义。
+keywords: [tcp, 重传, retransmit, retrans, 丢包, packet loss, 网络, network, 超时, rto]
+requires: {kernel: "4.16"}
+spec: |
+  probes:
+    - name: retransmit
+      entry: tracepoint:tcp:tcp_retransmit_skb
+  value: {mode: count}
+  stack: user+kernel
+  palette: io

@@ -1,0 +1,19 @@
+apiVersion: ufg/v1
+kind: Recipe
+name: fsync-latency
+summary: 哪条代码路径的 fsync 慢
+description: |
+  fsync / fdatasync / msync / sync_file_range 最终都经过 vfs_fsync_range。宽度是在其中
+  花掉的时间，栈在进入时抓取，所以能看到是谁、从哪里要求落盘。
+keywords: [fsync, fdatasync, 刷盘, 落盘, sync, 持久化, 写入慢, durability, flush, 磁盘]
+params:
+  min: {type: duration, default: "0", help: 只统计不短于它的调用，例如 1ms}
+spec: |
+  probes:
+    - name: fsync
+      entry: kprobe:vfs_fsync_range
+      exit:  kretprobe:vfs_fsync_range
+  value: {mode: latency}
+  filter: {min: {{ .min }}}
+  stack: user+kernel
+  palette: io

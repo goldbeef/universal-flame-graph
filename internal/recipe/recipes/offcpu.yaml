@@ -1,0 +1,6 @@
+apiVersion: ufg/v1
+kind: Recipe
+name: offcpu
+summary: 线程在哪里阻塞、阻塞了多久（off-CPU）
+keywords: [offcpu, off-cpu, 阻塞, block, 等待, wait, sleep, 睡眠, io 等待, 慢, 卡, 不占 cpu 但慢]
+builtin: offcpu

@@ -62,7 +62,7 @@ func (e Env) Check(s *ProbeSpec, pid uint32) []Finding {
 			points = append(points, p.ExitPoint)
 		}
 		for i, pt := range points {
-			for _, f := range c.point(s, pt, i == 0) {
+			for _, f := range c.point(s, p, pt, i == 0) {
 				f.Probe, f.Point = p.Name, pt.String()
 				out = append(out, f)
 			}
@@ -88,7 +88,7 @@ func warnf(format string, args ...any) Finding {
 	return Finding{Severity: Warning, Message: fmt.Sprintf(format, args...)}
 }
 
-func (c *checker) point(s *ProbeSpec, pt Point, entry bool) []Finding {
+func (c *checker) point(s *ProbeSpec, p Probe, pt Point, entry bool) []Finding {
 	switch pt.Kind {
 	case KindKprobe, KindKretprobe:
 		return c.kernel(s, pt, entry)
@@ -97,11 +97,21 @@ func (c *checker) point(s *ProbeSpec, pt Point, entry bool) []Finding {
 			names, _ := c.env.Tracepoints()
 			return []Finding{errorf("tracepoint not found%s", suggest(names, pt.Target+":"+pt.Symbol, pt.Symbol))}
 		}
+		var out []Finding
 		if entry && s.Value.Mode == ModeField {
 			if _, err := c.env.TracepointField(pt, s.Value.Field); err != nil {
-				return []Finding{errorf("%v", err)}
+				out = append(out, errorf("%v", err))
 			}
 		}
+		for _, k := range p.MatchKeys {
+			if k.Field == "" {
+				continue
+			}
+			if _, err := c.env.TracepointField(pt, k.Field); err != nil {
+				out = append(out, errorf("match: %v", err))
+			}
+		}
+		return out
 	case KindUprobe, KindUretprobe:
 		return c.user(pt)
 	case KindUSDT:

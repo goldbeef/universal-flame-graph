@@ -43,16 +43,17 @@ const MaxProbes = 16
 
 // ProbeSpec 描述一次自定义探针采集。
 type ProbeSpec struct {
-	APIVersion string   `yaml:"apiVersion"`
-	Name       string   `yaml:"name"`
-	Title      string   `yaml:"title,omitempty"`
-	Probes     []Probe  `yaml:"probes"`
-	Value      Value    `yaml:"value"`
-	Unit       string   `yaml:"unit,omitempty"`
-	Stack      string   `yaml:"stack,omitempty"`
-	Filter     Filter   `yaml:"filter,omitempty"`
-	Sampling   Sampling `yaml:"sampling,omitempty"`
-	Palette    string   `yaml:"palette,omitempty"`
+	APIVersion  string   `yaml:"apiVersion"`
+	Name        string   `yaml:"name"`
+	Title       string   `yaml:"title,omitempty"`
+	Probes      []Probe  `yaml:"probes"`
+	Value       Value    `yaml:"value"`
+	Unit        string   `yaml:"unit,omitempty"`
+	unitDerived bool     // Unit 由 Validate 推导，而不是 spec 或命令行给出
+	Stack       string   `yaml:"stack,omitempty"`
+	Filter      Filter   `yaml:"filter,omitempty"`
+	Sampling    Sampling `yaml:"sampling,omitempty"`
+	Palette     string   `yaml:"palette,omitempty"`
 }
 
 // Probe 是一个探针：单点（只有 entry），或入口与出口成对（latency 模式）。
@@ -60,10 +61,80 @@ type Probe struct {
 	Name  string `yaml:"name"`
 	Entry string `yaml:"entry"`
 	Exit  string `yaml:"exit,omitempty"`
-	Match string `yaml:"match,omitempty"` // 按字段配对入口与出口（DESIGN §9.4），尚未支持
+	// Match 让 latency 的入口与出口按值配对，而不是按线程（DESIGN §9.4）：一到两个键，每个是
+	// tracepoint 字段名或 argN，入口和出口各自按同名读出，值相等的配成一对。
+	// 例如块设备请求 match: [dev, sector]。YAML 中可写成列表或逗号分隔的字符串。
+	Match MatchList `yaml:"match,omitempty"`
 
-	EntryPoint Point `yaml:"-"` // Validate 填写
-	ExitPoint  Point `yaml:"-"` // Validate 填写；没有 exit 时为零值
+	EntryPoint Point      `yaml:"-"` // Validate 填写
+	ExitPoint  Point      `yaml:"-"` // Validate 填写；没有 exit 时为零值
+	MatchKeys  []MatchKey `yaml:"-"` // Validate 填写
+}
+
+// MaxMatch 是 match 最多的键数，与 bpf/probe.bpf.c 的 MAX_MATCH 一致。
+const MaxMatch = 2
+
+// MatchList 是 match 的写法：YAML 列表，或逗号分隔的字符串。
+type MatchList []string
+
+func (m *MatchList) UnmarshalYAML(n *yaml.Node) error {
+	if n.Kind == yaml.ScalarNode {
+		*m = nil
+		for _, k := range strings.Split(n.Value, ",") {
+			if k = strings.TrimSpace(k); k != "" {
+				*m = append(*m, k)
+			}
+		}
+		return nil
+	}
+	var l []string
+	if err := n.Decode(&l); err != nil {
+		return err
+	}
+	*m = l
+	return nil
+}
+
+// MatchKey 是 match 的一个键：参数序号（Arg > 0）或 tracepoint 字段名。
+type MatchKey struct {
+	Arg   int
+	Field string
+}
+
+func (k MatchKey) String() string {
+	if k.Arg > 0 {
+		return "arg" + strconv.Itoa(k.Arg)
+	}
+	return k.Field
+}
+
+func parseMatchKey(s string) (MatchKey, error) {
+	s = strings.TrimPrefix(strings.TrimSpace(s), "field:")
+	if rest, ok := strings.CutPrefix(s, "arg"); ok && isDigits(rest) {
+		n, _ := strconv.Atoi(rest)
+		if n < 1 || n > 6 {
+			return MatchKey{}, fmt.Errorf("match key %q: arguments are arg1..arg6", s)
+		}
+		return MatchKey{Arg: n}, nil
+	}
+	if !validSymbol(s) || strings.ContainsAny(s, ".$@") {
+		return MatchKey{}, fmt.Errorf("match key %q: want a tracepoint field name or argN", s)
+	}
+	return MatchKey{Field: s}, nil
+}
+
+// matchReadable 检查键能否在探针点 pt 上读出。
+func matchReadable(k MatchKey, pt Point) error {
+	if k.Arg > 0 {
+		if !pt.HasArgs() {
+			return fmt.Errorf("match key %s: %s has no arguments (use a kprobe or uprobe)", k, pt)
+		}
+		return nil
+	}
+	if pt.Kind != KindTracepoint {
+		return fmt.Errorf("match key %s: %s has no fields (fields belong to tracepoints; use argN on kprobes)", k, pt)
+	}
+	return nil
 }
 
 // Value 描述样本的取值。
@@ -88,7 +159,11 @@ type Filter struct {
 
 // Sampling 控制采样。
 type Sampling struct {
-	Every uint32 `yaml:"every,omitempty"` // 每 N 次事件记录一次，0 或 1 表示每次都记录
+	// Every：每 N 次事件记录一次，0 或 1 表示每次都记录。perf 探针由内核按此周期采样，
+	// 0 或 1 表示用该事件的默认采样（见 PerfEvents）。
+	Every uint32 `yaml:"every,omitempty"`
+	// Freq：perf 探针按频率采样（Hz），与 Every 二选一，只用于全部是 perf 探针的 spec。
+	Freq uint64 `yaml:"freq,omitempty"`
 }
 
 // Load 读取并校验 YAML 格式的 ProbeSpec 文件。
@@ -243,8 +318,9 @@ func (s *ProbeSpec) Validate() error {
 	if s.Name != "" && !validName(s.Name) {
 		fail("name %q: use letters, digits, '-', '_' and '.'", s.Name)
 	}
-	if s.Unit == "" {
-		s.Unit = defaultUnit(s.Value.Mode)
+	// 单位没写时按取值模式推导；推导出的单位在每次校验时重算（命令行参数可能改了采样方式）。
+	if s.Unit == "" || s.unitDerived {
+		s.Unit, s.unitDerived = s.defaultUnit(), true
 	} else if strings.ContainsAny(s.Unit, " \t\n;") {
 		fail("unit %q must be a single word", s.Unit)
 	}
@@ -278,6 +354,14 @@ func (s *ProbeSpec) Validate() error {
 		// 跳过的事件无法按取值补偿，只有计数可以乘回去。
 		fail("sampling.every only works with mode count (other values cannot be scaled back)")
 	}
+	if s.Sampling.Freq > 0 {
+		if !s.allPerf() {
+			fail("sampling.freq only works when every probe is a perf probe")
+		}
+		if s.Sampling.Every > 1 {
+			fail("sampling.freq and sampling.every are mutually exclusive")
+		}
+	}
 	return errors.Join(errs...)
 }
 
@@ -295,8 +379,26 @@ func (s *ProbeSpec) validateProbe(p *Probe) error {
 			return err
 		}
 	}
-	if p.Match != "" {
-		return errors.New("match (pairing entry and exit by a field) is not supported yet")
+	p.MatchKeys = nil
+	if len(p.Match) > 0 {
+		if s.Value.Mode != ModeLatency || p.Exit == "" {
+			return errors.New("match pairs an entry with an exit: it needs mode latency and an exit probe")
+		}
+		if len(p.Match) > MaxMatch {
+			return fmt.Errorf("match takes at most %d keys, got %d", MaxMatch, len(p.Match))
+		}
+		for _, m := range p.Match {
+			k, err := parseMatchKey(m)
+			if err != nil {
+				return err
+			}
+			for _, pt := range []Point{entry, p.ExitPoint} {
+				if err := matchReadable(k, pt); err != nil {
+					return err
+				}
+			}
+			p.MatchKeys = append(p.MatchKeys, k)
+		}
 	}
 	if p.Name == "" {
 		p.Name = entry.Symbol
@@ -306,6 +408,11 @@ func (s *ProbeSpec) validateProbe(p *Probe) error {
 	}
 
 	mode := s.Value.Mode
+	if entry.Kind == KindPerf || p.ExitPoint.Kind == KindPerf {
+		if mode != ModeCount {
+			return fmt.Errorf("perf probes only work with mode count (mode is %s)", mode)
+		}
+	}
 	if mode != ModeLatency && p.Exit != "" {
 		return fmt.Errorf("exit is only used with mode latency (mode is %s)", mode)
 	}
@@ -375,14 +482,74 @@ func (s *ProbeSpec) threshold(field, v string) (uint64, error) {
 	return n, nil
 }
 
-func defaultUnit(mode string) string {
-	switch mode {
+func (s *ProbeSpec) defaultUnit() string {
+	switch s.Value.Mode {
 	case ModeLatency:
 		return "ns"
 	case ModeCount:
+		// 全部是同一单位的 perf 探针时用它的单位；按频率采样时是样本数。
+		if s.allPerf() {
+			if s.Sampling.Freq > 0 {
+				return "samples"
+			}
+			unit := ""
+			for _, p := range s.Probes {
+				e, _ := LookupPerf(p.EntryPoint)
+				if f, _ := s.PerfSampling(p); f > 0 {
+					return "samples"
+				}
+				if unit != "" && unit != e.Unit {
+					return "events"
+				}
+				unit = e.Unit
+			}
+			return unit
+		}
 		return "events"
 	}
 	return "value"
+}
+
+func (s *ProbeSpec) allPerf() bool {
+	if len(s.Probes) == 0 {
+		return false
+	}
+	for _, p := range s.Probes {
+		if k, err := ParsePoint(p.Entry); err != nil || k.Kind != KindPerf {
+			return false
+		}
+	}
+	return true
+}
+
+// PerfSampling 返回 perf 探针的采样方式：按频率（freq，Hz）或按周期（period，每 N 个事件一次），
+// 两者恰有一个非零。spec 未指定时用事件的默认值。
+func (s *ProbeSpec) PerfSampling(p Probe) (freq, period uint64) {
+	e, _ := LookupPerf(p.EntryPoint)
+	switch {
+	case s.Sampling.Freq > 0:
+		return s.Sampling.Freq, 0
+	case s.Sampling.Every > 1:
+		return 0, uint64(s.Sampling.Every)
+	case e.DefaultFreq > 0:
+		return e.DefaultFreq, 0
+	}
+	return 0, e.DefaultPeriod
+}
+
+// Weight 返回探针每记录一次代表的数值（count 模式）：kprobe 等为 sampling.every，
+// perf 按周期采样时为周期，按频率采样时为 1（一个样本）。
+func (s *ProbeSpec) Weight(p Probe) uint64 {
+	if p.EntryPoint.Kind == KindPerf {
+		if _, period := s.PerfSampling(p); period > 0 {
+			return period
+		}
+		return 1
+	}
+	if s.Sampling.Every > 1 {
+		return uint64(s.Sampling.Every)
+	}
+	return 1
 }
 
 // validName：探针名与 spec 名会出现在帧名和文件名中，限制为安全字符。
@@ -418,3 +585,16 @@ func (s *ProbeSpec) DisplayTitle() string {
 
 // RootFrame 返回探针在图中的合成根帧名。
 func RootFrame(probe string) string { return "[probe:" + probe + "]" }
+
+// HasPerf 报告 spec 中是否有 perf 探针。
+func (s *ProbeSpec) HasPerf() bool {
+	for _, p := range s.Probes {
+		if p.EntryPoint.Kind == KindPerf {
+			return true
+		}
+	}
+	return false
+}
+
+// SetUnit 显式设置单位（不再按取值模式推导）。
+func (s *ProbeSpec) SetUnit(u string) { s.Unit, s.unitDerived = u, false }

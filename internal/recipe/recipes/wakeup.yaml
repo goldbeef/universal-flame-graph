@@ -1,0 +1,6 @@
+apiVersion: ufg/v1
+kind: Recipe
+name: wakeup
+summary: 是谁唤醒了阻塞的线程（按唤醒者的栈）
+keywords: [wakeup, 唤醒, wake, 谁唤醒, 生产者, 通知]
+builtin: wakeup

@@ -44,7 +44,7 @@ build-linux:
 # 交叉编译 Linux 集成测试（在 Linux 上以 root 运行：sudo ./collector.test -test.v）
 test-linux-bin:
 	@mkdir -p bin/linux
-	for p in collector symbolize; do \
+	for p in collector symbolize recipe; do \
 		GOOS=linux GOARCH=$(GOARCH_LINUX) CGO_ENABLED=0 $(GO) test -c -o bin/linux/$$p.test ./internal/$$p || exit 1; \
 	done
 

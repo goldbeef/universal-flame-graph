@@ -31,8 +31,9 @@ type probeProbeKey struct {
 
 type probeStartKey struct {
 	_       structs.HostLayout
-	Tid     uint32
+	K       [2]uint64
 	ProbeId uint32
+	Pad     uint32
 }
 
 type probeStartVal struct {
@@ -45,37 +46,46 @@ type probeStartVal struct {
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
-	probeMapCounts       = "counts"
-	probeMapErrors       = "errors"
-	probeMapSampleCtr    = "sample_ctr"
-	probeMapStacks       = "stacks"
-	probeMapStart        = "start"
-	probeProgKpEntry     = "kp_entry"
-	probeProgKpEvent     = "kp_event"
-	probeProgKpExit      = "kp_exit"
-	probeProgTpEntry     = "tp_entry"
-	probeProgTpEvent     = "tp_event"
-	probeProgTpExit      = "tp_exit"
-	probeVarArgIndex     = "arg_index"
-	probeVarFieldOffset  = "field_offset"
-	probeVarFieldSize    = "field_size"
-	probeVarIncludeIdle  = "include_idle"
-	probeVarKernelStacks = "kernel_stacks"
-	probeVarMaxBlockNs   = "max_block_ns"
-	probeVarMaxValue     = "max_value"
-	probeVarMinBlockNs   = "min_block_ns"
-	probeVarMinValue     = "min_value"
-	probeVarProbeId      = "probe_id"
-	probeVarSampleEvery  = "sample_every"
-	probeVarSelfTgid     = "self_tgid"
-	probeVarStateMask    = "state_mask"
-	probeVarTargComm     = "targ_comm"
-	probeVarTargTgid     = "targ_tgid"
-	probeVarTargTid      = "targ_tid"
-	probeVarUprobeEntry  = "uprobe_entry"
-	probeVarUserStacks   = "user_stacks"
-	probeVarValueSigned  = "value_signed"
-	probeVarValueSrc     = "value_src"
+	probeMapCounts         = "counts"
+	probeMapErrors         = "errors"
+	probeMapSampleCtr      = "sample_ctr"
+	probeMapStacks         = "stacks"
+	probeMapStart          = "start"
+	probeProgKpEntry       = "kp_entry"
+	probeProgKpEvent       = "kp_event"
+	probeProgKpExit        = "kp_exit"
+	probeProgPeEvent       = "pe_event"
+	probeProgTpEntry       = "tp_entry"
+	probeProgTpEvent       = "tp_event"
+	probeProgTpExit        = "tp_exit"
+	probeVarArgIndex       = "arg_index"
+	probeVarEntryMatchOff  = "entry_match_off"
+	probeVarEntryMatchSize = "entry_match_size"
+	probeVarEntryMatchSrc  = "entry_match_src"
+	probeVarEventWeight    = "event_weight"
+	probeVarExitMatchOff   = "exit_match_off"
+	probeVarExitMatchSize  = "exit_match_size"
+	probeVarExitMatchSrc   = "exit_match_src"
+	probeVarFieldOffset    = "field_offset"
+	probeVarFieldSize      = "field_size"
+	probeVarIncludeIdle    = "include_idle"
+	probeVarKernelStacks   = "kernel_stacks"
+	probeVarMatchN         = "match_n"
+	probeVarMaxBlockNs     = "max_block_ns"
+	probeVarMaxValue       = "max_value"
+	probeVarMinBlockNs     = "min_block_ns"
+	probeVarMinValue       = "min_value"
+	probeVarProbeId        = "probe_id"
+	probeVarSampleEvery    = "sample_every"
+	probeVarSelfTgid       = "self_tgid"
+	probeVarStateMask      = "state_mask"
+	probeVarTargComm       = "targ_comm"
+	probeVarTargTgid       = "targ_tgid"
+	probeVarTargTid        = "targ_tid"
+	probeVarUprobeEntry    = "uprobe_entry"
+	probeVarUserStacks     = "user_stacks"
+	probeVarValueSigned    = "value_signed"
+	probeVarValueSrc       = "value_src"
 )
 
 // loadProbe returns the embedded CollectionSpec for probe.
@@ -123,6 +133,7 @@ type probeProgramSpecs struct {
 	KpEntry *ebpf.ProgramSpec `ebpf:"kp_entry"`
 	KpEvent *ebpf.ProgramSpec `ebpf:"kp_event"`
 	KpExit  *ebpf.ProgramSpec `ebpf:"kp_exit"`
+	PeEvent *ebpf.ProgramSpec `ebpf:"pe_event"`
 	TpEntry *ebpf.ProgramSpec `ebpf:"tp_entry"`
 	TpEvent *ebpf.ProgramSpec `ebpf:"tp_event"`
 	TpExit  *ebpf.ProgramSpec `ebpf:"tp_exit"`
@@ -143,26 +154,34 @@ type probeMapSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type probeVariableSpecs struct {
-	ArgIndex     *ebpf.VariableSpec `ebpf:"arg_index"`
-	FieldOffset  *ebpf.VariableSpec `ebpf:"field_offset"`
-	FieldSize    *ebpf.VariableSpec `ebpf:"field_size"`
-	IncludeIdle  *ebpf.VariableSpec `ebpf:"include_idle"`
-	KernelStacks *ebpf.VariableSpec `ebpf:"kernel_stacks"`
-	MaxBlockNs   *ebpf.VariableSpec `ebpf:"max_block_ns"`
-	MaxValue     *ebpf.VariableSpec `ebpf:"max_value"`
-	MinBlockNs   *ebpf.VariableSpec `ebpf:"min_block_ns"`
-	MinValue     *ebpf.VariableSpec `ebpf:"min_value"`
-	ProbeId      *ebpf.VariableSpec `ebpf:"probe_id"`
-	SampleEvery  *ebpf.VariableSpec `ebpf:"sample_every"`
-	SelfTgid     *ebpf.VariableSpec `ebpf:"self_tgid"`
-	StateMask    *ebpf.VariableSpec `ebpf:"state_mask"`
-	TargComm     *ebpf.VariableSpec `ebpf:"targ_comm"`
-	TargTgid     *ebpf.VariableSpec `ebpf:"targ_tgid"`
-	TargTid      *ebpf.VariableSpec `ebpf:"targ_tid"`
-	UprobeEntry  *ebpf.VariableSpec `ebpf:"uprobe_entry"`
-	UserStacks   *ebpf.VariableSpec `ebpf:"user_stacks"`
-	ValueSigned  *ebpf.VariableSpec `ebpf:"value_signed"`
-	ValueSrc     *ebpf.VariableSpec `ebpf:"value_src"`
+	ArgIndex       *ebpf.VariableSpec `ebpf:"arg_index"`
+	EntryMatchOff  *ebpf.VariableSpec `ebpf:"entry_match_off"`
+	EntryMatchSize *ebpf.VariableSpec `ebpf:"entry_match_size"`
+	EntryMatchSrc  *ebpf.VariableSpec `ebpf:"entry_match_src"`
+	EventWeight    *ebpf.VariableSpec `ebpf:"event_weight"`
+	ExitMatchOff   *ebpf.VariableSpec `ebpf:"exit_match_off"`
+	ExitMatchSize  *ebpf.VariableSpec `ebpf:"exit_match_size"`
+	ExitMatchSrc   *ebpf.VariableSpec `ebpf:"exit_match_src"`
+	FieldOffset    *ebpf.VariableSpec `ebpf:"field_offset"`
+	FieldSize      *ebpf.VariableSpec `ebpf:"field_size"`
+	IncludeIdle    *ebpf.VariableSpec `ebpf:"include_idle"`
+	KernelStacks   *ebpf.VariableSpec `ebpf:"kernel_stacks"`
+	MatchN         *ebpf.VariableSpec `ebpf:"match_n"`
+	MaxBlockNs     *ebpf.VariableSpec `ebpf:"max_block_ns"`
+	MaxValue       *ebpf.VariableSpec `ebpf:"max_value"`
+	MinBlockNs     *ebpf.VariableSpec `ebpf:"min_block_ns"`
+	MinValue       *ebpf.VariableSpec `ebpf:"min_value"`
+	ProbeId        *ebpf.VariableSpec `ebpf:"probe_id"`
+	SampleEvery    *ebpf.VariableSpec `ebpf:"sample_every"`
+	SelfTgid       *ebpf.VariableSpec `ebpf:"self_tgid"`
+	StateMask      *ebpf.VariableSpec `ebpf:"state_mask"`
+	TargComm       *ebpf.VariableSpec `ebpf:"targ_comm"`
+	TargTgid       *ebpf.VariableSpec `ebpf:"targ_tgid"`
+	TargTid        *ebpf.VariableSpec `ebpf:"targ_tid"`
+	UprobeEntry    *ebpf.VariableSpec `ebpf:"uprobe_entry"`
+	UserStacks     *ebpf.VariableSpec `ebpf:"user_stacks"`
+	ValueSigned    *ebpf.VariableSpec `ebpf:"value_signed"`
+	ValueSrc       *ebpf.VariableSpec `ebpf:"value_src"`
 }
 
 // probeObjects contains all objects after they have been loaded into the kernel.
@@ -206,26 +225,34 @@ func (m *probeMaps) Close() error {
 //
 // It can be passed to loadProbeObjects or ebpf.CollectionSpec.LoadAndAssign.
 type probeVariables struct {
-	ArgIndex     *ebpf.Variable `ebpf:"arg_index"`
-	FieldOffset  *ebpf.Variable `ebpf:"field_offset"`
-	FieldSize    *ebpf.Variable `ebpf:"field_size"`
-	IncludeIdle  *ebpf.Variable `ebpf:"include_idle"`
-	KernelStacks *ebpf.Variable `ebpf:"kernel_stacks"`
-	MaxBlockNs   *ebpf.Variable `ebpf:"max_block_ns"`
-	MaxValue     *ebpf.Variable `ebpf:"max_value"`
-	MinBlockNs   *ebpf.Variable `ebpf:"min_block_ns"`
-	MinValue     *ebpf.Variable `ebpf:"min_value"`
-	ProbeId      *ebpf.Variable `ebpf:"probe_id"`
-	SampleEvery  *ebpf.Variable `ebpf:"sample_every"`
-	SelfTgid     *ebpf.Variable `ebpf:"self_tgid"`
-	StateMask    *ebpf.Variable `ebpf:"state_mask"`
-	TargComm     *ebpf.Variable `ebpf:"targ_comm"`
-	TargTgid     *ebpf.Variable `ebpf:"targ_tgid"`
-	TargTid      *ebpf.Variable `ebpf:"targ_tid"`
-	UprobeEntry  *ebpf.Variable `ebpf:"uprobe_entry"`
-	UserStacks   *ebpf.Variable `ebpf:"user_stacks"`
-	ValueSigned  *ebpf.Variable `ebpf:"value_signed"`
-	ValueSrc     *ebpf.Variable `ebpf:"value_src"`
+	ArgIndex       *ebpf.Variable `ebpf:"arg_index"`
+	EntryMatchOff  *ebpf.Variable `ebpf:"entry_match_off"`
+	EntryMatchSize *ebpf.Variable `ebpf:"entry_match_size"`
+	EntryMatchSrc  *ebpf.Variable `ebpf:"entry_match_src"`
+	EventWeight    *ebpf.Variable `ebpf:"event_weight"`
+	ExitMatchOff   *ebpf.Variable `ebpf:"exit_match_off"`
+	ExitMatchSize  *ebpf.Variable `ebpf:"exit_match_size"`
+	ExitMatchSrc   *ebpf.Variable `ebpf:"exit_match_src"`
+	FieldOffset    *ebpf.Variable `ebpf:"field_offset"`
+	FieldSize      *ebpf.Variable `ebpf:"field_size"`
+	IncludeIdle    *ebpf.Variable `ebpf:"include_idle"`
+	KernelStacks   *ebpf.Variable `ebpf:"kernel_stacks"`
+	MatchN         *ebpf.Variable `ebpf:"match_n"`
+	MaxBlockNs     *ebpf.Variable `ebpf:"max_block_ns"`
+	MaxValue       *ebpf.Variable `ebpf:"max_value"`
+	MinBlockNs     *ebpf.Variable `ebpf:"min_block_ns"`
+	MinValue       *ebpf.Variable `ebpf:"min_value"`
+	ProbeId        *ebpf.Variable `ebpf:"probe_id"`
+	SampleEvery    *ebpf.Variable `ebpf:"sample_every"`
+	SelfTgid       *ebpf.Variable `ebpf:"self_tgid"`
+	StateMask      *ebpf.Variable `ebpf:"state_mask"`
+	TargComm       *ebpf.Variable `ebpf:"targ_comm"`
+	TargTgid       *ebpf.Variable `ebpf:"targ_tgid"`
+	TargTid        *ebpf.Variable `ebpf:"targ_tid"`
+	UprobeEntry    *ebpf.Variable `ebpf:"uprobe_entry"`
+	UserStacks     *ebpf.Variable `ebpf:"user_stacks"`
+	ValueSigned    *ebpf.Variable `ebpf:"value_signed"`
+	ValueSrc       *ebpf.Variable `ebpf:"value_src"`
 }
 
 // probePrograms contains all programs after they have been loaded into the kernel.
@@ -235,6 +262,7 @@ type probePrograms struct {
 	KpEntry *ebpf.Program `ebpf:"kp_entry"`
 	KpEvent *ebpf.Program `ebpf:"kp_event"`
 	KpExit  *ebpf.Program `ebpf:"kp_exit"`
+	PeEvent *ebpf.Program `ebpf:"pe_event"`
 	TpEntry *ebpf.Program `ebpf:"tp_entry"`
 	TpEvent *ebpf.Program `ebpf:"tp_event"`
 	TpExit  *ebpf.Program `ebpf:"tp_exit"`
@@ -245,6 +273,7 @@ func (p *probePrograms) Close() error {
 		p.KpEntry,
 		p.KpEvent,
 		p.KpExit,
+		p.PeEvent,
 		p.TpEntry,
 		p.TpEvent,
 		p.TpExit,

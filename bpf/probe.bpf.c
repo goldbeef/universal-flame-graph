@@ -14,7 +14,9 @@
  *     kp_exit   latency 出口：取出入口记录，累加耗时
  *   tracepoint 类型
  *     tp_event / tp_entry / tp_exit  同上，单点取值为 count / field
- * latency 的入口与出口可以是不同类型（例如 tracepoint 入口 + kretprobe 出口），按线程配对。
+ * latency 的入口与出口可以是不同类型（例如 tracepoint 入口 + kretprobe 出口），默认按线程配对；
+ * 入口和出口不在同一线程上时（如块设备请求：提交在进程里，完成在中断里），按 spec 的 match
+ * 给出的一到两个值配对（tracepoint 字段或函数参数，入口和出口各自从自己的位置读出）。
  */
 #include "common.h"
 
@@ -34,12 +36,26 @@ const volatile __u64 min_value = 0;
 const volatile __u64 max_value = 0;		/* 0 = 不限 */
 const volatile __u32 sample_every = 1;		/* 每 N 次事件记录一次（仅 count） */
 const volatile char targ_comm[TASK_COMM_LEN] = {};	/* 线程名精确匹配，空串 = 不过滤 */
+const volatile __u64 event_weight = 1;		/* pe_event：每个样本代表的事件数（按周期采样时为周期） */
 const volatile bool uprobe_entry = false;	/* 挂在用户态函数入口（uprobe）上，见 entry_caller */
 /*
  * 全系统采集时排除 ufg 自己：它在采集期间遍历 map、读 /proc 预取符号，会大量触发
  * vfs_read、rcu 等常见内核函数，结果会被它自己淹没。指定了 pid 时为 0（不排除）。
  */
 const volatile __u32 self_tgid = 0;
+
+/*
+ * 按值配对（match）：match_n 个键（0 = 按线程配对），入口和出口各有一组读取方式。
+ * src 为 VAL_ARG（off 是参数序号 1..6）或 VAL_FIELD（off / size 是 tracepoint 字段的偏移与大小）。
+ */
+#define MAX_MATCH 2
+const volatile __u32 match_n = 0;
+const volatile __u32 entry_match_src[MAX_MATCH] = {};
+const volatile __u32 entry_match_off[MAX_MATCH] = {};
+const volatile __u32 entry_match_size[MAX_MATCH] = {};
+const volatile __u32 exit_match_src[MAX_MATCH] = {};
+const volatile __u32 exit_match_off[MAX_MATCH] = {};
+const volatile __u32 exit_match_size[MAX_MATCH] = {};
 
 /* 与 internal/collector/probe_linux.go 中的 probeKey 布局一致。 */
 struct probe_key {
@@ -48,9 +64,11 @@ struct probe_key {
 	__u32 pad;
 };
 
+/* 按线程配对时 k[0] = tid、k[1] = 0；按值配对时是 match 读出的值。 */
 struct start_key {
-	__u32 tid;
+	__u64 k[MAX_MATCH];
 	__u32 probe_id;
+	__u32 pad;
 };
 
 struct start_val {
@@ -65,8 +83,12 @@ struct {
 	__uint(max_entries, MAX_KEYS);
 } counts SEC(".maps");
 
+/*
+ * LRU：按值配对时，有的入口永远等不到出口（例如块设备请求被合并，完成时报的是另一个扇区），
+ * 不能让这些条目把表占满。
+ */
 struct {
-	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
 	__type(key, struct start_key);
 	__type(value, struct start_val);
 	__uint(max_entries, MAX_THREADS);
@@ -191,11 +213,11 @@ static __always_inline void record(void *ctx, __u64 v)
  * 用 bpf_probe_read_kernel 读寄存器，而不是直接解引用 ctx：clang 会把 switch 合并成
  * 「ctx + 计算出的偏移」，校验器不允许解引用改过偏移的 ctx 指针。
  */
-static __always_inline __u64 reg_arg(struct pt_regs *ctx)
+static __always_inline __u64 reg_arg_n(struct pt_regs *ctx, __u32 n)
 {
 	__u64 v = 0;
 
-	switch (arg_index) {
+	switch (n) {
 	case 1: bpf_probe_read_kernel(&v, sizeof(v), &ARG1(ctx)); break;
 	case 2: bpf_probe_read_kernel(&v, sizeof(v), &ARG2(ctx)); break;
 	case 3: bpf_probe_read_kernel(&v, sizeof(v), &ARG3(ctx)); break;
@@ -206,8 +228,13 @@ static __always_inline __u64 reg_arg(struct pt_regs *ctx)
 	return v;
 }
 
+static __always_inline __u64 reg_arg(struct pt_regs *ctx)
+{
+	return reg_arg_n(ctx, arg_index);
+}
+
 /* 读 tracepoint 记录中的字段；有符号字段做符号扩展，以便 value_signed 判断负值。 */
-static __always_inline __u64 tp_field(void *ctx)
+static __always_inline __u64 tp_field_at(void *ctx, __u32 field_offset, __u32 field_size, bool value_signed)
 {
 	__u64 v = 0;
 
@@ -236,6 +263,35 @@ static __always_inline __u64 tp_field(void *ctx)
 	return v;
 }
 
+static __always_inline __u64 tp_field(void *ctx)
+{
+	return tp_field_at(ctx, field_offset, field_size, value_signed);
+}
+
+/* 填入口表的键：按线程，或按 match 从入口（is_exit = false）或出口读出的值。 */
+static __always_inline void start_key_of(void *ctx, bool is_exit, struct start_key *sk)
+{
+	sk->k[0] = (__u32)bpf_get_current_pid_tgid();
+	sk->k[1] = 0;
+	sk->probe_id = probe_id;
+	sk->pad = 0;
+	if (!match_n)
+		return;
+#pragma unroll
+	for (int i = 0; i < MAX_MATCH; i++) {
+		__u32 src = is_exit ? exit_match_src[i] : entry_match_src[i];
+		__u32 off = is_exit ? exit_match_off[i] : entry_match_off[i];
+		__u32 size = is_exit ? exit_match_size[i] : entry_match_size[i];
+
+		if (i >= match_n)
+			sk->k[i] = 0;
+		else if (src == VAL_ARG)
+			sk->k[i] = reg_arg_n(ctx, off);
+		else
+			sk->k[i] = tp_field_at(ctx, off, size, false);
+	}
+}
+
 static __always_inline void entry(void *ctx)
 {
 	struct start_val sv = {};
@@ -243,8 +299,7 @@ static __always_inline void entry(void *ctx)
 
 	if (!current_allowed())
 		return;
-	sk.tid = (__u32)bpf_get_current_pid_tgid();
-	sk.probe_id = probe_id;
+	start_key_of(ctx, false, &sk);
 	fill_current_key(ctx, &sv.key.key);
 	entry_caller(ctx, &sv.key.key);
 	sv.key.probe_id = probe_id;
@@ -253,14 +308,14 @@ static __always_inline void entry(void *ctx)
 		count_err(ERR_START_FULL);
 }
 
-static __always_inline void exit(void)
+/* 出口不做 pid / comm 过滤：按值配对时出口常在中断或别的线程里，只有被过滤放行的入口才有记录。 */
+static __always_inline void exit(void *ctx)
 {
 	struct start_key sk;
 	struct start_val *sv;
 	__u64 delta;
 
-	sk.tid = (__u32)bpf_get_current_pid_tgid();
-	sk.probe_id = probe_id;
+	start_key_of(ctx, true, &sk);
 	sv = bpf_map_lookup_elem(&start, &sk);
 	if (!sv)
 		return;
@@ -295,7 +350,7 @@ int kp_entry(struct pt_regs *ctx)
 SEC("kprobe")
 int kp_exit(struct pt_regs *ctx)
 {
-	exit();
+	exit(ctx);
 	return 0;
 }
 
@@ -322,7 +377,20 @@ int tp_entry(void *ctx)
 SEC("tracepoint")
 int tp_exit(void *ctx)
 {
-	exit();
+	exit(ctx);
+	return 0;
+}
+
+/*
+ * perf 事件（perf:sw:* / perf:hw:*）：由内核按周期或频率采样，每个样本记 event_weight。
+ * 不用 sample_every：采样已经在内核里做了。
+ */
+SEC("perf_event")
+int pe_event(struct bpf_perf_event_data *ctx)
+{
+	if (!current_allowed())
+		return 0;
+	record(ctx, event_weight);
 	return 0;
 }
 

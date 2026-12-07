@@ -31,7 +31,11 @@ Usage:
   ufg record <type> [flags]             采集并渲染（Linux，需要 root 或 CAP_BPF+CAP_PERFMON）
   ufg record -f spec.yaml [flags]       按 ProbeSpec 采集自定义探针
   ufg record <probe> [--value V] [flags]  一行式自定义探针，例如 'uprobe:libc:malloc' --value arg1
+  ufg record --recipe NAME [--set K=V,...] [flags]  按配方采集（常见排查场景）
+  ufg recipes [search WORDS... | show NAME]       列出 / 搜索 / 查看配方
+  ufg plan [--run] "描述" [record flags]           把一句描述匹配到配方，例如 "谁在触发 TCP 重传"
   ufg probe ls kernel|tracepoint [GLOB]   列出可用的内核函数 / tracepoint
+  ufg probe ls perf [GLOB]                  列出 perf 事件（perf:sw:* / perf:hw:*）
   ufg probe ls user TARGET [GLOB] [-p PID]  列出可执行文件或库中的函数
   ufg probe ls usdt TARGET [GLOB] [-p PID]  列出可执行文件或库中的 USDT 探针
   ufg render [flags] [input.folded]     把 folded 文件渲染为火焰图（跨平台）
@@ -55,6 +59,10 @@ func main() {
 		err = runRecord(args)
 	case "probe":
 		err = runProbe(args)
+	case "recipes":
+		err = runRecipes(args, os.Stdout)
+	case "plan":
+		err = runPlan(args)
 	case "version", "--version":
 		fmt.Println("ufg", version)
 	case "help", "-h", "--help":
@@ -203,7 +211,7 @@ func runRecord(args []string) error {
 		pid         = fs.Uint("p", 0, "only this process (pid)")
 		tid         = fs.Uint("t", 0, "only this thread (tid)")
 		duration    = fs.Duration("d", 10*time.Second, "how long to record (0: until Ctrl-C)")
-		freq        = fs.Uint64("F", def.Frequency, "oncpu: sampling frequency in Hz")
+		freq        = fs.Uint64("F", def.Frequency, "oncpu, perf probes: sampling frequency in Hz")
 		states      = fs.String("state", "R,S,D", "offcpu/wakeup/offwake: blocked-thread states to count: R (preempted), S (sleep), D (uninterruptible)")
 		minBlock    = fs.Duration("min-block", def.MinBlock, "offcpu/wakeup/offwake: ignore blocks shorter than this")
 		maxBlock    = fs.Duration("max-block", 0, "offcpu/wakeup/offwake: ignore blocks longer than this (0: no limit)")
@@ -218,6 +226,8 @@ func runRecord(args []string) error {
 		debugDirs   = fs.String("debug-dir", strings.Join(symbolize.DefaultDebugDirs, ","), "comma-separated roots searched for separate debug files of stripped binaries (by build-id and .gnu_debuglink)")
 
 		specFile   = fs.String("f", "", "custom probes: run this ProbeSpec (YAML)")
+		recipeName = fs.String("recipe", "", "run this recipe (see 'ufg recipes')")
+		sets       setFlag
 		probeValue = fs.String("value", "", "one-line probe: count (default), latency, argN, retval or field:NAME")
 		probeExit  = fs.String("exit", "", "one-line probe: exit probe for --value latency (default: the matching kretprobe/uretprobe)")
 		probeName  = fs.String("name", "", "one-line probe: name shown at the root (default: the symbol)")
@@ -227,10 +237,12 @@ func runRecord(args []string) error {
 		probeUnit  = fs.String("unit", "", "custom probes: unit of the values, e.g. bytes")
 		precheck   = fs.Duration("precheck", time.Second, "custom probes: first attach for this long without stacks to measure event rates and estimate overhead (0: skip)")
 	)
+	fs.Var(&sets, "set", "recipe parameters NAME=VALUE[,NAME=VALUE...] (repeatable)")
 	out.register(fs, "")
 	fs.Usage = func() {
 		fmt.Fprintf(fs.Output(), "Usage: ufg record <%s> [flags]\n", strings.Join(profile.TypeNames(), "|"))
 		fmt.Fprintln(fs.Output(), "       ufg record -f spec.yaml [flags]")
+		fmt.Fprintln(fs.Output(), "       ufg record --recipe NAME [--set NAME=VALUE,...] [flags]")
 		fmt.Fprintln(fs.Output(), "       ufg record <kprobe:FUNC|kretprobe:FUNC|uprobe:PATH:SYM|uretprobe:PATH:SYM|tracepoint:CAT:NAME> [--value V] [flags]")
 		fs.PrintDefaults()
 	}
@@ -260,7 +272,24 @@ func runRecord(args []string) error {
 
 	// 自定义探针：-f spec.yaml，或类型位置上写的是探针点（含冒号）。
 	var ps *spec.ProbeSpec
+	if len(sets) > 0 && *recipeName == "" {
+		return errors.New("--set is for --recipe")
+	}
+	if *recipeName != "" {
+		if *specFile != "" || typ != "" {
+			return errors.New("give one of --recipe, -f, or a type/probe")
+		}
+		var err error
+		if typ, ps, err = loadRecipe(*recipeName, sets); err != nil {
+			return err
+		}
+		if ps != nil && (*probeValue != "" || *probeExit != "" || *probeName != "") {
+			return errors.New("--value, --exit and --name are for one-line probes; see 'ufg recipes show " + *recipeName + "' for the recipe's params")
+		}
+	}
 	switch {
+	case ps != nil:
+		// 配方
 	case *specFile != "" && typ != "":
 		return fmt.Errorf("give either -f or a type/probe, not both (got %q)", typ)
 	case *specFile != "":
@@ -285,7 +314,7 @@ func runRecord(args []string) error {
 		}
 	}
 	if ps != nil {
-		if err := applyProbeFlags(ps, fs, probeFlags{*probeMin, *probeMax, *probeEvery, *probeUnit}); err != nil {
+		if err := applyProbeFlags(ps, fs, probeFlags{*probeMin, *probeMax, *probeEvery, *probeUnit, *freq}); err != nil {
 			return err
 		}
 		typ = ps.Name
@@ -411,6 +440,7 @@ type probeFlags struct {
 	min, max string
 	every    uint
 	unit     string
+	freq     uint64 // -F：perf 探针按频率采样
 }
 
 // applyProbeFlags 用命令行参数覆盖 spec 的字段并重新校验。
@@ -424,8 +454,11 @@ func applyProbeFlags(ps *spec.ProbeSpec, fs *flag.FlagSet, f probeFlags) error {
 	if flagSet(fs, "every") {
 		ps.Sampling.Every = uint32(f.every)
 	}
+	if flagSet(fs, "F") {
+		ps.Sampling.Freq = f.freq
+	}
 	if flagSet(fs, "unit") {
-		ps.Unit = f.unit
+		ps.SetUnit(f.unit)
 	}
 	if ps.Palette != "" && !render.ValidPalette(ps.Palette) {
 		return fmt.Errorf("spec palette %q is unknown (known: %s)", ps.Palette, strings.Join(render.Palettes, ", "))
@@ -460,13 +493,19 @@ func checkProbes(ps *spec.ProbeSpec, opts collector.Options, sym symbolize.Symbo
 	}
 	stacks := opts.UserStacks || opts.KernelStacks
 	for _, p := range ps.Probes {
-		rate := rates[p.Name] / float64(ps.Sampling.Every) // 采样后实际抓栈的频率
+		rate := rates[p.Name] / float64(ps.Weight(p)) // 采样后实际抓栈的频率
 		over := spec.Overhead(p, rate, stacks)
-		fmt.Fprintf(os.Stderr, "  probe %s: %.0f events/s, estimated overhead %.1f%% of one CPU\n", p.Name, rates[p.Name], 100*over)
+		what := "events/s"
+		if freq, _ := ps.PerfSampling(p); p.EntryPoint.Kind == spec.KindPerf && freq > 0 {
+			what = "samples/s"
+		}
+		fmt.Fprintf(os.Stderr, "  probe %s: %.0f %s, estimated overhead %.1f%% of one CPU\n", p.Name, rates[p.Name], what, 100*over)
 		if over <= spec.OverheadLimit {
 			continue
 		}
-		if ps.Value.Mode == spec.ModeCount {
+		if what == "samples/s" {
+			fmt.Fprintf(os.Stderr, "ufg: warning: probe %s is sampled too often; lower sampling.freq\n", p.Name)
+		} else if ps.Value.Mode == spec.ModeCount {
 			every := spec.SuggestEvery(spec.Overhead(p, rates[p.Name], stacks))
 			fmt.Fprintf(os.Stderr, "ufg: warning: probe %s is hot; consider --every %d (or sampling.every) to stay under %.0f%%\n", p.Name, every, 100*spec.OverheadLimit)
 		} else {
@@ -478,13 +517,14 @@ func checkProbes(ps *spec.ProbeSpec, opts collector.Options, sym symbolize.Symbo
 
 func runProbe(args []string) error {
 	if len(args) == 0 || args[0] != "ls" {
-		return errors.New("usage: ufg probe ls kernel|tracepoint [GLOB] | ufg probe ls user|usdt TARGET [GLOB] [-p PID]")
+		return errors.New("usage: ufg probe ls kernel|tracepoint|perf [GLOB] | ufg probe ls user|usdt TARGET [GLOB] [-p PID]")
 	}
 	fs := flag.NewFlagSet("probe ls", flag.ContinueOnError)
 	pid := fs.Uint("p", 0, "user: resolve TARGET (a library name) in this process's mappings")
 	fs.Usage = func() {
 		fmt.Fprintln(fs.Output(), "Usage: ufg probe ls kernel [GLOB]        kernel functions (kprobe / kretprobe)")
 		fmt.Fprintln(fs.Output(), "       ufg probe ls tracepoint [GLOB]    tracepoints, matched as CATEGORY:NAME")
+		fmt.Fprintln(fs.Output(), "       ufg probe ls perf [GLOB]          perf events, matched as sw:NAME / hw:NAME (count only)")
 		fmt.Fprintln(fs.Output(), "       ufg probe ls user TARGET [GLOB]   functions in a binary or library (uprobe / uretprobe);")
 		fmt.Fprintln(fs.Output(), "       ufg probe ls usdt TARGET [GLOB]   USDT probes (.note.stapsdt), matched as PROVIDER:NAME")
 		fmt.Fprintln(fs.Output(), "                                         TARGET is a path, a library name such as libc, or pid:N")
@@ -505,7 +545,7 @@ func runProbe(args []string) error {
 	}
 	if len(pos) == 0 {
 		fs.Usage()
-		return errors.New("missing kind: kernel, tracepoint, user or usdt")
+		return errors.New("missing kind: kernel, tracepoint, perf, user or usdt")
 	}
 	env := spec.DefaultEnv()
 	var (
@@ -515,17 +555,26 @@ func runProbe(args []string) error {
 	)
 	glob := "*"
 	switch kind := pos[0]; kind {
-	case "kernel", "tracepoint":
+	case "kernel", "tracepoint", "perf":
 		if len(pos) > 2 {
 			return fmt.Errorf("probe ls %s takes at most one pattern", kind)
 		}
 		if len(pos) == 2 {
 			glob = pos[1]
 		}
-		if kind == "kernel" {
+		switch kind {
+		case "perf":
+			// 固定的事件表：sw:NAME 与 hw:NAME。硬件事件在虚拟机里常常不可用。
+			for _, typ := range []string{"sw", "hw"} {
+				for _, n := range spec.PerfEventNames(typ) {
+					names = append(names, typ+":"+n)
+				}
+			}
+			prefix = "perf:"
+		case "kernel":
 			names, err = env.KernelFunctions()
 			prefix = "kprobe:"
-		} else {
+		default:
 			names, err = env.Tracepoints()
 			prefix = "tracepoint:"
 		}
@@ -552,7 +601,7 @@ func runProbe(args []string) error {
 		}
 		prefix = "uprobe:" + hostPath(file) + ":"
 	default:
-		return fmt.Errorf("unknown kind %q: want kernel, tracepoint, user or usdt", kind)
+		return fmt.Errorf("unknown kind %q: want kernel, tracepoint, perf, user or usdt", kind)
 	}
 	if err != nil {
 		return err

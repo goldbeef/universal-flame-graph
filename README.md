@@ -10,7 +10,7 @@
 | `offwake` | 在等什么 + 被谁解除等待（两段栈拼在一起） | 阻塞时长 |
 | `pagefault` | 哪条代码路径在触碰新内存 / 导致内存增长 | 缺页次数 |
 
-此外还可以把任意 kprobe、uprobe、tracepoint 关联到栈，按次数、耗时、参数、返回值或 tracepoint 字段生成火焰图，见[自定义探针](#自定义探针)。
+常见排查场景（TCP 重传、fsync 慢、块设备延迟、锁等待……）有现成的[配方](#配方)，可以按名字用，也可以用一句描述找到它。此外还可以把任意 kprobe、uprobe、tracepoint、USDT 或 perf 事件关联到栈，按次数、耗时、参数、返回值或 tracepoint 字段生成火焰图，见[自定义探针](#自定义探针)。
 
 输出是可交互的 SVG（点击缩放、`Ctrl-F` 搜索），也可以输出 folded 文本，与 `flamegraph.pl`、BCC、perf 的格式互通。
 
@@ -65,7 +65,7 @@ ufg list                                                  # 列出内置类型
 |---|---|
 | `-p PID` / `-t TID` | 只采集某个进程 / 线程（默认全系统） |
 | `-d 10s` | 采集时长 |
-| `-F 99` | oncpu 采样频率 |
+| `-F 99` | oncpu 与 perf 探针的采样频率 |
 | `--state R,S,D` | offcpu / wakeup / offwake 统计哪些阻塞状态：R 被抢占、S 可中断睡眠、D 不可中断睡眠 |
 | `--min-block 1us` / `--max-block` | 忽略过短 / 过长的阻塞 |
 | `--fault all\|major\|minor`、`--period N` | pagefault 的缺页类型与采样间隔 |
@@ -78,6 +78,45 @@ ufg list                                                  # 列出内置类型
 
 完整列表见 `ufg record -h` / `ufg render -h`。
 
+## 配方
+
+配方是常见排查场景的现成探针组合，按名字使用：
+
+```bash
+ufg recipes                                                     # 列出全部配方
+ufg recipes search 刷盘 慢                                       # 按描述或关键词搜索
+ufg recipes show block-io-latency                               # 说明、局限、参数，以及完整的 spec
+sudo ufg record --recipe fsync-latency --set min=5ms -p 1234 -d 30s -o fsync.svg
+sudo ufg record --recipe malloc-bytes --set lib=libjemalloc -p 1234 -o malloc.svg
+```
+
+不知道用哪个时，直接写一句描述（按关键词匹配，不需要大模型）：
+
+```bash
+ufg plan "谁在触发 TCP 重传"                             # 打印方案和命令
+sudo ufg plan --run "数据库刷盘慢" -p 1234 -d 30s -o fsync.svg   # 直接采集；描述之后的参数交给 record
+```
+
+描述有多种可能时（例如「内存一直在涨」），`ufg plan` 列出候选让你选；完全没命中时会明说。
+
+| 配方 | 回答的问题 | 数值 |
+|---|---|---|
+| `tcp-retransmit` | 谁在触发 TCP 重传 | 次数 |
+| `syscall-latency` | 系统调用耗时 | 耗时 |
+| `fsync-latency` | 哪条路径的 fsync 慢 | 耗时 |
+| `block-io-latency` | 块设备 I/O 从下发到完成的延迟（按下发时的栈） | 耗时 |
+| `malloc-bytes` | 谁在申请内存 | 字节数 |
+| `mmap-growth` | 谁在映射新内存（虚拟内存增长） | 字节数 |
+| `futex-wait` | 在锁（futex）上等了多久（5.16+） | 耗时 |
+| `direct-reclaim` | 内存直接回收造成的停顿 | 耗时 |
+| `page-faults` | 缺页（实际内存增长），同 `pagefault` 图 | 次数 |
+| `cpu` | CPU 时间花在哪，同 `oncpu` 图 | 样本数 |
+| `cache-misses` | 缓存未命中（需要硬件计数器，虚拟机里通常没有） | 次数 |
+| `context-switches` | 谁在频繁切换上下文 | 次数 |
+| `offcpu` / `wakeup` / `offwake` | 同名的内置图 | — |
+
+`-p`、`-t`、`-d`、`-o` 等参数与其他图相同；配方自己的参数用 `--set NAME=VALUE`，`ufg recipes show NAME` 列出它们。`ufg recipes show` 打印的 spec 可以另存成文件，修改后用 `-f` 运行。
+
 ## 自定义探针
 
 内置的五种图之外，可以把任意事件关联到栈。临时排查用一行式：
@@ -87,6 +126,7 @@ sudo ufg record 'uprobe:libc:malloc' --value arg1 --unit bytes -p 1234 -o malloc
 sudo ufg record kprobe:vfs_fsync_range --value latency --min 1ms -o fsync.svg            # 哪条路径的 fsync 慢
 sudo ufg record tracepoint:tcp:tcp_retransmit_skb -o retrans.svg                         # 谁在触发 TCP 重传
 sudo ufg record tracepoint:syscalls:sys_enter_write --value field:count -p 1234 -o w.svg # 按写入字节数
+sudo ufg record perf:sw:context-switches -p 1234 -o cs.svg                               # 谁在频繁切换上下文
 ```
 
 | `--value` | 含义 | 探针 |
@@ -107,10 +147,13 @@ sudo ufg record tracepoint:syscalls:sys_enter_write --value field:count -p 1234 
 | `uretprobe:PATH:SYM` | `uretprobe:pid:1234:handle_request` | 用户态函数返回 |
 | `tracepoint:CAT:NAME` | `tracepoint:block:block_rq_issue` | 内核静态跟踪点，跨内核版本时最稳定 |
 | `usdt:PATH:PROVIDER:NAME` | `usdt:/usr/sbin/mysqld:mysql:query__start` | 用户态静态探针（`<sys/sdt.h>`、DTrace 风格），只支持 count / latency |
+| `perf:sw:EVENT` / `perf:hw:EVENT` | `perf:sw:page-faults`、`perf:hw:cache-misses` | perf 软件 / 硬件事件，只支持 count；按周期（`--every N`）或频率（`-F HZ`）采样 |
 
 uprobe 和 usdt 的 PATH 可以是绝对路径、库名（如 `libc`，配合 `-p` 时在该进程的映射中找）或 `pid:N`（该进程的主程序）。latency 的入口和出口按线程配对：kprobe 入口可配 kretprobe / kprobe / tracepoint，uprobe 和 usdt 入口可配 uretprobe / uprobe / usdt，tracepoint 入口可配 tracepoint / kprobe / kretprobe；usdt 入口必须写 `--exit`（例如 `query__done`）。带信号量的 USDT 探针（程序只在被跟踪时才执行它）由内核在挂载期间自动打开。
 
-尚不支持：`perf:` 事件探针、`builtin:` 引用内置图、入口与出口不在同一线程时按字段配对（如块设备请求）——计划在 M6；USDT 的参数（arg 模式）在路线图中。各组合的验证情况见 [DESIGN.md §9.2](DESIGN.md)。
+入口和出口不在同一线程上时（如块设备请求：在进程里下发，在中断里完成），在 spec 里用 `match` 按值配对：一到两个 tracepoint 字段名或 `argN`，入口和出口各自读出，值相等的配成一对，例如 `match: [dev, sector]`。
+
+perf 硬件事件（`perf:hw:*`）需要 CPU 的性能计数器，虚拟机和容器里通常没有。尚不支持：USDT 的参数（arg 模式）、按字段等值过滤（如只看 `op == FUTEX_WAIT`）。各组合的验证情况见 [DESIGN.md §9.2](DESIGN.md)。
 
 多个探针、复用的配置写成 YAML，每个探针在图中有自己的根 `[probe:<名字>]`：
 
@@ -121,10 +164,11 @@ probes:
   - name: fsync
     entry: kprobe:vfs_fsync_range
     exit:  kretprobe:vfs_fsync_range
+    # match: [dev, sector]    # 可选：入口与出口按值配对，默认按线程
 value: { mode: latency }      # count | latency | arg | retval | field
 stack: user+kernel            # user | kernel | user+kernel
 filter: { pid: 0, comm: "", min: 1ms }
-sampling: { every: 1 }        # count 模式下每 N 次记录一次
+sampling: { every: 1 }        # count 模式下每 N 次记录一次（perf 探针：采样周期；或 freq: 99 按频率）
 ```
 
 ```bash
@@ -136,6 +180,7 @@ sudo ufg record -f fsync.yaml -d 30s -o fsync.svg
 ```bash
 ufg probe ls kernel 'vfs_fsync*'            # kprobe:vfs_fsync, kprobe:vfs_fsync_range
 ufg probe ls tracepoint 'block:*'
+ufg probe ls perf                           # perf:sw:page-faults, perf:hw:cache-misses …
 ufg probe ls user libc 'mallo*'             # uprobe:/lib/aarch64-linux-gnu/libc.so.6:malloc …
 ufg probe ls usdt /usr/sbin/mysqld 'mysql:query*'   # usdt:/usr/sbin/mysqld:mysql:query__start …
 ufg render --unit ns -o fsync.svg fsync.folded   # 重新渲染时用 --unit 指定单位
@@ -224,6 +269,7 @@ cmd/ufg/              命令行
 bpf/                  BPF 程序（CO-RE），生成物位于 internal/collector/*_bpfel.*
 internal/collector/   加载 BPF、读取 map、组装栈；probe 采集器与预探测
 internal/spec/        ProbeSpec：解析、校验、运行环境检查、探针列表
+internal/recipe/      配方库（recipes/*.yaml）、参数代入、按描述匹配配方
 internal/symbolize/   内核 / ELF / 调试文件 / JIT 符号化，demangle
 internal/profile/     统一数据模型与 folded 读写
 internal/render/      SVG 渲染与配色
@@ -233,4 +279,4 @@ DESIGN.md             设计文档：架构、数据模型、验证结果、路�
 
 ## 状态
 
-M1–M5 已完成：五种火焰图、用户态符号化（含调试文件、JIT、demangle）、栈正确性验证、自定义探针（ProbeSpec）。下一步是配方库：用一句描述命中常见场景（TCP 重传、块设备延迟等），见 [DESIGN.md §11](DESIGN.md)。
+M1–M6 已完成：五种火焰图、用户态符号化（含调试文件、JIT、demangle）、栈正确性验证、自定义探针（ProbeSpec、USDT、perf 事件、按值配对）、配方库与按描述匹配配方。下一步（可选）是大模型规划器：配方覆盖不到的描述交给大模型生成 spec，见 [DESIGN.md §11](DESIGN.md)。

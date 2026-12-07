@@ -322,8 +322,24 @@ func TestOffWake(t *testing.T) {
 	}
 }
 
-// probeWorkload 在一个锁定的线程上运行 work（先等 300ms 让探针挂好），返回该线程的 tid。
-func probeWorkload(t *testing.T, work func()) (tid uint32, wait func()) {
+// startNotify 在 Start 返回（探针已挂好）后关闭 started。
+type startNotify struct {
+	Collector
+	started chan struct{}
+}
+
+func notifyStart(c Collector) *startNotify { return &startNotify{c, make(chan struct{})} }
+
+func (c *startNotify) Start(o Options) error {
+	err := c.Collector.Start(o)
+	close(c.started)
+	return err
+}
+
+// probeWorkload 在一个锁定的线程上运行 work，返回该线程的 tid。ready 非空时等它关闭
+// （探针挂好）后再开始，并留 50ms 余量；为空时固定等 300ms。不能只按固定时间等：
+// 机器忙时加载、挂载 BPF 可能超过 300ms，负载就跑在探针挂好之前。
+func probeWorkload(t *testing.T, ready <-chan struct{}, work func()) (tid uint32, wait func()) {
 	t.Helper()
 	tids := make(chan uint32)
 	done := make(chan struct{})
@@ -331,7 +347,15 @@ func probeWorkload(t *testing.T, work func()) (tid uint32, wait func()) {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
 		tids <- uint32(unix.Gettid())
-		time.Sleep(300 * time.Millisecond)
+		if ready != nil {
+			select {
+			case <-ready:
+			case <-time.After(5 * time.Second):
+			}
+			time.Sleep(50 * time.Millisecond)
+		} else {
+			time.Sleep(300 * time.Millisecond)
+		}
 		work()
 		close(done)
 	}()
@@ -345,15 +369,17 @@ func recordProbe(t *testing.T, yaml string, work func()) *profile.Profile {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := NewProbe(s)
+	pc, err := NewProbe(s)
 	if err != nil {
 		t.Fatal(err)
 	}
+	c := notifyStart(pc)
 	opts := DefaultOptions()
 	opts.PID = uint32(os.Getpid())
-	tid, wait := probeWorkload(t, work)
+	tid, wait := probeWorkload(t, c.started, work)
 	opts.TID = tid
-	p := record(t, c, opts, 1200*time.Millisecond)
+	// 超时从加载前算起：给加载、挂载留出余量，负载（最长 600ms）在挂好后才开始。
+	p := record(t, c, opts, 1500*time.Millisecond)
 	wait()
 	return p
 }
@@ -460,7 +486,7 @@ func TestProbePrecheck(t *testing.T) {
 		t.Fatal(err)
 	}
 	stop := make(chan struct{})
-	tid, wait := probeWorkload(t, func() {
+	tid, wait := probeWorkload(t, nil, func() {
 		f, _ := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
 		defer f.Close()
 		for {
@@ -499,12 +525,127 @@ func TestProbeExcludesSelf(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, _ := NewProbe(s)
-	_, wait := probeWorkload(t, probeWrite)
+	pc, _ := NewProbe(s)
+	c := notifyStart(pc)
+	_, wait := probeWorkload(t, c.started, probeWrite)
 	p := record(t, c, DefaultOptions(), 1200*time.Millisecond)
 	wait()
 	if w := weightOf(p, "collector.probeWrite", profile.KindUser); w != 0 {
 		t.Errorf("recorded %d writes of ufg itself in a system-wide probe, want 0", w)
 	}
 	t.Logf("system-wide vfs_write: %d events from other processes", p.Total())
+}
+
+// TestProbePerf：perf:sw:page-faults 探针与内置 pagefault 图一样数出 touchPages 的缺页
+// （每次 / 每 10 次采一次再乘回），perf:sw:cpu-clock 按频率采到忙循环。
+func TestProbePerf(t *testing.T) {
+	requireRoot(t)
+	const pages = 5000
+	for _, c := range []struct {
+		name, yaml string
+		lo, hi     uint64
+	}{
+		{"page-faults", "probes: [{name: pf, entry: 'perf:sw:page-faults'}]\n", pages * 9 / 10, pages * 2},
+		{"page-faults every 10", "probes: [{name: pf, entry: 'perf:sw:page-faults'}]\nsampling: {every: 10}\n", pages * 8 / 10, pages * 2},
+		{"minor-faults", "probes: [{name: pf, entry: 'perf:sw:minor-faults'}]\n", pages * 9 / 10, pages * 2},
+		{"major-faults", "probes: [{name: pf, entry: 'perf:sw:major-faults'}]\n", 0, pages / 100},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			p := recordProbe(t, c.yaml, func() {
+				if err := touchPages(pages); err != nil {
+					t.Error(err)
+				}
+			})
+			got := weightOf(p, "collector.touchPages", profile.KindUser)
+			t.Logf("%s: total %d, touchPages %d (unit %s)", c.name, p.Total(), got, p.Unit)
+			if got < c.lo || got > c.hi {
+				t.Errorf("touchPages faults = %d, want [%d, %d]", got, c.lo, c.hi)
+			}
+			if p.Unit != "faults" {
+				t.Errorf("unit %s, want faults", p.Unit)
+			}
+		})
+	}
+	t.Run("cpu-clock", func(t *testing.T) {
+		p := recordProbe(t, "probes: [{name: cpu, entry: 'perf:sw:cpu-clock'}]\nsampling: {freq: 199}\n", func() { spin(600 * time.Millisecond) })
+		got := weightOf(p, "collector.spin", profile.KindUser)
+		t.Logf("cpu-clock: total %d samples, spin %d", p.Total(), got)
+		// 600ms × 199 Hz ≈ 119 个样本。
+		if got < 80 || got > 160 {
+			t.Errorf("spin samples = %d, want about 119", got)
+		}
+	})
+}
+
+const matchRounds, matchGap = 10, 20 * time.Millisecond
+
+// matchWriter 在本线程（入口）写，matchReader 在另一个线程（出口）等 matchGap 后读同一个 fd、
+// 同样的字节数。每轮的字节数不同（4097+i），不会和 Go 运行时的 8 字节读写混淆。
+//
+//go:noinline
+func matchWriter(fd int, next chan<- int, done <-chan struct{}) {
+	buf := make([]byte, 4096+matchRounds+1)
+	for i := 1; i <= matchRounds; i++ {
+		unix.Write(fd, buf[:4096+i])
+		next <- 4096 + i
+		<-done
+	}
+	close(next)
+}
+
+func matchReader(fd int, next <-chan int, done chan<- struct{}) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	buf := make([]byte, 4096+matchRounds+1)
+	for n := range next {
+		ts := unix.NsecToTimespec(int64(matchGap))
+		unix.Nanosleep(&ts, nil)
+		unix.Read(fd, buf[:n])
+		done <- struct{}{}
+	}
+}
+
+// TestProbeMatch：入口和出口在不同线程上时按值配对（match），按线程配对则一对也配不上。
+func TestProbeMatch(t *testing.T) {
+	requireRoot(t)
+	work := func() {
+		fd, err := unix.Open(os.DevNull, unix.O_RDWR|unix.O_CLOEXEC, 0)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer unix.Close(fd)
+		next, done := make(chan int), make(chan struct{})
+		go matchReader(fd, next, done)
+		matchWriter(fd, next, done)
+	}
+	const pair = "entry: 'tracepoint:syscalls:sys_enter_write', exit: 'tracepoint:syscalls:sys_enter_read'"
+	for _, c := range []struct {
+		name, match string
+		pairs       bool
+	}{
+		{"fd and count", "match: [fd, count]", true},
+		{"count", "match: count", true},
+		{"by thread", "", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			y := "probes: [{name: m, " + pair
+			if c.match != "" {
+				y += ", " + c.match
+			}
+			p := recordProbe(t, y+"}]\nvalue: {mode: latency}\n", work)
+			got := time.Duration(weightOf(p, "collector.matchWriter", profile.KindUser))
+			t.Logf("%s: matched %s under matchWriter, total %s", c.name, got, time.Duration(p.Total()))
+			want := matchRounds * matchGap
+			if !c.pairs {
+				if got != 0 {
+					t.Errorf("pairing by thread matched %s across threads", got)
+				}
+				return
+			}
+			if got < want || got > want*13/10 {
+				t.Errorf("matched latency %s, want %s–%s (%d rounds of %s)", got, want, want*13/10, matchRounds, matchGap)
+			}
+		})
+	}
 }

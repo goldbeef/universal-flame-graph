@@ -25,6 +25,7 @@ ffff800080400000 t mod_fn	[ext4]
 	write(t, filepath.Join(debug, "kprobes/blacklist"), "0xffff800080300500-0xffff800080300540\tdo_int3\n")
 	write(t, filepath.Join(tracing, "events/block/block_rq_issue/format"), blockRqIssueFormat)
 	write(t, filepath.Join(tracing, "events/syscalls/sys_exit_read/format"), sysExitReadFormat)
+	write(t, filepath.Join(tracing, "events/block/block_rq_complete/format"), blockRqCompleteFormat)
 	old := DebugFS
 	DebugFS = debug
 	t.Cleanup(func() { DebugFS = old })
@@ -68,6 +69,10 @@ func TestCheck(t *testing.T) {
 		{"probes: [{entry: 'usdt:" + abs(t, usdtFixture) + ":fix:start'}]\n", nil},
 		{"probes: [{entry: 'usdt:" + abs(t, usdtFixture) + ":fix:tock'}]\n", []string{"no USDT probe fix:tock", "did you mean: fix:tick"}},
 		{"probes: [{entry: 'usdt:lib:fix:start'}]\n", []string{"has no USDT probes"}},
+		// match 的字段在入口、出口两边都要有，且是整数。
+		{"probes: [{entry: 'tracepoint:block:block_rq_issue', exit: 'tracepoint:block:block_rq_complete', match: [dev, sector]}]\nvalue: {mode: latency}\n", nil},
+		{"probes: [{entry: 'tracepoint:block:block_rq_issue', exit: 'tracepoint:block:block_rq_complete', match: [dev, bytes]}]\nvalue: {mode: latency}\n", []string{"block_rq_complete", "match:", "bytes"}},
+		{"probes: [{entry: 'tracepoint:block:block_rq_issue', exit: 'tracepoint:block:block_rq_complete', match: rwbs}]\nvalue: {mode: latency}\n", []string{"block_rq_issue", "not an integer", "block_rq_complete", "not an integer"}},
 		// 两个探针各自报告。
 		{"probes: [{name: a, entry: 'kprobe:nope1'}, {name: b, entry: 'kprobe:nope2'}]\n", []string{"probe a:", "probe b:"}},
 	}
@@ -115,7 +120,7 @@ func TestLists(t *testing.T) {
 		t.Errorf("kernel functions %v, %v", fns, err)
 	}
 	tps, err := env.Tracepoints()
-	if err != nil || strings.Join(tps, ",") != "block:block_rq_issue,syscalls:sys_exit_read" {
+	if err != nil || strings.Join(tps, ",") != "block:block_rq_complete,block:block_rq_issue,syscalls:sys_exit_read" {
 		t.Errorf("tracepoints %v, %v", tps, err)
 	}
 	syms, stripped, err := UserFunctions("../symbolize/testdata/debuginfo/lib.so")

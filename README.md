@@ -184,9 +184,9 @@ Every recipe is scored by keyword, and all recipes that match any keyword are li
 When you do not know which to use, write one sentence (keyword matching, no model needed):
 
 ```bash
-sudo ufg plan "who triggers TCP retransmits"                    # shows the plan and asks whether to record now
+sudo ufg plan "who triggers TCP retransmits"                    # shows the plan to accept or change, then asks whether to record
 sudo ufg plan --run "slow fsync in the database" -p 1234 -d 30s -o fsync.svg   # records without asking; flags after the description go to record
-ufg plan --llm cloud -i                                         # no description (or "" / -): type it at the prompt
+ufg plan --llm cloud                                            # no description (or "" / -): type it at the prompt
 cat issue.txt | ufg plan --llm cloud --pid 1234 -               # read stdin: hand it the text of a ticket or alert
 ```
 
@@ -337,12 +337,12 @@ sudo -E ufg plan --llm cloud --pid 1234 --run "the process keeps opening files; 
 - **plan's own flags go before the description**; flags after it (`-d`, `-o`, `-F`, ...) go to `record` as is. plan's flags after the description are an error.
 - Use `sudo -E` to keep the environment, or root will not see `OPENAI_API_KEY`, `UFG_LLM_MODEL` and the rest.
 
-### Interactive planning (`-i`)
+### Reviewing and changing the plan
 
-To review the probe types and names before deciding, add `-i`:
+At a terminal, `ufg plan` shows the plan first, whether a recipe matched or the model made it, and records nothing until you accept it. Until then you can ask for changes over several rounds:
 
 ```bash
-ufg plan --llm cloud -i --pid 1234 "opening files is slow; which code opens them and what is slow"
+ufg plan --llm cloud --pid 1234 "opening files is slow; which code opens them and what is slow"
 ```
 
 - When the description matches a recipe, that recipe is the first plan, shown without calling the model (and without tokens); `y` takes it, and only typing changes hands it to the model, which knows which recipe it started from. Without a model service you can still confirm the recipe, but not ask for changes.
@@ -359,9 +359,10 @@ ufg plan --llm cloud -i --pid 1234 "opening files is slow; which code opens them
 - Type changes directly, such as "only openat, not every syscall", "make probe 2 a uprobe on libc:fsync" or "only those over 10ms": they go to the model in the same conversation, and it resubmits, the plan is checked again, and you are back at the table.
 - Changes can switch kinds too, such as "use the builtin offcpu, state D only" or "use the fsync-latency recipe, only over 10ms".
 - `e` opens the YAML in `$VISUAL` / `$EDITOR` (vi by default). For a recipe it opens the expanded spec, which becomes custom probes once edited; a builtin graph has no YAML, so adjust its flags by typing changes. The saved file is checked locally without the model; if it fails, the previous plan stays and the errors are shown. Changes you type afterwards build on your edited version.
-- `y` accepts and saves (`plan-<time>.yaml` or `.sh`), then asks whether to record now; with `--run` it starts recording (without another `[y/N]`). `q` quits. Ctrl-C saves the last plan that passed the checks.
+- `y` accepts and saves (`plan-<time>.yaml` or `.sh`), then asks whether to record now; with `--run` it starts recording (without another `[y/N]`). Accepting does not end the session: afterwards you can change the plan further or describe another problem, and accept again; each accepted plan is saved to its own file (with `-o p.yaml`: `p.yaml`, `p-2.yaml`, ...), whose header records everything asked so far. `q` quits. Ctrl-C saves the last plan that passed the checks.
 - Every round of changes sends the whole conversation again, so tokens grow with rounds; the header shows the calls and tokens so far.
-- `-i` needs a terminal (stdin is a terminal) and only applies to model planning: a description that matches a recipe uses the recipe without the model.
+- Without `--llm cloud` a matched recipe can still be accepted, edited (`e`) or dropped; typed text is matched against the recipes again (so you can go on to another recipe), while changes in words need the model.
+- Off a terminal (scripts, pipes) there is no review: the command is printed, or recorded with `--run`. `-i=false` skips the review at a terminal too; `-i` on a non-terminal is an error.
 
 ### Reusing plans
 
@@ -383,7 +384,7 @@ sudo UFG=/opt/bin/ufg sh plan-20261207-150405.sh -p 1234                  # when
 | `--pid N` | the process with the problem |
 | `--run` | record right after planning (without it, a terminal asks whether to record now) |
 | `--yes` | with `--run`, attach without asking |
-| `-i` | interactive: the model may ask first; the plan is shown as a table to confirm, change by typing, or edit by hand; `y` accepts |
+| `-i=false` | skip the review at a terminal (the review is on by default there: the model may ask first; the plan is shown to accept, change by typing, or edit by hand) |
 | `--show-prompt` | print every message sent to the model (redacted), for review |
 | `-o FILE` (before the description) | where to save the plan file, `plan-<time>.yaml` by default |
 

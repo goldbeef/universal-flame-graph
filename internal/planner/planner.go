@@ -143,7 +143,8 @@ const interactivePrompt = `
 
 This is an interactive session: the user is at a terminal.
 - If the description is ambiguous in a way that changes which probes to use (which process, which operation, which kind of latency), call ask_user with one short question and a few options. Ask at most two questions before the first plan; prefer finding facts with the tools over asking.
-- After submit_plan is accepted, the user reviews the plan and may ask for changes (another probe type, other probe points, a different value or filter). Then revise the spec and call submit_plan again with the complete new spec.`
+- After submit_plan is accepted, the user reviews the plan and may ask for changes (another probe type, other probe points, a different value or filter). Then revise the spec and call submit_plan again with the complete new spec.
+- The user may also accept a plan and go on: change it further, or describe another problem. Each time, call submit_plan with a complete plan.`
 
 // Start starts a planning conversation.
 func (p *LLMPlanner) Start(req Request) *Session {
@@ -176,6 +177,13 @@ func (s *Session) Revise(feedback string) {
 // the model to build on it.
 func (s *Session) Edited(specYAML string) {
 	s.note = "The user edited the plan by hand; the current spec is:\n" + specYAML + "\n\n"
+}
+
+// Accepted records that the user accepted the current plan (it was saved, and maybe recorded); the
+// next message tells the model that what follows may change that plan or be a new problem.
+func (s *Session) Accepted() {
+	s.note += "The user accepted that plan (it was saved, and may have been recorded) and keeps planning: " +
+		"the next request may change it or be a new problem.\n\n"
 }
 
 // Check checks a spec without the model (e.g. one the user edited) and returns a plan if it passes.

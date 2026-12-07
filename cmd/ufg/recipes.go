@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -170,7 +171,7 @@ func runPlan(args []string) error {
 	fs := flag.NewFlagSet("plan", flag.ContinueOnError)
 	run := fs.Bool("run", false, "record right away with the plan (asks for confirmation unless --yes)")
 	yes := fs.Bool("yes", false, "with --run: do not ask before attaching an LLM-made plan")
-	interactive := fs.Bool("i", false, "interactive (with --llm cloud): the model may ask questions; review the plan, ask for changes or edit it, then accept")
+	interactive := fs.Bool("i", false, "review the plan before recording: accept it, ask for changes (with --llm cloud, over several rounds), edit it, or quit; on by default at a terminal, -i=false turns it off")
 	llm := fs.String("llm", "off", "off: recipes only; cloud: let a model plan when no recipe matches (OpenAI by default; set OPENAI_BASE_URL for a local or self-hosted OpenAI-compatible server, e.g. http://127.0.0.1:11434/v1)")
 	effort := fs.String("llm-effort", "", effortHelp)
 	model := fs.String("llm-model", "", "model name (default: $UFG_LLM_MODEL; else "+planner.DefaultModel+" on OpenAI, or the only model of a self-hosted server)")
@@ -181,7 +182,7 @@ func runPlan(args []string) error {
 		fmt.Fprintln(fs.Output(), `Usage: ufg plan [flags] "DESCRIPTION" [record flags...]`)
 		fmt.Fprintln(fs.Output(), `  No DESCRIPTION (or "" or -): read it from the terminal (one line) or from stdin (all of it)`)
 		fmt.Fprintln(fs.Output(), `  e.g. ufg plan "who is triggering TCP retransmits"`)
-		fmt.Fprintln(fs.Output(), `       ufg plan --llm cloud -i                          # type the description at the prompt`)
+		fmt.Fprintln(fs.Output(), `       ufg plan --llm cloud                             # type the description at the prompt`)
 		fmt.Fprintln(fs.Output(), `       cat issue.txt | ufg plan --llm cloud --pid 1234 -   # an issue or alert text as the description`)
 		fmt.Fprintln(fs.Output(), `       ufg plan --llm cloud --pid 1234 "writing logs sometimes stalls for hundreds of ms"`)
 		fmt.Fprintln(fs.Output(), `       OPENAI_BASE_URL=http://127.0.0.1:11434/v1 ufg plan --llm cloud "who keeps opening files"   # a local model`)
@@ -208,15 +209,16 @@ func runPlan(args []string) error {
 	default:
 		return fmt.Errorf("--llm %q: want off or cloud (for a local model, use cloud with OPENAI_BASE_URL pointing at it)", *llm)
 	}
-	if *interactive && *llm == "off" {
-		return errors.New("-i is the interactive mode of the model planner; add --llm cloud")
-	}
+	// At a terminal the plan is reviewed before recording unless -i=false; -i on a non-terminal is an
+	// error (in planWithLLM), so scripts and pipes keep printing the command.
+	review := *interactive || (isTerminal(os.Stdin) && !flagSet(fs, "i"))
+	llmC := llmChoice{model: *model, effort: *effort, off: *llm == "off"}
 	if *pid != 0 {
 		rest = append([]string{"-p", strconv.FormatUint(uint64(*pid), 10)}, rest...)
 	}
 	if text == "" || text == "-" {
 		var err error
-		if text, err = readDescription(os.Stdin, isTerminal(os.Stdin), os.Stderr); err != nil {
+		if text, err = readDescription(stdin, isTerminal(os.Stdin), os.Stderr); err != nil {
 			return err
 		}
 	}
@@ -228,11 +230,11 @@ func runPlan(args []string) error {
 	if p.Chosen != nil {
 		r := p.Chosen.Recipe
 		cmd := append([]string{"--recipe", r.Name}, rest...)
-		fmt.Fprintf(os.Stderr, "Plan: %s — %s  [matched: %s]\n", r.Name, r.Summary, strings.Join(p.Chosen.Matched, ", "))
-		if *interactive {
-			// interactive: the recipe is the first plan, to accept or change (only changes call the model)
-			return planWithLLM(text, rest, uint32(*pid), llmChoice{*model, *effort}, *out, *showPrompt, *run, *yes, true, r, p.Chosen.Matched)
+		if review {
+			// the recipe is the first plan, to accept or change (only changes call the model)
+			return planWithLLM(text, rest, uint32(*pid), llmC, *out, *showPrompt, *run, *yes, true, r, p.Chosen.Matched)
 		}
+		fmt.Fprintf(os.Stderr, "Plan: %s — %s  [matched: %s]\n", r.Name, r.Summary, strings.Join(p.Chosen.Matched, ", "))
 		if len(r.Params) > 0 {
 			fmt.Fprintf(os.Stderr, "  params: %s (ufg recipes show %s)\n", strings.Join(r.ParamNames(), ", "), r.Name)
 		}
@@ -252,19 +254,23 @@ func runPlan(args []string) error {
 		}
 		return errors.New("ambiguous description")
 	}
-	return planWithLLM(text, rest, uint32(*pid), llmChoice{*model, *effort}, *out, *showPrompt, *run, *yes, *interactive, nil, nil)
+	return planWithLLM(text, rest, uint32(*pid), llmC, *out, *showPrompt, *run, *yes, review, nil, nil)
 }
 
-// errChatter stands in for a model client that could not be set up: when -i starts from a recipe,
-// the model is only needed if the user asks for changes.
+// errChatter stands in for a model client that could not be set up: when the review starts from a
+// recipe, the model is only needed if the user asks for changes (and with --llm off there is none).
 type errChatter struct{ err error }
 
 func (e errChatter) Chat(context.Context, []planner.Message, []planner.ToolDef) (planner.Message, string, planner.Usage, error) {
 	return planner.Message{}, "", planner.Usage{}, fmt.Errorf("no model available for changes: %w", e.err)
 }
 
-// llmChoice is --llm-model and --llm-effort.
-type llmChoice struct{ model, effort string }
+// llmChoice is --llm-model and --llm-effort; off is --llm off (a recipe plan can then be accepted
+// or edited, but not revised by a model).
+type llmChoice struct {
+	model, effort string
+	off           bool
+}
 
 // planWithLLM has the model plan (or, with -i, starts from the recipe seed the keyword matcher
 // picked), saves the plan and records if asked to.
@@ -274,7 +280,13 @@ func planWithLLM(text string, rest []string, pid uint32, llm llmChoice, out stri
 	}
 	var chat planner.Chatter
 	modelName := "none"
-	client, err := planner.NewClientFromEnv(context.Background(), llm.model)
+	var client *planner.Client
+	var err error
+	if llm.off {
+		err = errors.New("add --llm cloud to let a model make changes")
+	} else {
+		client, err = planner.NewClientFromEnv(context.Background(), llm.model)
+	}
 	if err == nil {
 		if err := applyEffort(client, llm.effort); err != nil {
 			return err
@@ -306,19 +318,39 @@ func planWithLLM(text string, rest []string, pid uint32, llm llmChoice, out stri
 		}
 		fmt.Fprintf(os.Stderr, "No recipe fits; planning with %s (%s%s)...\n", client.Model, client.Server(), effort)
 	}
-	var plan *planner.Plan
+	req := planner.NewRequest(text, pid)
 	if interactive {
-		plan, err = planInteractive(pl, planner.NewRequest(text, pid), text, out, seed, matched)
-		if err != nil {
-			return err
+		// the review keeps going after a plan is accepted: each accepted plan is saved (and recorded
+		// if wanted), then the user may change it or ask for another, until q
+		accepted := 0
+		err := planInteractive(pl, req, text, out, seed, matched, func(plan *planner.Plan, desc string) error {
+			accepted++
+			return finishPlan(plan, desc, numbered(out, accepted), rest, run, true, true)
+		})
+		if err == nil && accepted == 0 {
+			err = errors.New("plan discarded")
 		}
-		if plan == nil {
-			return errors.New("plan discarded")
-		}
-		yes = true // already confirmed interactively
-	} else if plan, err = pl.Plan(context.Background(), planner.NewRequest(text, pid)); err != nil {
 		return err
 	}
+	plan, err := pl.Plan(context.Background(), req)
+	if err != nil {
+		return err
+	}
+	return finishPlan(plan, text, out, rest, run, yes, false)
+}
+
+// numbered gives the nth file name for -o when several plans are accepted in one review: x.yaml,
+// x-2.yaml, x-3.yaml... An empty name stays empty (each plan is then named by time).
+func numbered(out string, n int) string {
+	if out == "" || n <= 1 {
+		return out
+	}
+	ext := filepath.Ext(out)
+	return fmt.Sprintf("%s-%d%s", strings.TrimSuffix(out, ext), n, ext)
+}
+
+// finishPlan saves a plan, shows it (unless the review already did) and records if asked to.
+func finishPlan(plan *planner.Plan, text, out string, rest []string, run, yes, reviewed bool) error {
 	now := time.Now()
 	if out == "" {
 		out = plan.FileName(now)
@@ -330,15 +362,17 @@ func planWithLLM(text string, rest []string, pid uint32, llm llmChoice, out stri
 	if err := os.WriteFile(out, []byte(plan.FileContent(text, now)), mode); err != nil {
 		return err
 	}
-	fmt.Fprintf(os.Stderr, "\nPlan (%s, %d model calls, %d+%d tokens):\n%s\n\n", plan.Source, plan.Rounds, plan.Usage.Prompt, plan.Usage.Completion,
-		indent(plan.Rationale, "  "))
-	if plan.IsSpec() {
-		fmt.Fprintln(os.Stderr, strings.TrimSpace(plan.SpecYAML))
-	} else {
-		fmt.Fprint(os.Stderr, describePlan(plan))
-	}
-	for _, f := range plan.Warnings {
-		fmt.Fprintln(os.Stderr, "ufg:", f)
+	if !reviewed {
+		fmt.Fprintf(os.Stderr, "\nPlan (%s, %d model calls, %d+%d tokens):\n%s\n\n", plan.Source, plan.Rounds, plan.Usage.Prompt, plan.Usage.Completion,
+			indent(plan.Rationale, "  "))
+		if plan.IsSpec() {
+			fmt.Fprintln(os.Stderr, strings.TrimSpace(plan.SpecYAML))
+		} else {
+			fmt.Fprint(os.Stderr, describePlan(plan))
+		}
+		for _, f := range plan.Warnings {
+			fmt.Fprintln(os.Stderr, "ufg:", f)
+		}
 	}
 	cmd := append(plan.RecordArgs(out), rest...)
 	fmt.Fprintf(os.Stderr, "\nSaved to %s (rerun without the model: ufg record %s)\n", out, shellJoin(cmd))
@@ -347,7 +381,7 @@ func planWithLLM(text string, rest []string, pid uint32, llm llmChoice, out stri
 	}
 	if !yes {
 		fmt.Fprint(os.Stderr, "Record with this plan? [y/N] ")
-		answer, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+		answer, _ := stdin.ReadString('\n')
 		if a := strings.ToLower(strings.TrimSpace(answer)); a != "y" && a != "yes" {
 			return errors.New("not recording (the plan is saved)")
 		}
@@ -356,6 +390,10 @@ func planWithLLM(text string, rest []string, pid uint32, llm llmChoice, out stri
 }
 
 func shellJoin(args []string) string { return planner.ShellJoin(args) }
+
+// stdin is the one buffered reader of standard input, shared by the review and the record question
+// so that no reader buffers lines another one should get.
+var stdin = bufio.NewReader(os.Stdin)
 
 // loadRecipe loads a recipe: a spec recipe yields the ProbeSpec with params filled in, a builtin
 // recipe yields the builtin graph type. The kernel version (requires.kernel) is checked first.
@@ -445,7 +483,7 @@ func offerRecord(cmd []string) error {
 		return nil
 	}
 	fmt.Fprintf(os.Stderr, "\nRecord now: %s\n  (%s)\n[y/N] ", line, recordScope(cmd))
-	answer, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+	answer, _ := stdin.ReadString('\n')
 	if a := strings.ToLower(strings.TrimSpace(answer)); a != "y" && a != "yes" {
 		fmt.Fprintln(os.Stderr, "Not recording. Run it later with:")
 		fmt.Println(line)

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -21,13 +20,17 @@ import (
 	"ufg/internal/spec"
 )
 
-// planInteractive is ufg plan -i: the model may ask questions first; once it submits a plan, the
-// user accepts it (y), asks for changes, edits it by hand, or quits (q). It returns the accepted
-// plan, or nil if the user quit. Ctrl-C saves the last plan that passed validation.
+// planInteractive is the review of ufg plan (on by default at a terminal, -i): the model may ask
+// questions first; once it submits a plan, the user accepts it (y), asks for changes, edits it by
+// hand, or quits (q). Accepting calls accept (save, maybe record) and does not end the review: the
+// user may then change the plan or describe something else, and accept again, until q.
+// Ctrl-C saves the last plan that passed validation.
 // With a non-nil seed (a recipe the keyword matcher picked), that recipe is the first plan, shown
-// without calling the model; the model is only asked once the user requests changes.
-func planInteractive(pl *planner.LLMPlanner, req planner.Request, text, out string, seed *recipe.Recipe, matched []string) (*planner.Plan, error) {
-	in := bufio.NewReader(os.Stdin)
+// without calling the model; the model is only asked once the user requests changes. Without a
+// model, typed text is matched against the recipes again.
+func planInteractive(pl *planner.LLMPlanner, req planner.Request, text, out string, seed *recipe.Recipe, matched []string,
+	accept func(plan *planner.Plan, description string) error) error {
+	in := stdin
 	readLine := func() (string, error) {
 		line, err := in.ReadString('\n')
 		if err != nil && (err != io.EOF || line == "") {
@@ -54,6 +57,19 @@ func planInteractive(pl *planner.LLMPlanner, req planner.Request, text, out stri
 	// Ctrl-C: save the last plan that passed validation, then exit
 	var mu sync.Mutex
 	var last *planner.Plan
+	// the description saved with a plan: the first one, then everything typed since (changes, new problems)
+	var asked []string
+	accepted := 0 // plans accepted so far: with -o, Ctrl-C must not overwrite them
+	ask := func(a string) {
+		mu.Lock()
+		asked = append(asked, a)
+		mu.Unlock()
+	}
+	desc := func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return strings.Join(append([]string{text}, asked...), "; then: ")
+	}
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt)
 	defer signal.Stop(sig)
@@ -62,14 +78,14 @@ func planInteractive(pl *planner.LLMPlanner, req planner.Request, text, out stri
 			return
 		}
 		mu.Lock()
-		p := last
+		p, n := last, accepted
 		mu.Unlock()
 		if p != nil {
-			path := out
+			path := numbered(out, n+1)
 			if path == "" {
 				path = p.FileName(time.Now())
 			}
-			if err := os.WriteFile(path, []byte(p.FileContent(text, time.Now())), 0o644); err == nil {
+			if err := os.WriteFile(path, []byte(p.FileContent(desc(), time.Now())), 0o644); err == nil {
 				fmt.Fprintf(os.Stderr, "\nInterrupted; the last valid plan is saved to %s\n", path)
 			}
 		} else {
@@ -90,31 +106,56 @@ func planInteractive(pl *planner.LLMPlanner, req planner.Request, text, out stri
 	if seed != nil {
 		why := fmt.Sprintf("The keyword matcher picked recipe %s (%s): %s", seed.Name, strings.Join(matched, ", "), seed.Summary)
 		if plan, err = s.CheckRecipe(seed.Name, nil, why); err != nil {
-			return nil, err
+			return err
 		}
 		s.SeedRecipe(plan, seed.Summary)
 	} else if plan, err = s.Next(ctx); err != nil {
-		return nil, err
+		return err
 	}
+	_, noModel := pl.Chat.(errChatter)
+	show := true
 	for {
 		setLast(plan)
-		showPlan(plan, s)
+		if show {
+			showPlan(plan, s)
+		}
+		show = true
+		change := "type the changes you want"
+		if noModel {
+			change = "describe another problem (matched against the recipes)"
+		}
 		if plan.Spec != nil {
-			fmt.Fprint(os.Stderr, "\n[y] accept  [e] edit the YAML  [q] quit  or type the changes you want\n> ")
+			fmt.Fprintf(os.Stderr, "\n[y] accept  [e] edit the YAML  [q] quit  or %s\n> ", change)
 		} else { // a builtin flame graph has no YAML to edit
-			fmt.Fprint(os.Stderr, "\n[y] accept  [q] quit  or type the changes you want\n> ")
+			fmt.Fprintf(os.Stderr, "\n[y] accept  [q] quit  or %s\n> ", change)
 		}
 		a, err := readLine()
 		if err != nil {
-			return nil, fmt.Errorf("no answer: %w", err)
+			if errors.Is(err, io.EOF) {
+				return nil // end of input: like q
+			}
+			return fmt.Errorf("no answer: %w", err)
 		}
 		switch strings.ToLower(a) {
 		case "":
+			show = false
 			continue
 		case "y", "yes":
-			return plan, nil
+			// recording has its own Ctrl-C handling; ours is off meanwhile
+			signal.Stop(sig)
+			if err := accept(plan, desc()); err != nil {
+				fmt.Fprintln(os.Stderr, "ufg:", err)
+			}
+			mu.Lock()
+			accepted++
+			mu.Unlock()
+			signal.Notify(sig, os.Interrupt)
+			s.Accepted()
+			fmt.Fprintln(os.Stderr, "\nStill planning: change this plan, describe another problem, or q to quit.")
+			show = false
+			continue
 		case "q", "quit":
-			return nil, nil
+			return nil
 		case "e", "edit":
 			if plan.Spec == nil {
 				fmt.Fprintf(os.Stderr, "A builtin flame graph has no YAML to edit; type the change instead (e.g. \"only the D state\", \"sample at 199 Hz\").\n")
@@ -140,6 +181,18 @@ func planInteractive(pl *planner.LLMPlanner, req planner.Request, text, out stri
 			s.Edited(y)
 			plan = p
 		default:
+			if noModel { // no model: match the text against the recipes instead
+				ask(a)
+				p, err := recipePlanFor(s, a)
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "ufg: %v\n(changes in words need a model: add --llm cloud)\n", err)
+					show = false
+					continue
+				}
+				plan = p
+				continue
+			}
+			ask(a)
 			s.Revise(a)
 			fmt.Fprintln(os.Stderr, "Revising...")
 			p, err := s.Next(ctx)
@@ -150,6 +203,24 @@ func planInteractive(pl *planner.LLMPlanner, req planner.Request, text, out stri
 			plan = p
 		}
 	}
+}
+
+// recipePlanFor matches text against the recipes (for the review without a model) and returns the
+// recipe's plan when one is clearly picked.
+func recipePlanFor(s *planner.Session, text string) (*planner.Plan, error) {
+	p := recipe.PlanFor(text)
+	if p.Chosen == nil {
+		if len(p.Candidates) == 0 {
+			return nil, fmt.Errorf("no recipe matches %q", text)
+		}
+		var names []string
+		for _, c := range p.Candidates {
+			names = append(names, c.Recipe.Name)
+		}
+		return nil, fmt.Errorf("%q could mean %s; name one of them", text, strings.Join(names, ", "))
+	}
+	r := p.Chosen.Recipe
+	return s.CheckRecipe(r.Name, nil, fmt.Sprintf("The keyword matcher picked recipe %s (%s): %s", r.Name, strings.Join(p.Chosen.Matched, ", "), r.Summary))
 }
 
 // showPlan shows a plan as a table (each probe's type and name, value, filters), then the rationale and warnings.

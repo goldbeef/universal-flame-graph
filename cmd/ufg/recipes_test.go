@@ -57,3 +57,11 @@ func TestRecordScope(t *testing.T) {
 		}
 	}
 }
+
+func TestNumbered(t *testing.T) {
+	for _, c := range [][3]any{{"", 3, ""}, {"p.yaml", 1, "p.yaml"}, {"p.yaml", 2, "p-2.yaml"}, {"dir/p.sh", 3, "dir/p-3.sh"}, {"p", 2, "p-2"}} {
+		if got := numbered(c[0].(string), c[1].(int)); got != c[2] {
+			t.Errorf("numbered(%q, %d) = %q, want %q", c[0], c[1], got, c[2])
+		}
+	}
+}

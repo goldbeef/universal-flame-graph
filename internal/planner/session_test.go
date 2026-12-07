@@ -142,3 +142,32 @@ func TestSessionNonInteractive(t *testing.T) {
 		t.Errorf("expected the nudge, got %q", m.Content)
 	}
 }
+
+// After the user accepts a plan the conversation goes on: the next request tells the model the plan
+// was accepted, and the model plans again in the same context.
+func TestSessionAfterAccept(t *testing.T) {
+	api := &fakeAPI{replies: []string{
+		toolCalls(submit(fsyncSpec, "fsync")),
+		toolCalls(submit(blkSpec, "block")),
+	}}
+	pl, _ := newPlanner(t, api)
+	pl.Ask = func(string, []string) (string, error) { return "", nil }
+	s := pl.Start(Request{Description: "slow writes"})
+	if _, err := s.Next(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	s.Accepted()
+	s.Revise("now the block layer latency too")
+	p, err := s.Next(context.Background())
+	if err != nil || p.Spec == nil || p.Spec.Probes[0].Entry == "kprobe:vfs_fsync_range" {
+		t.Fatalf("second plan: %+v %v", p, err)
+	}
+	msgs := api.reqs[1].Messages
+	fb := msgs[len(msgs)-1].Content
+	if !strings.Contains(fb, "accepted that plan") || !strings.Contains(fb, "block layer latency") {
+		t.Errorf("request after accepting: %q", fb)
+	}
+	if !strings.Contains(msgs[0].Content, "accept a plan and go on") {
+		t.Error("the interactive prompt should say the user may go on after accepting")
+	}
+}

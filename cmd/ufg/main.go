@@ -40,6 +40,7 @@ Usage:
   ufg probe ls user TARGET [GLOB] [-p PID]  列出可执行文件或库中的函数
   ufg probe ls usdt TARGET [GLOB] [-p PID]  列出可执行文件或库中的 USDT 探针
   ufg render [flags] [input.folded]     把 folded 文件渲染为火焰图（跨平台）
+  ufg diff [flags] BEFORE AFTER         差分火焰图：比较两份 folded，红色变多、蓝色变少（跨平台）
   ufg version
 
 Run 'ufg <command> -h' for command flags.
@@ -56,6 +57,8 @@ func main() {
 		err = runList(os.Stdout)
 	case "render":
 		err = runRender(args)
+	case "diff":
+		err = runDiff(args)
 	case "record":
 		err = runRecord(args)
 	case "probe":

@@ -23,6 +23,11 @@ type Options struct {
 	MinWidth    float64 // 小于该像素宽度的帧不绘制，默认 0.1；负数表示不裁剪
 	Inverted    bool    // icicle：根在顶部
 	Palette     string  // 覆盖类型默认配色
+
+	// FrameColor 与 FrameInfo 覆盖每一帧的颜色与悬停说明（差分火焰图用），为 nil 时按 Palette 着色、
+	// 说明为「名字 (数值, 占比)」。
+	FrameColor func(n *profile.Node) string
+	FrameInfo  func(n *profile.Node) string
 }
 
 const xpad = 10.0
@@ -114,8 +119,12 @@ func fitText(name string, width, fontSize float64) string {
 
 // SVG 把 profile 渲染为可交互的 SVG：悬停显示详情，点击缩放，Ctrl-F 搜索。
 func SVG(w io.Writer, p *profile.Profile, opt Options) error {
+	return svgTree(w, p, profile.BuildTree(p), opt)
+}
+
+// svgTree 渲染一棵已经建好的树；p 提供数值的单位与默认标题。
+func svgTree(w io.Writer, p *profile.Profile, root *profile.Node, opt Options) error {
 	opt.applyDefaults(p)
-	root := profile.BuildTree(p)
 
 	fs := opt.FontSize
 	fh := float64(opt.FrameHeight)
@@ -187,12 +196,21 @@ var width = %d, xpad = %g, fontSize = %g, minWidth = %g, total = %d;
 		} else {
 			y = height - ypad2 - float64(b.depth+1)*fh
 		}
-		fill := Color(opt.Palette, n.Frame)
-		info := fmt.Sprintf("%s (%s, %.2f%%", n.Frame.Name, p.FormatValue(n.Total), 100*float64(n.Total)/total)
-		if n.Self > 0 && len(n.Children) > 0 {
-			info += ", self " + p.FormatValue(n.Self)
+		var fill, info string
+		if opt.FrameColor != nil {
+			fill = opt.FrameColor(n)
+		} else {
+			fill = Color(opt.Palette, n.Frame)
 		}
-		info += ")"
+		if opt.FrameInfo != nil {
+			info = opt.FrameInfo(n)
+		} else {
+			info = fmt.Sprintf("%s (%s, %.2f%%", n.Frame.Name, p.FormatValue(n.Total), 100*float64(n.Total)/total)
+			if n.Self > 0 && len(n.Children) > 0 {
+				info += ", self " + p.FormatValue(n.Self)
+			}
+			info += ")"
+		}
 		pf(`<g class="f" data-n="%s" data-s="%d" data-v="%d" data-d="%d"><title>%s</title><rect x="%.2f" y="%.1f" width="%.2f" height="%.1f" rx="2" fill="%s" data-c="%s"/><text x="%.2f" y="%.1f">%s</text></g>
 `,
 			esc(n.Frame.Name), b.start, n.Total, b.depth, esc(info),

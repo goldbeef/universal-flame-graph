@@ -413,6 +413,8 @@ type Symbolizer interface {
 | offwake | 蓝 | 深蓝 | 青 | 灰 |
 | mem | 绿 | 深绿 | — | 灰 |
 
+**差分火焰图**（`ufg diff BEFORE AFTER`，`render.DiffSVG`）。与 flamegraph.pl 的 difffolded 思路相同：形状取一份 profile（默认 after，`--shape before` 取 before，以便看到消失的路径），另一份沿相同的帧路径（名字、类型、角色都相同）匹配到每个节点，按节点总量（含子孙）之差着色：红色为 after 更多、蓝色为更少，深浅以变化最大的帧为满格（虚拟根节点 all 不参与，否则不缩放时它总是最大），没变的帧接近白色。默认先把 before 按总量缩放到与 after 相同（`--normalize`），比较占比而不是绝对值。悬停提示给出两边的值与变化百分比，只在一边出现的帧标为 new / gone。单位不同的两份 profile 拒绝比较。渲染复用 SVG 的布局与交互（缩放、搜索），只通过 `Options.FrameColor` / `FrameInfo` 换掉颜色与提示。验证：oncpu_demo（path_a:path_b = 2:1）与把 path_b 的计算量改为 3 倍的版本（实测 175:221）各采 4 秒，差分图中 path_a 一侧为蓝（-33.7%）、path_b 一侧为红（+67.4%），公共的 main 以下为白。
+
 ---
 
 ## 6. CLI
@@ -845,7 +847,7 @@ universal-flame-graph/
 | **M5 ProbeSpec**（已完成） | `probe.bpf.c`、spec 解析与 Validator、预探测、`ufg probe ls`、`ufg record -f` | 手写 spec 能跑通 count / latency / arg 三种模式，覆盖 kprobe、uprobe、tracepoint |
 | **M6 配方库**（已完成） | `perf:` 探针、`match` 按值配对、15 个配方、`ufg recipes`、`ufg plan`、RecipePlanner；pagefault 和 oncpu 有等价配方 | 常见描述无需大模型即可命中 |
 | **M7 大模型规划器（可选）**（已完成，评测集待运行） | LLMPlanner（OpenAI）、工具集、脱敏、Plan 保存与确认流程 | 一组评测描述的规划成功率（符号真实且通过校验）达到目标 |
-| **路线图** | 交互式 HTML（超大图）、进程退出前快照（perf mmap 事件，见 §5.3）、差分火焰图、chain graph（多层唤醒）、`.eh_frame` 展开、cgroup 过滤、pprof 导出、USDT 参数、按字段等值过滤（如 `op == FUTEX_WAIT`）、`ufg explain` | — |
+| **路线图** | 交互式 HTML（超大图）、进程退出前快照（perf mmap 事件，见 §5.3）、chain graph（多层唤醒）、cgroup 过滤、pprof 导出、USDT 参数、按字段等值过滤（如 `op == FUTEX_WAIT`）、`ufg explain` | — |
 
 ---
 

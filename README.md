@@ -263,6 +263,23 @@ ufg render --unit ns -o fsync.svg fsync.folded   # 重新渲染时用 --unit 指
 
 各种图的样子和容易误解之处，见 [DESIGN.md §4.7](DESIGN.md)。
 
+## 差分火焰图
+
+比较两次采集（例如发布前后、调参前后），看哪些路径变多、哪些变少：
+
+```bash
+sudo ufg record oncpu -p 1234 -d 30s -o before.folded
+# ……升级、改配置……
+sudo ufg record oncpu -p 1234 -d 30s -o after.folded
+ufg diff before.folded after.folded -o diff.svg              # 红色：after 中更多；蓝色：更少；白色：没变
+ufg diff --shape before before.folded after.folded -o gone.svg  # 按 before 的形状画，看消失的路径
+```
+
+- 形状（帧宽）默认取 after，after 中新出现的路径可见；`--shape before` 取 before，消失的路径可见。
+- 颜色按帧的总量（含子孙）之差，深浅以变化最大的帧为满格。悬停提示形如 `path_b_leaf (before 132 samples, after 221 samples, +67.4%)`，只在一边出现的帧标为 `new` / `gone`。
+- 默认先把 before 按总量缩放到与 after 相同（`--normalize`），两次采集时长或负载不同时比较的是占比；要比较绝对值用 `--normalize=false`。
+- 两份文件的单位必须相同（都是样本数、都是耗时……）；`--type` 指定类型后标题与单位随之设置。离线运行，不需要 Linux。
+
 ## 让栈更完整
 
 eBPF 沿帧指针回溯用户栈，栈的质量取决于被观测的程序：
@@ -378,4 +395,4 @@ DESIGN.md             设计文档：架构、数据模型、验证结果、路�
 
 ## 状态
 
-M1–M7 已完成：五种火焰图、用户态符号化（含调试文件、JIT、demangle）、栈正确性验证、自定义探针（ProbeSpec、USDT、perf 事件、按值配对）、配方库与按描述匹配配方，以及可选的大模型规划器（OpenAI）。arm64 与 x86_64 都已验证。下一步考虑 `.eh_frame` 展开，让没有帧指针的程序也能得到完整的栈，见 [DESIGN.md §11](DESIGN.md)。
+M1–M7 已完成：五种火焰图、用户态符号化（含调试文件、JIT、demangle）、栈正确性验证、自定义探针（ProbeSpec、USDT、perf 事件、按值配对）、配方库与按描述匹配配方，以及可选的大模型规划器（OpenAI）。之后加入了 `.eh_frame` 展开（`--unwind dwarf`）、栈很浅时的提示和差分火焰图（`ufg diff`）。arm64 与 x86_64 都已验证。其余计划见 [DESIGN.md §11](DESIGN.md)。

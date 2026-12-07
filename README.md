@@ -1,196 +1,196 @@
-# ufg — 通用火焰图生成器
+# ufg — a universal flame graph generator
 
-`ufg` 基于 eBPF 采集调用栈，一个命令生成五种火焰图：
+`ufg` records call stacks with eBPF and draws five kinds of flame graphs from one command:
 
-| 类型 | 回答的问题 | 数值 |
+| Type | Question it answers | Value |
 |---|---|---|
-| `oncpu` | CPU 时间花在哪 | 样本数（附估算的 CPU 时间） |
-| `offcpu` | 线程在等什么（I/O、锁、睡眠……） | 阻塞时长 |
-| `wakeup` | 谁、从哪条代码路径唤醒了它 | 被唤醒者的阻塞时长 |
-| `offwake` | 在等什么 + 被谁解除等待（两段栈拼在一起） | 阻塞时长 |
-| `pagefault` | 哪条代码路径在触碰新内存 / 导致内存增长 | 缺页次数 |
+| `oncpu` | Where does the CPU time go | samples (with estimated CPU time) |
+| `offcpu` | What are threads waiting for (I/O, locks, sleep, ...) | blocked time |
+| `wakeup` | Who woke them, from which code path | the wakee's blocked time |
+| `offwake` | What they wait for + who ends the wait (both stacks joined) | blocked time |
+| `pagefault` | Which code paths touch new memory / make memory grow | page faults |
 
-常见排查场景（TCP 重传、fsync 慢、块设备延迟、锁等待……）有现成的[配方](#配方)，可以按名字用，也可以用一句描述找到它。此外还可以把任意 kprobe、uprobe、tracepoint、USDT 或 perf 事件关联到栈，按次数、耗时、参数、返回值或 tracepoint 字段生成火焰图，见[自定义探针](#自定义探针)。
+Common troubleshooting scenarios (TCP retransmits, slow fsync, block device latency, lock waits, ...) have ready-made [recipes](#recipes), used by name or found from a one-line description. Beyond that, any kprobe, uprobe, tracepoint, USDT probe or perf event can be tied to stacks, with counts, latency, arguments, return values or tracepoint fields as the value; see [Custom probes](#custom-probes).
 
-输出是可交互的 SVG（点击缩放、`Ctrl-F` 搜索），也可以输出 folded 文本，与 `flamegraph.pl`、BCC、perf 的格式互通。
+The output is an interactive SVG (click to zoom, `Ctrl-F` to search), or folded text compatible with `flamegraph.pl`, BCC and perf.
 
-![On-CPU 火焰图](docs/images/oncpu.svg)
+![On-CPU flame graph](docs/images/oncpu.svg)
 
-![Off-Wake 火焰图：下半截是阻塞在 pthread_mutex_lock 的栈，-- 之上是倒置的唤醒者栈（pthread_mutex_unlock → futex_wake）](docs/images/offwake.svg)
+![Off-wake flame graph: the bottom half is the stack blocked in pthread_mutex_lock; above the -- is the inverted waker stack (pthread_mutex_unlock → futex_wake)](docs/images/offwake.svg)
 
-上图由 `test/cdemo/` 中的演示程序生成：off-wake 图下半截（蓝色）是 `mx-waiter` 阻塞在 `pthread_mutex_lock → futex_wait` 的栈，灰色 `--` 之上（青色）是倒置的唤醒者栈：`mx-holder` 在 `holder_unlock_a → __pthread_mutex_unlock_usercnt → futex_wake` 中唤醒了它。
+These come from the demos in `test/cdemo/`: the bottom half of the off-wake graph (blue) is `mx-waiter` blocked in `pthread_mutex_lock → futex_wait`, and above the gray `--` (cyan) is the inverted waker stack: `mx-holder` woke it in `holder_unlock_a → __pthread_mutex_unlock_usercnt → futex_wake`.
 
-## 环境要求
+## Requirements
 
-| 项 | 要求 |
+| | |
 |---|---|
-| 内核 | Linux 5.5+，开启 BTF（存在 `/sys/kernel/btf/vmlinux`）；推荐 5.8+。5.15+ 时还能补回无帧记录叶子函数的调用者 |
-| 权限 | root，或 `CAP_BPF` + `CAP_PERFMON`（5.8+） |
-| 架构 | arm64（Ubuntu 22.04，内核 6.8）与 amd64（Ubuntu 24.04，内核 7.0）都已完整验证 |
-| 构建 | Go 1.27+。BPF 程序已预编译入库，普通构建不需要 clang |
+| Kernel | Linux 5.5+ with BTF (`/sys/kernel/btf/vmlinux` exists); 5.8+ recommended. 5.15+ also restores the callers of leaf functions without frame records |
+| Privileges | root, or `CAP_BPF` + `CAP_PERFMON` (5.8+) |
+| Architectures | arm64 (Ubuntu 22.04, kernel 6.8) and amd64 (Ubuntu 24.04, kernel 7.0) are both fully verified |
+| Build | Go 1.27+. The BPF programs are precompiled and committed, so normal builds need no clang |
 
-`ufg render` 不依赖 eBPF，可以在 macOS 等任意平台上渲染 folded 文件。
+`ufg render` needs no eBPF and renders folded files on any platform, macOS included.
 
-## 构建
+## Building
 
 ```bash
-go build -o ufg ./cmd/ufg            # 本机
-make build-linux                      # 交叉编译 Linux arm64：bin/ufg-linux-arm64
+go build -o ufg ./cmd/ufg            # this machine
+make build-linux                      # cross-compile for Linux arm64: bin/ufg-linux-arm64
 make build-linux GOARCH_LINUX=amd64   # Linux amd64
 ```
 
-## 快速开始
+## Quick start
 
 ```bash
-sudo ufg record oncpu -p $(pgrep -o nginx) -d 30s -o cpu.svg   # 某进程的 CPU 热点
-sudo ufg record offcpu --state D -d 10s -o io.svg              # 全系统的不可中断等待（多为磁盘 I/O）
-sudo ufg record offwake -p 1234 --min-block 1ms -o lock.svg    # 锁 / 条件变量：在等什么、被谁唤醒
-sudo ufg record wakeup -p 1234 -o wakeup.svg                   # 只看唤醒者
-sudo ufg record pagefault -p 1234 --fault major -o pf.svg      # 触发磁盘读入的缺页
+sudo ufg record oncpu -p $(pgrep -o nginx) -d 30s -o cpu.svg   # CPU hot spots of a process
+sudo ufg record offcpu --state D -d 10s -o io.svg              # uninterruptible waits system-wide (mostly disk I/O)
+sudo ufg record offwake -p 1234 --min-block 1ms -o lock.svg    # locks / condition variables: what they wait for, who wakes them
+sudo ufg record wakeup -p 1234 -o wakeup.svg                   # wakers only
+sudo ufg record pagefault -p 1234 --fault major -o pf.svg      # page faults that read from disk
 ```
 
-`-o` 的扩展名决定格式（`.svg` / `.folded` / `.pb.gz` 或 `.pprof`），也可以用 `--format` 指定；`-d 0` 表示一直采集到 Ctrl-C。
+The extension of `-o` picks the format (`.svg` / `.folded` / `.pb.gz` or `.pprof`), or use `--format`; `-d 0` records until Ctrl-C.
 
-渲染已有的 folded 文件（包括 BCC、perf 生成的）：
+Rendering existing folded files (including ones from BCC and perf):
 
 ```bash
 ufg render --type offwake -o ow.svg offwaketime.folded
-ufg render --type oncpu --freq 99 -o cpu.svg cpu.folded   # --freq：同时显示估算的 CPU 时间
-ufg list                                                  # 列出内置类型
+ufg render --type oncpu --freq 99 -o cpu.svg cpu.folded   # --freq: also show estimated CPU time
+ufg list                                                  # list the builtin types
 ```
 
-### 导出 pprof
+### pprof export
 
-`-o` 以 `.pb.gz` 或 `.pprof` 结尾时写出 pprof 格式（`record` 和 `render` 都可以），可以用 `go tool pprof`、Pyroscope、Grafana 等工具打开：
+When `-o` ends in `.pb.gz` or `.pprof`, the output is pprof (for both `record` and `render`), which `go tool pprof`, Pyroscope, Grafana and others can open:
 
 ```bash
 sudo ufg record oncpu -p 1234 -d 30s -o cpu.pb.gz
-go tool pprof -top -sample_index=cpu cpu.pb.gz       # 按估算的 CPU 时间排序
-go tool pprof -http=:8080 cpu.pb.gz                  # 浏览器里看火焰图、调用图、源码……
-ufg render --type oncpu --freq 99 -o cpu.pb.gz cpu.folded   # 已有的 folded 文件也可以转换
+go tool pprof -top -sample_index=cpu cpu.pb.gz       # sorted by estimated CPU time
+go tool pprof -http=:8080 cpu.pb.gz                  # flame graph, call graph, source... in a browser
+ufg render --type oncpu --freq 99 -o cpu.pb.gz cpu.folded   # existing folded files convert too
 ```
 
-- 帧名与 folded 相同（内核帧带 `_[k]`，唤醒者一侧带 `_[w]`），栈根部的进程 / 线程名也是帧，pprof 里可以按进程筛选（`-focus`）。
-- 样本类型：on-cpu 是 `samples/count`，已知采样频率时再加一列 `cpu/nanoseconds`；耗时类（offcpu、offwake 等）是 `<类型>/nanoseconds`；其他按各自的单位，例如 `pagefault/faults`。
-- 符号已经解析好，pprof 打开时提示「Main binary filename not available」是正常的。
+- Frame names are the same as in folded output (kernel frames end in `_[k]`, the waker side in `_[w]`). The process / thread names at the root are frames too, so pprof can filter by process (`-focus`).
+- Sample types: on-CPU is `samples/count`, plus `cpu/nanoseconds` when the sampling frequency is known; time-based graphs (offcpu, offwake, ...) are `<type>/nanoseconds`; others use their own unit, such as `pagefault/faults`.
+- Symbols are already resolved, so pprof's "Main binary filename not available" is expected.
 
-## 常用参数
+## Common flags
 
-| 参数 | 说明 |
+| Flag | Meaning |
 |---|---|
-| `-p PID` / `-t TID` | 只采集某个进程 / 线程（默认全系统） |
-| `-d 10s` | 采集时长 |
-| `-F 99` | oncpu 与 perf 探针的采样频率 |
-| `--state R,S,D` | offcpu / wakeup / offwake 统计哪些阻塞状态：R 被抢占、S 可中断睡眠、D 不可中断睡眠 |
-| `--min-block 1us` / `--max-block` | 忽略过短 / 过长的阻塞 |
-| `--fault all\|major\|minor`、`--period N` | pagefault 的缺页类型与采样间隔 |
-| `--comm both\|process\|thread` | 栈根部的名字：默认先进程名、再线程名（相同时只保留一个） |
-| `--demangle short\|full\|none` | C++ / Rust 符号：默认去掉参数列表 |
-| `--user-only` / `--kernel-only` | 只要用户栈 / 内核栈 |
-| `--debug-dir DIR` | 调试文件根目录（默认 `/usr/lib/debug`） |
-| `--stack-storage N` | 栈表容量；提示丢失事件时调大 |
-| `--inverted`、`--width`、`--title`、`--palette` | 渲染选项（`--inverted` 为根在上方的 icicle 图） |
+| `-p PID` / `-t TID` | only this process / thread (default: the whole system) |
+| `-d 10s` | recording time |
+| `-F 99` | sampling frequency of oncpu and perf probes |
+| `--state R,S,D` | which blocked states offcpu / wakeup / offwake count: R preempted, S interruptible sleep, D uninterruptible sleep |
+| `--min-block 1us` / `--max-block` | ignore blocks that are too short / too long |
+| `--fault all\|major\|minor`, `--period N` | pagefault: fault kind and sampling interval |
+| `--comm both\|process\|thread` | names at the root of stacks: by default the process name, then the thread name (only one when they are equal) |
+| `--demangle short\|full\|none` | C++ / Rust symbols: parameter lists dropped by default |
+| `--user-only` / `--kernel-only` | only user / kernel stacks |
+| `--debug-dir DIR` | root of debug files (default `/usr/lib/debug`) |
+| `--stack-storage N` | stack table size; raise it when lost events are reported |
+| `--inverted`, `--width`, `--title`, `--palette` | rendering (`--inverted` draws an icicle graph with the root on top) |
 
-完整列表见 `ufg record -h` / `ufg render -h`。
+See `ufg record -h` / `ufg render -h` for the full list.
 
-## 配方
+## Recipes
 
-配方是常见排查场景的现成采集方案：一组挂好的探针（或者一张内置火焰图）加上几个可调的参数，按名字使用，不需要自己写探针。配方编进了二进制，`ufg recipes` 只是查阅，不需要 root，也不采集。
+Recipes are ready-made recordings for common troubleshooting scenarios: a set of probes (or a builtin flame graph) plus a few tunable params, used by name without writing probes yourself. They are built into the binary; `ufg recipes` only browses them, needs no root and records nothing.
 
 ```bash
-ufg recipes                                     # 列出全部配方
-ufg recipes search 刷盘 慢                       # 按关键词搜索
-ufg recipes show fsync-latency                  # 说明、参数、展开后的 spec
-ufg recipes show fsync-latency --set min=10ms   # 看代入参数后的 spec
-ufg recipes -h                                  # 用法
+ufg recipes                                     # list all recipes
+ufg recipes search slow fsync                   # search by keyword
+ufg recipes show fsync-latency                  # description, params, expanded spec
+ufg recipes show fsync-latency --set min=10ms   # the spec with params filled in
+ufg recipes -h                                  # usage
 sudo ufg record --recipe fsync-latency --set min=10ms -p 1234 -d 30s -o fsync.svg
 ```
 
-### 有哪些配方
+### The recipes
 
-| 配方 | 回答的问题 | 数值 | 参数（默认值） |
+| Recipe | Question it answers | Value | Params (default) |
 |---|---|---|---|
-| `cpu` | CPU 时间花在哪，即内置的 `oncpu` 图 | 样本数 | 无，用内置图的参数：`-F` 采样频率（99）、`--include-idle` |
-| `cache-misses` | 缓存未命中（需要硬件计数器，虚拟机里通常没有） | 次数 | `period`：每 N 次未命中采一次（10000） |
-| `context-switches` | 谁在频繁切换上下文 | 次数 | `every`：每 N 次切换记一次（1） |
-| `offcpu` / `wakeup` / `offwake` | 同名的内置图：在哪阻塞、谁唤醒、阻塞接唤醒 | 耗时 | 无，用内置图的参数（见下） |
-| `futex-wait` | 在锁（futex）上等了多久，按等待者的栈（5.16+） | 耗时 | `min`：只统计不短于它的等待（0） |
-| `syscall-latency` | 系统调用耗时 | 耗时 | `min`（0） |
-| `fsync-latency` | 哪条路径的 fsync / fdatasync 慢 | 耗时 | `min`（0） |
-| `block-io-latency` | 块设备 I/O 从下发到完成的延迟（按下发时的栈） | 耗时 | `min`（0） |
-| `malloc-bytes` | 谁在申请内存 | 字节数 | `lib`：提供 malloc 的库，库名或路径（libc） |
-| `mmap-growth` | 谁在映射新内存（虚拟内存增长） | 字节数 | 无 |
-| `page-faults` | 缺页（实际内存增长），即内置的 `pagefault` 图 | 次数 | 无，用内置图的参数：`--fault major\|minor`、`--period N` |
-| `direct-reclaim` | 内存回收造成的停顿：整机直接回收，以及 cgroup 达到内存上限（容器里常见） | 耗时 | 无 |
-| `tcp-retransmit` | 谁在触发 TCP 重传（4.16+） | 次数 | 无 |
+| `cpu` | Where the CPU time goes: the builtin `oncpu` graph | samples | none; the builtin's flags: `-F` frequency (99), `--include-idle` |
+| `cache-misses` | Cache misses (needs hardware counters, usually missing in VMs) | count | `period`: sample once every N misses (10000) |
+| `context-switches` | Who switches context a lot | count | `every`: record once every N switches (1) |
+| `offcpu` / `wakeup` / `offwake` | The builtin graphs of the same name: where threads block, who wakes them, both joined | time | none; the builtin's flags (below) |
+| `futex-wait` | How long threads wait on locks (futex), by the waiter's stack (5.16+) | time | `min`: count only waits at least this long (0) |
+| `syscall-latency` | Syscall time | time | `min` (0) |
+| `fsync-latency` | Which paths have slow fsync / fdatasync | time | `min` (0) |
+| `block-io-latency` | Block device I/O latency from issue to completion (by the stack at issue) | time | `min` (0) |
+| `malloc-bytes` | Who allocates memory | bytes | `lib`: the library providing malloc, name or path (libc) |
+| `mmap-growth` | Who maps new memory (virtual memory growth) | bytes | none |
+| `page-faults` | Page faults (real memory growth): the builtin `pagefault` graph | count | none; the builtin's flags: `--fault major\|minor`, `--period N` |
+| `direct-reclaim` | Stalls from memory reclaim: direct reclaim of the whole machine, and cgroups hitting their memory limit (common in containers) | time | none |
+| `tcp-retransmit` | Who triggers TCP retransmits (4.16+) | count | none |
 
-`ufg recipes` 列出的就是这张表的前两列和参数名；以它的输出为准（新版本可能增加配方）。
+`ufg recipes` lists the first two columns and the param names; its output is authoritative (newer versions may add recipes).
 
-### 查看：`ufg recipes show NAME [--set NAME=VALUE,...]`
+### Showing: `ufg recipes show NAME [--set NAME=VALUE,...]`
 
-依次打印：
+It prints, in order:
 
-1. 名字和一句话摘要；
-2. 详细说明：探针挂在哪、为什么这样挂、有什么局限（例如 fsync-latency 不统计 msync）；
-3. 参数：名字、类型（`duration` / `int` / `string`）、默认值、含义；
-4. 展开后的 ProbeSpec。带 `--set` 时是代入参数后的结果，可以先用它检查参数写得对不对。
+1. the name and a one-line summary;
+2. the description: where the probes attach, why, and the limits (fsync-latency does not count msync, for example);
+3. the params: name, type (`duration` / `int` / `string`), default and meaning;
+4. the expanded ProbeSpec. With `--set` it is the result with params filled in, handy for checking params before recording.
 
-指向内置火焰图的配方（`cpu`、`page-faults`、`offcpu`、`wakeup`、`offwake`）没有 spec，`show` 只提示对应的命令 `ufg record offcpu [flags]`；对它们加 `--set` 会报错（与 `record` 一致）。
+Recipes that are builtin graphs (`cpu`, `page-faults`, `offcpu`, `wakeup`, `offwake`) have no spec; `show` prints the matching command `ufg record offcpu [flags]`, and `--set` on them is an error (as with `record`).
 
-### 运行：`ufg record --recipe NAME`
+### Running: `ufg record --recipe NAME`
 
 ```bash
 sudo ufg record --recipe futex-wait --set min=100us -p 1234 -d 30s -o lock.svg
 sudo ufg record --recipe malloc-bytes --set lib=libjemalloc -p 1234 -o malloc.svg
-sudo ufg record --recipe syscall-latency --set min=1ms -d 10s -o sys.folded   # 不加 -p：整机
+sudo ufg record --recipe syscall-latency --set min=1ms -d 10s -o sys.folded   # no -p: the whole machine
 ```
 
-- **通用参数**与其他图相同：`-p` / `-t` 指定进程或线程，`-d` 时长，`-o` 输出（`.svg` / `.folded` / `.pb.gz`），`--kernel-only` / `--user-only` 等，见[常用参数](#常用参数)。进程、线程、栈类型不是配方参数。
-- **配方参数**用 `--set`：多个参数写成 `--set a=1,b=2`，也可以重复写 `--set`。值按类型检查：`duration` 写成 `5ms`、`100us`、`1s`；`int` 是整数；`string` 原样代入。
-- **内置图配方**（`--recipe cpu` 等价于 `ufg record oncpu`，`--recipe offcpu` 等价于 `ufg record offcpu`）不接受 `--set`，直接用内置图的参数：`--recipe cpu -F 199`、`--recipe page-faults --fault major`、`--recipe offcpu --state D --min-block 1ms` 等。
-- **运行前的检查**：配方声明的最低内核版本（如 futex-wait 需要 5.16）不满足时直接报错；展开后的探针还会按本机环境检查（函数、tracepoint 是否存在），不通过时说明原因，不会挂上一半；之后先预探测一小段时间，估算事件频率和开销，过高时给出建议（`--precheck 0` 跳过）。
+- **Common flags** work as for the other graphs: `-p` / `-t` for a process or thread, `-d` time, `-o` output (`.svg` / `.folded` / `.pb.gz`), `--kernel-only` / `--user-only` and so on; see [Common flags](#common-flags). Processes, threads and stack kinds are not recipe params.
+- **Recipe params** go in `--set`: several as `--set a=1,b=2`, or repeat `--set`. Values are checked by type: `duration` as `5ms`, `100us`, `1s`; `int` an integer; `string` is used as is.
+- **Builtin graph recipes** (`--recipe cpu` is `ufg record oncpu`, `--recipe offcpu` is `ufg record offcpu`) take no `--set`; use the builtin's flags directly: `--recipe cpu -F 199`, `--recipe page-faults --fault major`, `--recipe offcpu --state D --min-block 1ms` and so on.
+- **Checks before running**: a recipe's minimum kernel version (futex-wait needs 5.16) fails right away when not met; the expanded probes are checked against this machine (do the functions and tracepoints exist), with the reason when they fail, so nothing is half-attached; then a short precheck measures event rates and overhead and suggests what to do when it is too high (`--precheck 0` skips it).
 
-常见报错：
+Common errors:
 
 ```
-ufg: no recipe "nope" (see 'ufg recipes')                        # 名字写错
-ufg: recipe fsync-latency has no param "mn" (params: min)        # 参数名写错
-ufg: param min: "abc" is not a duration (e.g. 5ms)               # 参数值类型不对
+ufg: no recipe "nope" (see 'ufg recipes')                        # misspelled name
+ufg: recipe fsync-latency has no param "mn" (params: min)        # misspelled param
+ufg: param min: "abc" is not a duration (e.g. 5ms)               # wrong value type
 ```
 
-### 在配方的基础上修改
+### Building on a recipe
 
-配方覆盖不到的细节（多挂一个探针、换一个过滤条件），把 `show` 打印的 spec 存下来改：
+For what a recipe does not cover (one more probe, another filter), save the spec `show` prints and edit it:
 
 ```bash
 ufg recipes show fsync-latency --set min=10ms | sed -n '/^---$/,$p' > my-fsync.yaml
-vi my-fsync.yaml                                         # 字段见「自定义探针」
+vi my-fsync.yaml                                         # fields: see "Custom probes"
 sudo ufg record -f my-fsync.yaml -p 1234 -d 30s -o fsync.svg
 ```
 
-### 搜索：`ufg recipes search WORDS...`
+### Searching: `ufg recipes search WORDS...`
 
-按关键词给每个配方打分，列出命中任何关键词的全部配方，分数高的在前，行末方括号里是命中的关键词。打分规则与 `ufg plan` 选配方相同：
+Every recipe is scored by keyword, and all recipes that match any keyword are listed best first, with the matched keywords in brackets at the end of the line. The scoring is the same as when `ufg plan` picks a recipe:
 
-- 每个配方的关键词是它的 `keywords`，加上配方名按 `-` 拆开的各段（`tcp-retransmit` → `tcp`、`retransmit`）。
-- 中文关键词按子串匹配，得分是字数：越长越具体（「锁竞争」3 分，「锁」1 分）。
-- 英文关键词按单词匹配，每个词 2 分；多词关键词（`page fault`）要求连续出现；4 个字母以上的关键词允许词尾多出不超过 4 个字母（`retransmits`、`faults` 都能命中）。
-- 「慢」「卡顿」「延迟」「高」「等待」「slow」「wait」这类泛泛的词只算一半分。
-- 搜索没有分数线：单字（`锁`）、泛泛的词（`慢`）也能列出配方，只是排序靠分数，泛泛的词会列出一长串。`ufg plan` 则要求至少 2 分、并且明显领先才替你选，见下一节。
-- 否定的小句不参与匹配：`search cpu 不高` 搜不到 cpu 配方。
+- A recipe's keywords are its `keywords` plus the parts of its name split at `-` (`tcp-retransmit` → `tcp`, `retransmit`).
+- English keywords match whole words, 2 points each; multi-word keywords (`page fault`) must appear in sequence; keywords of 4+ letters allow up to 4 extra letters at the end (`retransmits` and `faults` both match).
+- Chinese keywords match as substrings and score their length in characters: longer is more specific (锁竞争 "lock contention" scores 3, 锁 "lock" 1).
+- Generic words such as "slow", "wait", 慢, 卡顿, 延迟, 高 and 等待 score half.
+- Search has no threshold: a single word (`lock`) or a generic one (`slow`) still lists recipes, sorted by score, and generic words list many. `ufg plan` instead needs at least 2 points and a clear lead to pick a recipe for you; see the next section.
+- Negated clauses take no part: `search cpu is not high` does not find the cpu recipe.
 
-### 按描述选配方：`ufg plan`
+### Picking a recipe from a description: `ufg plan`
 
-不知道用哪个时，直接写一句描述（按关键词匹配，不需要大模型）：
+When you do not know which to use, write one sentence (keyword matching, no model needed):
 
 ```bash
-sudo ufg plan "谁在触发 TCP 重传"                        # 显示方案，问要不要现在采集
-sudo ufg plan --run "数据库刷盘慢" -p 1234 -d 30s -o fsync.svg   # 不问，直接采集；描述之后的参数交给 record
-ufg plan --llm cloud -i                                  # 不写描述（或写 "" / -）：在提示符下输入
-cat issue.txt | ufg plan --llm cloud --pid 1234 -        # 从标准输入读：把工单、报警的文字整段交给它
+sudo ufg plan "who triggers TCP retransmits"                    # shows the plan and asks whether to record now
+sudo ufg plan --run "slow fsync in the database" -p 1234 -d 30s -o fsync.svg   # records without asking; flags after the description go to record
+ufg plan --llm cloud -i                                         # no description (or "" / -): type it at the prompt
+cat issue.txt | ufg plan --llm cloud --pid 1234 -               # read stdin: hand it the text of a ticket or alert
 ```
 
-不带 `--run` 时，显示方案后会问要不要现在采集，并说明采哪个进程、多久、写到哪里（没写 `-p` 就是整机，默认 10 秒）：
+Without `--run`, after showing the plan it asks whether to record now, and says which process, for how long, and where the output goes (no `-p` means the whole machine, 10 seconds by default):
 
 ```
 Record now: ufg record --recipe page-faults -d 2s -o /tmp/pf.folded
@@ -198,30 +198,30 @@ Record now: ufg record --recipe page-faults -d 2s -o /tmp/pf.folded
 [y/N]
 ```
 
-答 `y` 就开始采集；其他回答不采集，打印命令供以后运行。内置图、配方和模型生成的自定义探针都一样。标准输入不是终端时（脚本、管道）不问，只把命令打印到标准输出；不是 root 时提示用 sudo 运行。
+Answer `y` to start recording; any other answer records nothing and prints the command to run later. This is the same for builtin graphs, recipes and custom probes from the model. When stdin is not a terminal (scripts, pipes) it does not ask and only prints the command to stdout; when not root it says to run it with sudo.
 
-不写描述、描述为空（`""`）或写成 `-` 时，终端上会提示输入一行；标准输入不是终端时读入全部内容（最多 8 KiB，只放症状，不要整份日志）。读到的仍然为空就报错退出，不会把空描述发给模型。
+With no description, an empty one (`""`) or `-`, it prompts for a line on a terminal; when stdin is not a terminal it reads all of it (up to 8 KiB: symptoms, not whole logs). If what it reads is still empty it fails, and never sends an empty description to a model.
 
-描述有多种可能时（例如「内存一直在涨」），`ufg plan` 列出候选让你选；完全没命中时会明说。只命中「卡顿」「慢」「延迟」这类泛泛的词时不会替你选配方。否定的说法不参与匹配：「CPU 不高，怀疑在等磁盘」不会选 cpu 配方，`ufg plan` 会提示忽略了哪一句。
+When a description fits several recipes (such as "memory keeps growing"), `ufg plan` lists the candidates for you to choose; when nothing matches it says so. It never picks a recipe from generic words alone ("stall", "slow", "latency"). Negations take no part: "CPU is not high, suspect it waits on disk" does not pick the cpu recipe, and `ufg plan` says which clause it ignored. Descriptions may be in English or Chinese.
 
-配方覆盖不到的描述，可以交给大模型规划，见[用大模型规划](#用大模型规划)。
+Descriptions no recipe covers can go to a model; see [Planning with a model](#planning-with-a-model).
 
-### 添加配方（开发者）
+### Adding a recipe (developers)
 
-配方是 `internal/recipe/recipes/` 下的 YAML 文件，编进二进制，加了之后需要重新构建：
+Recipes are YAML files in `internal/recipe/recipes/`, built into the binary, so adding one needs a rebuild:
 
 ```yaml
 apiVersion: ufg/v1
 kind: Recipe
 name: fsync-latency
-summary: 哪条代码路径的 fsync 慢          # ufg recipes 列表里的一句话
-description: |                          # show 时打印：怎么挂的、为什么、局限
+summary: which code paths have slow fsyncs   # the line in the ufg recipes list
+description: |                          # printed by show: how it attaches, why, the limits
   ...
-keywords: [fsync, 刷盘, 落盘, ...]       # search 与 ufg plan 用；越具体越好
-requires: {kernel: "5.5"}                # 可选：最低内核版本；或 {note: ...} 只作说明
+keywords: [fsync, flush, 刷盘, ...]      # for search and ufg plan; the more specific the better
+requires: {kernel: "5.5"}                # optional: minimum kernel version; or {note: ...} as a remark only
 params:
-  min: {type: duration, default: "0", help: 只统计不短于它的调用，例如 1ms}
-spec: |                                  # ProbeSpec 模板，{{ .min }} 在解析前代入
+  min: {type: duration, default: "0", help: "count only calls at least this long, e.g. 1ms"}
+spec: |                                  # ProbeSpec template; {{ .min }} is filled in before parsing
   probes:
     - name: fsync
       entry: tracepoint:syscalls:sys_enter_fsync
@@ -231,227 +231,227 @@ spec: |                                  # ProbeSpec 模板，{{ .min }} 在解�
   stack: user+kernel
 ```
 
-指向内置图的配方不写 `spec` 和 `params`，只写 `builtin: offcpu`（可以写 `description` 说明该用内置图的哪些参数）。与某张内置图采的是同一个东西时，就指向内置图，不要再写一份等价的 spec。加完后在 `internal/recipe/plan_test.go` 里加几条「描述 → 期望配方」的用例，确认关键词不会抢走别的配方的描述。
+Recipes that are builtin graphs have no `spec` or `params`, only `builtin: offcpu` (a `description` can say which of the builtin's flags to use). When a recipe records the same thing as a builtin graph, point at the builtin instead of writing an equivalent spec. After adding one, add a few "description → expected recipe" cases to `internal/recipe/plan_test.go` to make sure its keywords do not steal other recipes' descriptions.
 
-## 大模型功能概览
+## Model features at a glance
 
-ufg 有两个功能会用到大模型，都是可选的：不加对应的参数就不会联网，其余功能完全离线。
+Two ufg features use a large language model, both optional: without their flags nothing goes over the network, and everything else works fully offline.
 
-| 功能 | 命令 | 做什么 | 模型能做的事 | 每次用量 |
+| Feature | Command | What it does | What the model can do | Usage per run |
 |---|---|---|---|---|
-| 规划采集方案 | `ufg plan --llm cloud "描述"` | 配方库匹配不上时，把一句问题描述变成采集方案（ProbeSpec），可确认后直接采集 | 用只读工具查询本机环境，提交方案；方案必须通过校验，不能生成或加载 BPF 代码 | 几次调用，几千到一万多 token |
-| 解读火焰图 | `ufg explain FILE` | 读 folded 或 ufg 生成的 SVG，说明时间 / 事件花在哪、可能的原因、下一步怎么查 | 只输出文字，不挂任何东西 | 一次调用，约 3–4k token |
+| Planning a recording | `ufg plan --llm cloud "description"` | When no recipe matches, turns a problem description into a recording plan, which can be recorded after you confirm | look up this machine with read-only tools and submit a plan; plans must pass the checks; it cannot write or load BPF code | a few calls, a few thousand to over ten thousand tokens |
+| Explaining a flame graph | `ufg explain FILE` | Reads a folded file or an SVG made by ufg and explains where the time / events go, likely causes, and what to check next | write text only; it attaches nothing | one call, about 3-4k tokens |
 
-详见下面的[用大模型规划](#用大模型规划)与[让大模型解读火焰图](#让大模型解读火焰图)。
+See [Planning with a model](#planning-with-a-model) and [Explaining a flame graph with a model](#explaining-a-flame-graph-with-a-model).
 
-### 连接哪个模型服务
+### Which model service
 
-两个功能共用同一个客户端，用 OpenAI 的 Chat Completions 接口。本地或自建的模型服务（Ollama、vLLM、llama.cpp 的 `llama-server`、LM Studio 等）提供的是同一套接口，所以把 `OPENAI_BASE_URL` 指过去，就能用本地模型，和 OpenAI 官方 SDK 的用法一样：
+Both features share one client using OpenAI's Chat Completions API. Local or self-hosted model servers (Ollama, vLLM, llama.cpp's `llama-server`, LM Studio, ...) offer the same API, so pointing `OPENAI_BASE_URL` at them uses a local model, as with the official OpenAI SDKs:
 
-| 环境变量 | OpenAI（默认） | 本地 / 自建服务 |
+| Variable | OpenAI (default) | Local / self-hosted |
 |---|---|---|
-| `OPENAI_BASE_URL` | 不设，即 `https://api.openai.com/v1` | 服务地址，写到 `/v1`，例如 `http://127.0.0.1:11434/v1`（Ollama）、`http://gpu-box:8000/v1`（vLLM） |
-| `OPENAI_API_KEY` | 必需 | 服务不校验就不用设（会原样发给这个服务） |
-| `UFG_LLM_MODEL` 或 `--llm-model` | 可选，默认 `gpt-5` | 可选；不设时 ufg 向服务查询模型列表，只有一个就用它，有多个就报错并列出来 |
-| `UFG_LLM_EFFORT` 或 `--llm-effort` | 可选：`minimal` / `low` / `medium` / `high`，作为 `reasoning_effort` 发送；不设时用服务的默认值（gpt-5 是 medium） | 一般不设（不设就不发这个字段，有的服务不认它） |
+| `OPENAI_BASE_URL` | unset, i.e. `https://api.openai.com/v1` | the server address up to `/v1`, e.g. `http://127.0.0.1:11434/v1` (Ollama), `http://gpu-box:8000/v1` (vLLM) |
+| `OPENAI_API_KEY` | required | not needed if the server does not check (it is sent to the server as is) |
+| `UFG_LLM_MODEL` or `--llm-model` | optional, `gpt-5` by default | optional; when unset ufg asks the server for its models and uses the only one, or fails listing them when there are several |
+| `UFG_LLM_EFFORT` or `--llm-effort` | optional: `minimal` / `low` / `medium` / `high`, sent as `reasoning_effort`; the server's default when unset (medium for gpt-5) | usually unset (then the field is not sent; some servers reject it) |
 
-- 规划依赖工具调用（function calling），本地模型要选支持工具调用的，例如 Qwen3、Llama 3.1+；模型越小，越容易交出通不过校验的方案（会被拒绝并重试，最多 3 次）。解读只是一轮文字对话，对模型要求低一些。
-- Claude：Anthropic 也提供 OpenAI 兼容接口，理论上设 `OPENAI_BASE_URL=https://api.anthropic.com/v1`、`OPENAI_API_KEY=<Anthropic 的 key>`、`UFG_LLM_MODEL=<Claude 模型名>` 即可使用；**尚未实测**。这个兼容层不支持 Anthropic API 的全部功能，规划用到的工具调用尤其可能有差异。
-- 经过代理时设置 `https_proxy`；用 `sudo` 运行时加 `-E` 保留这些环境变量。
-- **速度**：gpt-5 这类推理模型每次调用要先「思考」，常要十几秒到一分钟，规划又要来回好几轮（查配方、查探针、交方案）。ufg 在等待时显示已等的秒数，每轮结束后打印这一轮的耗时、token 和模型调用了哪些工具：
+- Planning relies on tool calling (function calling), so pick a local model that supports it, such as Qwen3 or Llama 3.1+; smaller models more often submit plans that fail the checks (they are rejected and retried, up to 3 times). Explaining is a single text exchange and asks less of the model.
+- Claude: Anthropic also offers an OpenAI-compatible endpoint, so `OPENAI_BASE_URL=https://api.anthropic.com/v1`, `OPENAI_API_KEY=<an Anthropic key>` and `UFG_LLM_MODEL=<a Claude model>` should work in principle; **not tested yet**. The compatibility layer does not support every Anthropic API feature, and the tool calling planning uses may differ.
+- Behind a proxy, set `https_proxy`; with `sudo`, add `-E` to keep these variables.
+- **Speed**: reasoning models such as gpt-5 "think" before every call, often for ten seconds to a minute, and planning takes several rounds (look up recipes, look up probes, submit). While waiting ufg shows the seconds elapsed, and after each round it prints the round's time, tokens, and which tools the model called:
 
   ```
   No recipe fits; planning with gpt-5 (OpenAI API)...
-    [1] gpt-5 14.2s, 2310+812 tokens → search_recipes(nginx 写文件), list_tracepoints(syscalls:*write*)
+    [1] gpt-5 14.2s, 2310+812 tokens → search_recipes(nginx writes files), list_tracepoints(syscalls:*write*)
     [2] gpt-5 21.7s, 3022+1405 tokens → submit_plan(builtin offcpu)
     [3] waiting for gpt-5… 6s
   ```
 
-  ufg 这边执行工具的时间都在 0.1 秒左右，慢在模型。想快一些，用 `--llm-effort low`（或 `minimal`）减少推理，回复更快、token 更少，代价是方案可能不如默认周到；也可以换一个非推理模型。
+  ufg's own tools take about 0.1s each; the model is the slow part. For more speed use `--llm-effort low` (or `minimal`) to reduce reasoning: faster replies and fewer tokens, possibly at the cost of a less careful plan. A non-reasoning model is another option.
 
-### 隐私
+### Privacy
 
-- 发出去之前，主机名换成 `<host>`，`/home/<用户>/`、`/Users/<用户>/` 换成 `$USER`；模型的输出（方案、解读）中再换回真实值。进程的命令行参数从不发送。
-- `--show-prompt` 打印实际发送的每条消息；`ufg explain --dry-run` 只打印、不联网。
-- 解读发送的是几 KB 的摘要（热点函数、最热的栈、数据质量提示），不是原始数据。
-- 数据不能出内网时，用本地或自建的模型服务。
+- Before anything is sent, the host name becomes `<host>` and `/home/<user>/` and `/Users/<user>/` become `$USER`; the real values are restored in the model's output (plans, explanations). Process command lines are never sent.
+- `--show-prompt` prints every message actually sent; `ufg explain --dry-run` only prints and does not connect.
+- Explaining sends a summary of a few KB (hot functions, hottest stacks, data quality notes), not the raw data.
+- When data must not leave your network, use a local or self-hosted model server.
 
-### 实测情况
+### Tested so far
 
-| | 结果 |
+| | Result |
 |---|---|
-| 规划（OpenAI） | 假的 OpenAI 服务上端到端走通「没有配方 → 模型三轮调用 → 校验 → 保存 → 采集」；真实 OpenAI 一次：3 次调用，约 8.4k token |
-| 解读（gpt-5） | 3 次：数字与数据一致，区分数据与推测，建议的配方都存在；提示词补上 `record` 的参数后，建议的命令都是合法参数 |
-| 本地模型 | 用模拟的兼容服务做过单元测试，尚未接真实的本地模型 |
-| Claude（Anthropic 兼容接口） | 尚未实测 |
+| Planning (OpenAI) | End to end on a fake OpenAI server: "no recipe → three model calls → checks → save → record"; once against real OpenAI: 3 calls, about 8.4k tokens |
+| Explaining (gpt-5) | 3 runs: numbers matched the data, data was kept apart from guesses, every suggested recipe existed; after adding `record`'s flags to the prompt, every suggested command used valid flags |
+| Local models | Unit tests against a simulated compatible server; no real local model yet |
+| Claude (Anthropic compatibility endpoint) | Not tested yet |
 
-## 用大模型规划
+## Planning with a model
 
-配方库匹配不上时，`ufg plan --llm cloud` 把描述交给大模型，由它决定怎么采集。默认关闭（`--llm off`），只有显式打开才会调用模型。模型服务的配置见[连接哪个模型服务](#连接哪个模型服务)。
+When no recipe matches, `ufg plan --llm cloud` hands the description to a model, which decides how to record. It is off by default (`--llm off`) and only calls a model when turned on explicitly. For the model service, see [Which model service](#which-model-service).
 
-模型交出的方案是下面三种之一，它被要求选能回答问题的最简单的一种：
+The model's plan is one of three kinds, and it is asked to choose the simplest that answers the question:
 
-| 形式 | 例子 | 保存成 | 复现 |
+| Kind | Example | Saved as | Rerun |
 |---|---|---|---|
-| 内置火焰图 + 参数 | `offcpu --state D --min-block 1ms`、`oncpu -F 199` | `plan-<时间>.sh` | `sh plan-….sh -p 1234 -d 30s -o out.svg` |
-| 配方 + 参数 | `--recipe block-io-latency --set min=5ms` | `plan-<时间>.sh` | 同上 |
-| 自定义探针（ProbeSpec） | 挂哪些 kprobe / tracepoint / uprobe……、取什么值 | `plan-<时间>.yaml` | `ufg record -f plan-….yaml -p 1234 …` |
+| A builtin flame graph + flags | `offcpu --state D --min-block 1ms`, `oncpu -F 199` | `plan-<time>.sh` | `sh plan-….sh -p 1234 -d 30s -o out.svg` |
+| A recipe + params | `--recipe block-io-latency --set min=5ms` | `plan-<time>.sh` | as above |
+| Custom probes (ProbeSpec) | which kprobes / tracepoints / uprobes... and what value | `plan-<time>.yaml` | `ufg record -f plan-….yaml -p 1234 …` |
 
-内置火焰图的参数只能是与类型相关的那些（`-F`、`--state`、`--min-block`、`--max-block`、`--fault`、`--period`、`--kernel-only` 等）；进程、时长、输出由你的命令行给出（`--pid`、描述之后的 `-d`、`-o`），不在方案里。
+A builtin graph's flags can only be the type-specific ones (`-F`, `--state`, `--min-block`, `--max-block`, `--fault`, `--period`, `--kernel-only` and so on); the process, duration and output come from your command line (`--pid`, and `-d`, `-o` after the description), not the plan.
 
-### 准备
+### Setup
 
 ```bash
 # OpenAI
 export OPENAI_API_KEY=sk-...
-export UFG_LLM_MODEL=gpt-5           # 可选
+export UFG_LLM_MODEL=gpt-5           # optional
 
-# 或者本地 / 自建的模型服务（这里以 Ollama 为例）：数据不出内网，也不按 token 计费
+# or a local / self-hosted model server (Ollama here): data stays on your network, no per-token billing
 ollama pull qwen3:8b && ollama serve
 export OPENAI_BASE_URL=http://127.0.0.1:11434/v1
-unset OPENAI_API_KEY                 # 本地服务不需要；设着的话会发给这个服务
+unset OPENAI_API_KEY                 # not needed locally; if set, it is sent to that server
 ```
 
-### 只生成方案
+### Planning only
 
 ```bash
-ufg plan --llm cloud --pid 1234 "交易接口偶尔要等很久才返回"
+ufg plan --llm cloud --pid 1234 "the order API sometimes takes a long time to return"
 ```
 
-流程：
+How it works:
 
-1. 先按关键词匹配配方库；命中就用配方，不调用模型。
-2. 没命中时交给模型。模型用只读工具查询本机的真实环境，不凭记忆猜符号：配方库、内核函数、tracepoint 列表与格式、BTF 中的函数签名、程序符号、USDT 探针、`--pid` 进程加载的库。
-3. 模型提交方案（内置火焰图、配方或 ProbeSpec）。内置火焰图检查类型和参数；配方检查名字、参数和内核版本，展开后的探针再按本机环境检查；ProbeSpec 与手写的一样要通过校验和运行环境检查。不通过时把错误回传给模型重写，最多 3 次。
-4. 通过后保存（见上表），并在终端打印理由、方案、警告、调用次数和 token 用量，然后问要不要现在采集（见[配方](#配方)一节；脚本、管道里不问）。
+1. Keyword matching against the recipes comes first; a match uses the recipe without calling the model.
+2. Otherwise the model takes over. It looks up the real environment of this machine with read-only tools instead of guessing symbols from memory: the recipes, kernel functions, tracepoint lists and formats, function signatures from BTF, program symbols, USDT probes, and the libraries the `--pid` process loaded.
+3. The model submits a plan (a builtin graph, a recipe or a ProbeSpec). Builtin graphs get their type and flags checked; recipes their name, params and kernel version, with the expanded probes checked against this machine; a ProbeSpec goes through the same validation and environment checks as a hand-written one. Failures go back to the model to rewrite, up to 3 times.
+4. Once it passes it is saved (see the table above), and the rationale, plan, warnings, calls and tokens are printed; then it asks whether to record now (see [Recipes](#recipes); not in scripts or pipes).
 
-`--pid` 可以不写；写了，模型能看到这个进程加载了哪些库，`--run` 时也只采集这个进程。
+`--pid` is optional; with it the model sees which libraries the process loaded, and `--run` records only that process.
 
-### 规划后直接采集
+### Planning and recording
 
 ```bash
-sudo -E ufg plan --llm cloud --pid 1234 --run "进程频繁打开文件，是哪段代码在打开" -d 30s -o open.svg
+sudo -E ufg plan --llm cloud --pid 1234 --run "the process keeps opening files; which code opens them" -d 30s -o open.svg
 ```
 
-- 挂载前会展示方案并询问 `[y/N]`；`--yes` 跳过询问。
-- **plan 自己的参数写在描述前面**，描述之后的参数（`-d`、`-o`、`-F` 等）原样交给 `record`。描述之后出现 plan 的参数会报错。
-- 用 `sudo -E` 保留环境变量，否则 root 下看不到 `OPENAI_API_KEY`、`UFG_LLM_MODEL` 等。
+- The plan is shown with a `[y/N]` prompt before anything is attached; `--yes` skips the prompt.
+- **plan's own flags go before the description**; flags after it (`-d`, `-o`, `-F`, ...) go to `record` as is. plan's flags after the description are an error.
+- Use `sudo -E` to keep the environment, or root will not see `OPENAI_API_KEY`, `UFG_LLM_MODEL` and the rest.
 
-### 交互式规划（`-i`）
+### Interactive planning (`-i`)
 
-想先确认探针的类型和名字、再决定要不要用时，加 `-i`：
+To review the probe types and names before deciding, add `-i`:
 
 ```bash
-ufg plan --llm cloud -i --pid 1234 "打开文件很慢，想知道是哪段代码在打开、慢在哪"
+ufg plan --llm cloud -i --pid 1234 "opening files is slow; which code opens them and what is slow"
 ```
 
-- 描述命中配方时，配方就是第一版方案，直接显示，不调用模型（也不花 token）；按 `y` 就用它，输入修改意见时才交给模型，模型知道起点是哪个配方。没有配置模型服务时也能确认配方，只是不能提修改意见。
-- 描述有歧义时（哪个进程、哪种操作、哪种延迟），模型会先问你，并给出选项；输入序号或直接回答。最多问两个问题，能用工具查到的不会问。
-- 内置火焰图显示类型、说明和对应的命令；配方显示名字、说明、参数（没设的标出默认值）、展开后的探针和命令；自定义探针列成表，每个探针一行：名字、类型（kprobe / tracepoint / uprobe……）、入口、出口、配对键，下面是取值方式和过滤条件。都附上模型的理由：
+- When the description matches a recipe, that recipe is the first plan, shown without calling the model (and without tokens); `y` takes it, and only typing changes hands it to the model, which knows which recipe it started from. Without a model service you can still confirm the recipe, but not ask for changes.
+- When the description is ambiguous (which process, which operation, which latency), the model asks first, with options; type a number or answer directly. It asks at most two questions, and nothing its tools can look up.
+- A builtin graph shows its type, description and command; a recipe its name, description, params (defaults marked), expanded probes and command; custom probes are a table with one probe per row: name, type (kprobe / tracepoint / uprobe...), entry, exit and match keys, followed by the value and filters. The model's rationale comes with each:
 
   ```
     #  NAME     TYPE        ENTRY                              EXIT                              MATCH
     1  syscall  tracepoint  tracepoint:raw_syscalls:sys_enter  tracepoint:raw_syscalls:sys_exit  -
     value: latency, unit ns, stack user+kernel
-  [y] 采用  [e] 编辑 YAML  [q] 放弃  或直接输入修改意见
+  [y] accept  [e] edit the YAML  [q] quit  or type the changes you want
   ```
 
-- 直接输入修改意见，例如「只看 openat，不要所有系统调用」「第 2 个探针换成 uprobe libc:fsync」「只看大于 10ms 的」：意见接在同一段对话后面发给模型，它改好后重新提交、重新校验，再回到这个表。
-- 修改意见也可以换形式，例如「用内置的 offcpu，只看 D 状态」「改用 fsync-latency 配方，只看大于 10ms 的」。
-- `e` 用 `$VISUAL` / `$EDITOR`（默认 vi）打开 YAML（配方打开的是展开后的 spec，改完就成了自定义探针；内置火焰图没有 YAML，用修改意见调整参数），保存后在本地校验，不调用模型；不合格时保留原方案并显示错误。之后再提修改意见，模型会在你改过的版本上改。
-- `y` 采用并保存（`plan-<时间>.yaml` 或 `.sh`），然后问要不要现在采集；带 `--run` 时直接开始采集（不再问 `[y/N]`）。`q` 放弃。中途按 Ctrl-C 会保存最后一份通过校验的方案。
-- 每轮修改都把整段对话重新发给模型，token 随轮数增加；表头显示累计的调用次数和 token。
-- `-i` 需要在终端里运行（标准输入是终端），只在模型规划时生效：描述命中配方时直接用配方，不调用模型。
+- Type changes directly, such as "only openat, not every syscall", "make probe 2 a uprobe on libc:fsync" or "only those over 10ms": they go to the model in the same conversation, and it resubmits, the plan is checked again, and you are back at the table.
+- Changes can switch kinds too, such as "use the builtin offcpu, state D only" or "use the fsync-latency recipe, only over 10ms".
+- `e` opens the YAML in `$VISUAL` / `$EDITOR` (vi by default). For a recipe it opens the expanded spec, which becomes custom probes once edited; a builtin graph has no YAML, so adjust its flags by typing changes. The saved file is checked locally without the model; if it fails, the previous plan stays and the errors are shown. Changes you type afterwards build on your edited version.
+- `y` accepts and saves (`plan-<time>.yaml` or `.sh`), then asks whether to record now; with `--run` it starts recording (without another `[y/N]`). `q` quits. Ctrl-C saves the last plan that passed the checks.
+- Every round of changes sends the whole conversation again, so tokens grow with rounds; the header shows the calls and tokens so far.
+- `-i` needs a terminal (stdin is a terminal) and only applies to model planning: a description that matches a recipe uses the recipe without the model.
 
-### 复用方案
+### Reusing plans
 
-方案文件开头的注释记下了描述、来源模型和理由。之后直接运行，不再调用模型；也可以修改后提交到仓库：
+The comments at the top of a plan file record the description, the model and the rationale. Run it later without the model, or edit it and commit it to a repository:
 
 ```bash
-sudo ufg record -f plan-20261207-150405.yaml -p 1234 -d 30s -o out.svg   # 自定义探针：正文就是 ProbeSpec
-sudo sh plan-20261207-150405.sh -p 1234 -d 30s -o out.svg                # 内置火焰图 / 配方：一行 exec ufg record …，追加的参数交给 record
-sudo UFG=/opt/bin/ufg sh plan-20261207-150405.sh -p 1234                  # ufg 不在 PATH 上时
+sudo ufg record -f plan-20261207-150405.yaml -p 1234 -d 30s -o out.svg   # custom probes: the body is the ProbeSpec
+sudo sh plan-20261207-150405.sh -p 1234 -d 30s -o out.svg                # builtin graph / recipe: one exec ufg record … line; extra flags go to record
+sudo UFG=/opt/bin/ufg sh plan-20261207-150405.sh -p 1234                  # when ufg is not on PATH
 ```
 
-### 参数
+### Flags
 
-| 参数 | 作用 |
+| Flag | Effect |
 |---|---|
-| `--llm off\|cloud` | `off`（默认）只用配方；`cloud` 没命中配方时调用模型（OpenAI，或 `OPENAI_BASE_URL` 指向的服务） |
-| `--llm-model NAME` | 指定模型，默认 `$UFG_LLM_MODEL`；再没有时 OpenAI 用 `gpt-5`，自建服务用它唯一的模型 |
-| `--llm-effort E` | 推理强度 `minimal` / `low` / `medium` / `high`，默认 `$UFG_LLM_EFFORT`，再没有时用服务的默认值；越低越快、越省 token |
-| `--pid N` | 问题所在的进程 |
-| `--run` | 规划后直接采集（不带时在终端上会问要不要现在采集） |
-| `--yes` | 与 `--run` 一起用，不询问直接挂载 |
-| `-i` | 交互式：模型可以先提问；方案列成表供确认，可以提修改意见或手工编辑，`y` 采用 |
-| `--show-prompt` | 打印发给模型的每条消息（脱敏后），便于审查 |
-| `-o FILE`（写在描述前） | 方案文件的保存位置，默认 `plan-<时间>.yaml` |
+| `--llm off\|cloud` | `off` (default) uses recipes only; `cloud` calls the model when no recipe matches (OpenAI, or the server at `OPENAI_BASE_URL`) |
+| `--llm-model NAME` | the model; `$UFG_LLM_MODEL` by default, else `gpt-5` on OpenAI, or the only model of a self-hosted server |
+| `--llm-effort E` | reasoning effort `minimal` / `low` / `medium` / `high`; `$UFG_LLM_EFFORT` by default, else the server's default; lower is faster and uses fewer tokens |
+| `--pid N` | the process with the problem |
+| `--run` | record right after planning (without it, a terminal asks whether to record now) |
+| `--yes` | with `--run`, attach without asking |
+| `-i` | interactive: the model may ask first; the plan is shown as a table to confirm, change by typing, or edit by hand; `y` accepts |
+| `--show-prompt` | print every message sent to the model (redacted), for review |
+| `-o FILE` (before the description) | where to save the plan file, `plan-<time>.yaml` by default |
 
-### 边界与隐私
+### Boundaries and privacy
 
-- 模型只能输出 ProbeSpec，不能生成或加载 BPF 代码；能挂什么由 ufg 自己的校验决定。
-- 脱敏见[隐私](#隐私)；用 `--show-prompt` 可以看到实际发送的全部内容。
-- 每次规划通常调用模型几次，消耗几千到一万多 token（实测一次：3 次调用，约 8.4k token）。
-- 模型调用 25 次仍未提交方案、或 3 次提交都不合格时，命令失败并说明原因，不会挂载任何探针。
+- The model can only submit plans; it cannot write or load BPF code, and ufg's own checks decide what can be attached.
+- For redaction see [Privacy](#privacy); `--show-prompt` shows everything actually sent.
+- One planning run usually takes a few model calls and a few thousand to over ten thousand tokens (one measured run: 3 calls, about 8.4k tokens).
+- When the model has not submitted a plan after 25 calls, or 3 submissions fail the checks, the command fails with the reason and attaches nothing.
 
-## 让大模型解读火焰图
+## Explaining a flame graph with a model
 
-`ufg explain` 把一张火焰图交给大模型，让它说明时间 / 事件花在哪、可能的原因和下一步怎么查。模型服务的配置见[连接哪个模型服务](#连接哪个模型服务)（本地模型也可以）；不需要 root，也不需要 Linux：
+`ufg explain` hands a flame graph to a model to explain where the time / events go, the likely causes, and what to check next. For the model service see [Which model service](#which-model-service) (local models work too); it needs neither root nor Linux:
 
 ```bash
 sudo ufg record oncpu -p 1234 -d 30s -o cpu.folded
 ufg explain --type oncpu --freq 99 cpu.folded
-ufg explain --type offcpu -q "为什么请求会卡几百毫秒" off.folded   # 带着问题问
-ufg explain cpu.svg                                              # 也可以直接给 ufg 生成的 SVG
-ufg explain --dry-run --type oncpu cpu.folded                    # 只打印要发送的内容，不联网
+ufg explain --type offcpu -q "why do requests stall for hundreds of ms" off.folded   # with a question
+ufg explain cpu.svg                                              # or an SVG made by ufg
+ufg explain --dry-run --type oncpu cpu.folded                    # only print what would be sent; no network
 ```
 
-- 输入可以是 folded，也可以是 ufg 生成的 SVG（按内容识别）。SVG 里每个方块都记着名字、起始位置、数值和深度，ufg 据此还原出调用树；类型、单位、采样频率也记在 SVG 里，所以不用再给 `--type`、`--freq`。渲染时太窄（不到 0.1 像素）的方块被裁掉了，它们的权重算在父帧上，对解读影响很小。较早版本生成的 SVG 也能读：类型和频率从标题、副标题认出，但分不出内核帧和 JIT 帧。差分火焰图的 SVG 不能读（宽度只是其中一份的形状，变化在颜色里），请解读两份 folded。
+- Input may be folded or an SVG made by ufg (detected by content). Every box in the SVG records its name, start, value and depth, from which ufg rebuilds the call tree; the type, unit and sampling frequency are in the SVG too, so `--type` and `--freq` are not needed. Boxes too narrow to draw (under 0.1 pixels) were dropped at render time, and their weight counts toward the parent, which matters little for the explanation. SVGs from older versions can be read too: the type and frequency come from the title and subtitle, but kernel and JIT frames cannot be told apart. Differential flame graph SVGs cannot be read (the widths are the shape of one side, the change is in the colors); explain the two folded files instead.
 
-- 发给模型的是一段**摘要**，不是原始数据：按进程拆分的占比、叶子的类型（用户 / 内核 / JIT）、self 与 total 最高的各 20 个函数、最热的 12 条栈（占比不到 0.5% 的不列，太深的栈省略中间的帧），以及栈是否完整等数据质量提示。大小通常几 KB，一次调用；内置配方的名字也在里面，便于模型建议下一步用哪个配方。
-- 脱敏见[隐私](#隐私)。`--dry-run` 或 `--show-prompt` 可以看到发送的全部内容。
-- `--type` 告诉模型数值的含义（CPU 样本、阻塞时长、缺页次数……），`--freq` 让它能换算出 CPU 时间；自定义探针的图用 `--unit` 说明单位。`--lang` 指定回答的语言，默认中文。`--llm-effort` 与 `plan` 相同。
-- 模型只看到摘要，回答里的判断要对照火焰图核实；它被要求区分「数据显示的」和「推测的」，并给出验证的办法。
+- The model gets a **summary**, not the raw data: shares by process, the kinds of leaves (user / kernel / JIT), the top 20 functions by self and by total, the 12 hottest stacks (none under 0.5%; very deep stacks elide middle frames), and data quality notes such as whether stacks are complete. It is usually a few KB in a single call; the builtin recipe names are included too, so the model can suggest which recipe to use next.
+- For redaction see [Privacy](#privacy). `--dry-run` or `--show-prompt` shows everything sent.
+- `--type` tells the model what the values mean (CPU samples, blocked time, page faults, ...), and `--freq` lets it work out CPU time; for custom-probe graphs, give the unit with `--unit`. `--lang` sets the language of the answer, English by default. `--llm-effort` works as for `plan`.
+- The model only sees the summary, so check its claims against the graph; it is asked to keep what the data shows apart from guesses, and to say how to verify them.
 
-## 自定义探针
+## Custom probes
 
-内置的五种图之外，可以把任意事件关联到栈。临时排查用一行式：
+Beyond the five builtin graphs, any event can be tied to stacks. For quick investigations, the one-line form:
 
 ```bash
-sudo ufg record 'uprobe:libc:malloc' --value arg1 --unit bytes -p 1234 -o malloc.svg   # 谁在申请内存，按字节数
-sudo ufg record kprobe:vfs_read --value latency --min 1ms -o read.svg                    # 哪条路径的 read 慢
-sudo ufg record tracepoint:tcp:tcp_retransmit_skb -o retrans.svg                         # 谁在触发 TCP 重传
-sudo ufg record tracepoint:syscalls:sys_enter_write --value field:count -p 1234 -o w.svg # 按写入字节数
-sudo ufg record perf:sw:context-switches -p 1234 -o cs.svg                               # 谁在频繁切换上下文
+sudo ufg record 'uprobe:libc:malloc' --value arg1 --unit bytes -p 1234 -o malloc.svg   # who allocates memory, by bytes
+sudo ufg record kprobe:vfs_read --value latency --min 1ms -o read.svg                    # which paths have slow reads
+sudo ufg record tracepoint:tcp:tcp_retransmit_skb -o retrans.svg                         # who triggers TCP retransmits
+sudo ufg record tracepoint:syscalls:sys_enter_write --value field:count -p 1234 -o w.svg # by bytes written
+sudo ufg record perf:sw:context-switches -p 1234 -o cs.svg                               # who switches context a lot
 ```
 
-| `--value` | 含义 | 探针 |
+| `--value` | Meaning | Probes |
 |---|---|---|
-| `count`（默认） | 事件次数 | 全部 |
-| `latency` | 入口到返回的耗时，栈在入口抓取；kprobe/uprobe 省略 `--exit` 时自动配对返回探针 | 入口 + 出口 |
-| `argN` | 第 N 个参数（1–6） | kprobe / uprobe |
-| `retval` | 返回值（负值不计入） | kretprobe / uretprobe |
-| `field:NAME` | tracepoint 字段 | tracepoint |
+| `count` (default) | number of events | all |
+| `latency` | time from entry to return, stack taken at entry; kprobes/uprobes without `--exit` get the matching return probe | entry + exit |
+| `argN` | argument N (1-6) | kprobe / uprobe |
+| `retval` | the return value (negative values are not counted) | kretprobe / uretprobe |
+| `field:NAME` | a tracepoint field | tracepoint |
 
-支持的探针点：
+Supported probe points:
 
-| 写法 | 例子 | 位置 |
+| Form | Example | Where |
 |---|---|---|
-| `kprobe:FUNC` | `kprobe:vfs_fsync_range` | 内核函数入口 |
-| `kretprobe:FUNC` | `kretprobe:vfs_write` | 内核函数返回 |
-| `uprobe:PATH:SYM` | `uprobe:libc:malloc` | 用户态函数入口 |
-| `uretprobe:PATH:SYM` | `uretprobe:pid:1234:handle_request` | 用户态函数返回 |
-| `tracepoint:CAT:NAME` | `tracepoint:block:block_rq_issue` | 内核静态跟踪点，跨内核版本时最稳定 |
-| `usdt:PATH:PROVIDER:NAME` | `usdt:/usr/sbin/mysqld:mysql:query__start` | 用户态静态探针（`<sys/sdt.h>`、DTrace 风格），只支持 count / latency |
-| `perf:sw:EVENT` / `perf:hw:EVENT` | `perf:sw:page-faults`、`perf:hw:cache-misses` | perf 软件 / 硬件事件，只支持 count；按周期（`--every N`）或频率（`-F HZ`）采样 |
+| `kprobe:FUNC` | `kprobe:vfs_fsync_range` | kernel function entry |
+| `kretprobe:FUNC` | `kretprobe:vfs_write` | kernel function return |
+| `uprobe:PATH:SYM` | `uprobe:libc:malloc` | user function entry |
+| `uretprobe:PATH:SYM` | `uretprobe:pid:1234:handle_request` | user function return |
+| `tracepoint:CAT:NAME` | `tracepoint:block:block_rq_issue` | kernel static tracepoints, the most stable across kernel versions |
+| `usdt:PATH:PROVIDER:NAME` | `usdt:/usr/sbin/mysqld:mysql:query__start` | user static probes (`<sys/sdt.h>`, DTrace style); count / latency only |
+| `perf:sw:EVENT` / `perf:hw:EVENT` | `perf:sw:page-faults`, `perf:hw:cache-misses` | perf software / hardware events; count only, sampled by period (`--every N`) or frequency (`-F HZ`) |
 
-uprobe 和 usdt 的 PATH 可以是绝对路径、库名（如 `libc`，配合 `-p` 时在该进程的映射中找）或 `pid:N`（该进程的主程序）。latency 的入口和出口按线程配对：kprobe 入口可配 kretprobe / kprobe / tracepoint，uprobe 和 usdt 入口可配 uretprobe / uprobe / usdt，tracepoint 入口可配 tracepoint / kprobe / kretprobe；usdt 入口必须写 `--exit`（例如 `query__done`）。带信号量的 USDT 探针（程序只在被跟踪时才执行它）由内核在挂载期间自动打开。
+The PATH of uprobes and usdt probes may be an absolute path, a library name (such as `libc`, looked up in the process's mappings with `-p`), or `pid:N` (that process's main program). Latency entries and exits pair by thread: a kprobe entry can pair with a kretprobe / kprobe / tracepoint, a uprobe or usdt entry with a uretprobe / uprobe / usdt, a tracepoint entry with a tracepoint / kprobe / kretprobe; usdt entries need `--exit` (such as `query__done`). USDT probes with semaphores (which the program only runs while traced) are switched on by the kernel while attached.
 
-入口和出口不在同一线程上时（如块设备请求：在进程里下发，在中断里完成），在 spec 里用 `match` 按值配对：一到两个 tracepoint 字段名或 `argN`，入口和出口各自读出，值相等的配成一对，例如 `match: [dev, sector]`。
+When the entry and exit are not on the same thread (block requests: issued in a process, completed in an interrupt), pair them by value with `match` in the spec: one or two tracepoint field names or `argN`, read at entry and exit each, with equal values forming a pair, e.g. `match: [dev, sector]`.
 
-perf 硬件事件（`perf:hw:*`）需要 CPU 的性能计数器，虚拟机和容器里通常没有。尚不支持：USDT 的参数（arg 模式）、按字段等值过滤（如只看 `op == FUTEX_WAIT`）。各组合的验证情况见 [DESIGN.md §9.2](DESIGN.md)。
+Perf hardware events (`perf:hw:*`) need CPU performance counters, usually missing in VMs and containers. Not supported yet: USDT arguments (arg mode), and filtering by field value (such as only `op == FUTEX_WAIT`). For which combinations have been verified, see [DESIGN.md §9.2](DESIGN.md).
 
-多个探针、复用的配置写成 YAML，每个探针在图中有自己的根 `[probe:<名字>]`：
+Several probes, or configurations to reuse, go in YAML; each probe gets its own root `[probe:<name>]` in the graph:
 
 ```yaml
 apiVersion: ufg/v1
@@ -460,18 +460,18 @@ probes:
   - name: fsync
     entry: kprobe:vfs_fsync_range
     exit:  kretprobe:vfs_fsync_range
-    # match: [dev, sector]    # 可选：入口与出口按值配对，默认按线程
+    # match: [dev, sector]    # optional: pair entry and exit by value; by thread by default
 value: { mode: latency }      # count | latency | arg | retval | field
 stack: user+kernel            # user | kernel | user+kernel
 filter: { pid: 0, comm: "", min: 1ms }
-sampling: { every: 1 }        # count 模式下每 N 次记录一次（perf 探针：采样周期；或 freq: 99 按频率）
+sampling: { every: 1 }        # count mode: record one event in N (perf probes: the period; or freq: 99)
 ```
 
 ```bash
 sudo ufg record -f fsync.yaml -d 30s -o fsync.svg
 ```
 
-采集前，ufg 会先检查探针点是否存在、能否挂载（拼错时给出相近的名字），再用 1 秒测出事件频率、估算开销，过高时建议 `--every N`（`--precheck 0` 跳过）。查找可用的探针点：
+Before recording, ufg checks that the probe points exist and can be attached (suggesting similar names for typos), then measures event rates for 1 second to estimate the overhead, suggesting `--every N` when it is too high (`--precheck 0` skips this). Finding probe points:
 
 ```bash
 ufg probe ls kernel 'vfs_fsync*'            # kprobe:vfs_fsync, kprobe:vfs_fsync_range
@@ -479,152 +479,152 @@ ufg probe ls tracepoint 'block:*'
 ufg probe ls perf                           # perf:sw:page-faults, perf:hw:cache-misses …
 ufg probe ls user libc 'mallo*'             # uprobe:/lib/aarch64-linux-gnu/libc.so.6:malloc …
 ufg probe ls usdt /usr/sbin/mysqld 'mysql:query*'   # usdt:/usr/sbin/mysqld:mysql:query__start …
-ufg render --unit ns -o fsync.svg fsync.folded   # 重新渲染时用 --unit 指定单位
+ufg render --unit ns -o fsync.svg fsync.folded   # give the unit with --unit when rendering again
 ```
 
-完整格式见 [DESIGN.md §9](DESIGN.md)。
+The full format is in [DESIGN.md §9](DESIGN.md).
 
-## 怎么读图
+## Reading the graphs
 
-- 每个方块是一个函数，宽度代表权重（时间或次数），自下而上是调用方向；顶端是叶子。
-- 栈根部是进程名，多线程程序其上是线程名。
-- 颜色区分帧的来源：用户态、内核（`_[k]`）、JIT（`_[j]`）；off-wake 图中唤醒者一侧（`_[w]`）用另一色系，与阻塞侧以灰色 `--` 分隔。
-- on-cpu 图的悬停提示形如 `path_a_leaf (331 samples ≈ 3.34s CPU, 67.41%)`；CPU 时间由样本数 ÷ 采样频率估算，多核上可以超过墙钟时间。
+- Each box is a function, its width the weight (time or count); calls go upward, and the top is the leaf.
+- The root of a stack is the process name, with the thread name above it for multi-threaded programs.
+- Colors tell where frames come from: user space, kernel (`_[k]`), JIT (`_[j]`); in the off-wake graph the waker side (`_[w]`) uses another palette, separated from the blocked side by a gray `--`.
+- On-CPU tooltips look like `path_a_leaf (331 samples ≈ 3.34s CPU, 67.41%)`; CPU time is estimated as samples ÷ frequency, and can exceed wall-clock time on several cores.
 
-各种图的样子和容易误解之处，见 [DESIGN.md §4.7](DESIGN.md)。
+What each graph looks like and how it is easily misread: [DESIGN.md §4.7](DESIGN.md).
 
-## 差分火焰图
+## Differential flame graphs
 
-比较两次采集（例如发布前后、调参前后），看哪些路径变多、哪些变少：
+Compare two recordings (before and after a release, a tuning change, ...) to see which paths grew and which shrank:
 
 ```bash
 sudo ufg record oncpu -p 1234 -d 30s -o before.folded
-# ……升级、改配置……
+# ...upgrade, change the configuration...
 sudo ufg record oncpu -p 1234 -d 30s -o after.folded
-ufg diff before.folded after.folded -o diff.svg              # 红色：after 中更多；蓝色：更少；白色：没变
-ufg diff --shape before before.folded after.folded -o gone.svg  # 按 before 的形状画，看消失的路径
+ufg diff before.folded after.folded -o diff.svg              # red: more in after; blue: less; white: unchanged
+ufg diff --shape before before.folded after.folded -o gone.svg  # drawn in before's shape, to see paths that went away
 ```
 
-- 形状（帧宽）默认取 after，after 中新出现的路径可见；`--shape before` 取 before，消失的路径可见。
-- 颜色按帧的总量（含子孙）之差，深浅以变化最大的帧为满格。悬停提示形如 `path_b_leaf (before 132 samples, after 221 samples, +67.4%)`，只在一边出现的帧标为 `new` / `gone`。
-- 默认先把 before 按总量缩放到与 after 相同（`--normalize`），两次采集时长或负载不同时比较的是占比；要比较绝对值用 `--normalize=false`。
-- 两份文件的单位必须相同（都是样本数、都是耗时……）；`--type` 指定类型后标题与单位随之设置。离线运行，不需要 Linux。
+- The shape (frame widths) is after's by default, so paths new in after are visible; `--shape before` uses before's, so paths that went away are visible.
+- Colors follow the difference of each frame's total (including descendants), with the largest change at full intensity. Tooltips look like `path_b_leaf (before 132 samples, after 221 samples, +67.4%)`; frames on one side only are marked `new` / `gone`.
+- By default before is scaled to after's total first (`--normalize`), so recordings of different lengths or loads compare shares; to compare absolute values, use `--normalize=false`.
+- Both files must have the same unit (both samples, both time, ...); `--type` sets the title and unit. It runs offline and does not need Linux.
 
-## 让栈更完整
+## More complete stacks
 
-eBPF 沿帧指针回溯用户栈，栈的质量取决于被观测的程序：
+eBPF walks user stacks by frame pointer, so stack quality depends on the program observed:
 
-| 情况 | 做法 |
+| Situation | What to do |
 |---|---|
-| C / C++ / Rust 程序栈很浅 | 加 `--unwind dwarf`（见下）；或用 `-fno-omit-frame-pointer` 重新编译（Ubuntu 24.04、Fedora 38 起发行版默认开启）。Go 默认保留帧指针 |
-| 系统库显示为 `[libc.so.6]` | 安装调试符号包，例如 `apt install libc6-dbg`；ufg 按 build-id / `.gnu_debuglink` 自动查找 |
-| Java | 启动参数加 `-XX:+PreserveFramePointer`；JDK 17+ 用 `jcmd <pid> Compiler.perfmap` 导出 `/tmp/perf-<pid>.map`，ufg 会读取 JIT 方法名 |
+| C / C++ / Rust stacks are shallow | add `--unwind dwarf` (below), or rebuild with `-fno-omit-frame-pointer` (the distribution default since Ubuntu 24.04 and Fedora 38). Go keeps frame pointers by default |
+| System libraries show as `[libc.so.6]` | install debug symbols, e.g. `apt install libc6-dbg`; ufg finds them by build-id / `.gnu_debuglink` |
+| Java | start with `-XX:+PreserveFramePointer`; on JDK 17+ `jcmd <pid> Compiler.perfmap` writes `/tmp/perf-<pid>.map`, from which ufg reads JIT method names |
 | Node.js | `--perf-basic-prof` |
-| 提示 `Lost events` | 加大 `--stack-storage` |
+| `Lost events` reported | raise `--stack-storage` |
 
-### 帧指针回溯与 `.eh_frame` 展开
+### Frame pointers and `.eh_frame` unwinding
 
-用户栈有两种回溯方式，用 `--unwind` 选择：
+There are two ways to walk user stacks, chosen with `--unwind`:
 
-| | 帧指针（`--unwind fp`，默认） | `.eh_frame` 展开（`--unwind dwarf`） |
+| | Frame pointers (`--unwind fp`, default) | `.eh_frame` unwinding (`--unwind dwarf`) |
 |---|---|---|
-| 原理 | 每个函数开头把上一层的帧指针和返回地址压栈，形成一条链表，沿链表往上走 | 编译器为每段代码记下「此处的栈怎样还原」（如「调用前的栈顶 = 当前 SP+16，返回地址在其下 8 字节」），按规则逐层计算 |
-| 前提 | 程序和它用到的库都要用 `-fno-omit-frame-pointer` 编译 | 几乎所有 ELF 都带 `.eh_frame`（C++ 异常处理需要），不必重新编译 |
-| 断在哪里 | 链上任何一个没有帧指针的函数都会让回溯丢层或停止 | 没有规则的代码（JIT、手写汇编）按帧指针走一步 |
-| 开销 | 内核自带，几乎为零 | 启动时解析目标进程的库、生成规则表（ufg 多约 25MB 内存，内核多约 20MB）；每帧多两次二分查找，单次 BPF 运行时间与帧指针相当 |
-| 范围 | 全系统 | 只限 `-p` / `-t` 指定的进程；Linux 5.17+（`bpf_loop`） |
+| How | each function pushes the previous frame pointer and the return address on entry, forming a linked list to walk up | the compiler records how to restore the stack at each point in the code (such as "the stack pointer before the call = SP+16, the return address 8 bytes below it"), and the rules are applied frame by frame |
+| Needs | the program and its libraries built with `-fno-omit-frame-pointer` | almost every ELF file has `.eh_frame` (C++ exceptions need it), no rebuild |
+| Breaks at | any function on the chain without a frame pointer loses frames or stops the walk | code without rules (JIT, hand-written assembly) takes one frame-pointer step |
+| Cost | built into the kernel, close to zero | at start, parses the target's libraries into rule tables (about 25MB more memory in ufg and 20MB in the kernel); two more binary searches per frame, with BPF run time per event similar to frame pointers |
+| Scope | the whole system | only the `-p` / `-t` process; Linux 5.17+ (`bpf_loop`) |
 
-默认用帧指针：Go 程序、Ubuntu 24.04 / Fedora 38 起的系统库都保留了帧指针，这时 `.eh_frame` 展开得不到更完整的栈，只多了开销。没有帧指针的程序（发行版的旧库、`-O2` 默认编译的 C/C++）用 `--unwind dwarf`：
+Frame pointers are the default: Go programs and system libraries since Ubuntu 24.04 / Fedora 38 keep them, and then `.eh_frame` unwinding gives no better stacks, only more overhead. For programs without frame pointers (older distribution libraries, C/C++ built with plain `-O2`), use `--unwind dwarf`:
 
 ```bash
 sudo ufg record oncpu -p 1234 --unwind dwarf -o cpu.svg
 ```
 
-ufg 读取目标进程映射的每个 ELF 的 `.eh_frame`，生成规则表交给 BPF，在内核里逐帧展开；之后 `dlopen` 的库每秒补一次。目标进程之外的栈（如 offwake 中别的进程的唤醒者）仍按帧指针回溯。结束时打印展开停在哪里（`Unwind (dwarf): end=…`），`end` 是正常到达栈底，`read_ra` 等说明栈内容读不出来。
+ufg reads the `.eh_frame` of every ELF file the target maps, builds rule tables for BPF, and unwinds frame by frame in the kernel; libraries `dlopen`ed later are added every second. Stacks outside the target (such as wakers in other processes in offwake) still use frame pointers. At the end it prints where unwinding stopped (`Unwind (dwarf): end=…`): `end` means it reached the bottom normally, and `read_ra` and the like mean stack contents could not be read.
 
-按帧指针采集时，若多数用户栈不完整，ufg 会在结束时提示改用 `--unwind dwarf`：
+When recording with frame pointers and most user stacks are incomplete, ufg suggests `--unwind dwarf` at the end:
 
 ```
 Hint: 100% of user stacks look incomplete (they stop before _start or a thread start, or skip main);
   the program or its libraries may be built without frame pointers. Try --unwind dwarf.
 ```
 
-判断依据有两条：最外层不是 `_start`、线程入口或 Go 的 goroutine 入口（x86_64 上常见：回溯在半路断掉）；或经过 `__libc_start_main` 后下一层不是 `main`（arm64 上常见：叶子沿 x29 直接跳到 libc 保存的帧记录，最外层仍是 `_start`，中间的 `main` 等却不见了）。最外层无法符号化的栈（去掉符号的程序、JIT）不参与判断。
+There are two signs: the outermost frame is not `_start`, a thread entry or Go's goroutine entry (common on x86_64: the walk broke off halfway); or the frame after `__libc_start_main` is not `main` (common on arm64: the leaf jumps along x29 straight to the frame record libc saved, so the outermost is still `_start` but `main` and the rest are missing). Stacks whose outermost frame cannot be symbolized (stripped programs, JIT) are left out.
 
-已知限制：
-- 不加 `--unwind dwarf` 时，没有帧指针的程序用户栈只有一两层。
-- 活不到 200ms 的短命进程可能无法符号化，显示为 `[unknown]`；长期运行的服务不受影响。
-- 叶子函数没有帧记录时，靠返回地址补回其调用者（arm64 取 LR，amd64 取栈顶，且要求它前面紧挨一条 call 指令）；不满足条件时这一层会缺失。
-- 较新的内核（实测 7.0）上，`syscalls:sys_enter_write` 这类带用户缓冲区的系统调用入口事件，BPF 只能看到一小部分；ufg 检查时会警告，改用 `sys_exit_*`、`raw_syscalls:sys_enter` 或 kprobe。
-- `kprobe:` 依赖内核内部函数，可能因内联而不触发（例如 7.0 上 fsync 不再经过 `vfs_fsync_range` 的入口）；跨内核版本时优先用 tracepoint。
+Known limits:
+- Without `--unwind dwarf`, programs without frame pointers get only one or two user frames.
+- Short-lived processes that live under 200ms may not be symbolized and show as `[unknown]`; long-running services are not affected.
+- When a leaf function has no frame record, its caller is restored from the return address (the LR on arm64, the top of the stack on amd64, which must directly follow a call instruction); otherwise that frame is missing.
+- On newer kernels (seen on 7.0), BPF only sees a small part of syscall entry events with user buffers such as `syscalls:sys_enter_write`; ufg warns about this in its checks; use `sys_exit_*`, `raw_syscalls:sys_enter` or a kprobe instead.
+- `kprobe:` depends on internal kernel functions, which may not fire when inlined (on 7.0 fsync no longer passes the entry of `vfs_fsync_range`, for example); prefer tracepoints across kernel versions.
 
-## 开发
-
-```bash
-make check      # gofmt + vet + 单元测试（任意平台）
-make generate   # 重新编译 BPF 程序：需要支持 BPF 目标的 clang（macOS 用 Homebrew llvm）和 bpf/vmlinux.h
-make vmlinux    # 在 Linux 上用 bpftool 生成 bpf/vmlinux.h
-```
-
-CI（`.github/workflows/check.yml`）在 Linux 与 macOS 上运行 `make check`，并在 Linux（x86_64）上以 root 运行 eBPF 集成测试和 C 演示程序的栈校验；设置 `UFG_REQUIRE_ROOT_TESTS=1` 时，这些测试在非 root 下判失败而不是跳过。
-
-Linux 集成测试与栈正确性验证（需要 root）：
+## Development
 
 ```bash
-make test-linux-bin              # 交叉编译测试二进制到 bin/linux/
-sudo ./collector.test -test.v    # 在 Linux 上运行；symbolize.test 需要同目录下的 testdata/
-
-make build cdemo                 # 在 Linux 上：用本机 clang 编译 C 演示程序（USDT 演示需要 systemtap-sdt-dev）
-sudo bin/cdemo/run.sh bin/ufg 5  # 采集全部演示并逐条核对栈（每项 5 秒）
-
-make cdemo build-linux                                    # 在 macOS 上交叉编译 arm64 版（需要 Homebrew 的 llvm 与 lld，
-make cdemo build-linux CDEMO_ARCH=amd64 GOARCH_LINUX=amd64  # 首次会下载 Ubuntu 22.04 sysroot），拷到 Linux 上运行
+make check      # gofmt + vet + unit tests (any platform)
+make generate   # recompile the BPF programs: needs a clang with the BPF target (Homebrew llvm on macOS) and bpf/vmlinux.h
+make vmlinux    # generate bpf/vmlinux.h with bpftool on Linux
 ```
 
-`test/cdemo/` 的每个演示程序都有固定的调用链和已知的比例（如 2:1），`verify.py` 检查每条栈是否完整、有序、归属正确，并与 perf 交叉核对。
+CI (`.github/workflows/check.yml`) runs `make check` on Linux and macOS, plus the eBPF integration tests and the C demo stack checks as root on Linux (x86_64); with `UFG_REQUIRE_ROOT_TESTS=1` those tests fail instead of skipping when not root.
 
-### 在虚拟机上一键测试
-
-在 macOS 上开发时，用 `make vm-test` 在 Linux 虚拟机上跑完上面全部步骤（按虚拟机的架构交叉编译 arm64 或 amd64）：交叉编译 → 推送 → Go 集成测试（root 与普通用户各一遍）→ C 演示程序栈校验，任一步失败即返回非零。
+Linux integration tests and stack verification (need root):
 
 ```bash
-make vm-test                  # 每项演示采集 5 秒
-make vm-test VM_SECONDS=3     # 更快
-scripts/vm/vm.sh sudo 'uname -r'                      # 在虚拟机上以 root 执行任意命令
-scripts/vm/vm.sh push bin/ufg-linux-arm64 ufg/        # 推送文件
+make test-linux-bin              # cross-compile the test binaries into bin/linux/
+sudo ./collector.test -test.v    # run on Linux; symbolize.test needs testdata/ next to it
+
+make build cdemo                 # on Linux: build the C demos with the local clang (the USDT demo needs systemtap-sdt-dev)
+sudo bin/cdemo/run.sh bin/ufg 5  # record all demos and check every stack (5 seconds each)
+
+make cdemo build-linux                                    # on macOS, cross-compile for arm64 (needs Homebrew's llvm and lld;
+make cdemo build-linux CDEMO_ARCH=amd64 GOARCH_LINUX=amd64  # the first run downloads an Ubuntu 22.04 sysroot), then copy to Linux
 ```
 
-连接信息放在仓库根目录的 `login.ex`（已在 `.gitignore` 中，**不要提交**；也可用 `UFG_VM_LOGIN` 指向别处），格式为：
+Each demo in `test/cdemo/` has fixed call chains with known ratios (such as 2:1), and `verify.py` checks that every stack is complete, in order and attributed correctly, and cross-checks against perf.
+
+### One-step testing on a VM
+
+When developing on macOS, `make vm-test` runs all of the above on a Linux VM (cross-compiling for the VM's architecture, arm64 or amd64): cross-compile → push → Go integration tests (once as root, once as a normal user) → C demo stack checks, returning non-zero if any step fails.
+
+```bash
+make vm-test                  # 5 seconds per demo
+make vm-test VM_SECONDS=3     # faster
+scripts/vm/vm.sh sudo 'uname -r'                      # run any command as root on the VM
+scripts/vm/vm.sh push bin/ufg-linux-arm64 ufg/        # push files
+```
+
+Connection details go in `login.ex` at the repository root (in `.gitignore`; **do not commit it**; or point `UFG_VM_LOGIN` elsewhere), in this format:
 
 ```
-set user "<用户名>"
+set user "<user>"
 set host "127.0.0.1"
-set port "<SSH 端口>"
-set ssh_password "<SSH 密码>"      # 可选，不设置时使用 SSH 密钥
-set sudo_password "<sudo 密码>"    # 可选，不设置时要求免密 sudo
+set port "<SSH port>"
+set ssh_password "<SSH password>"      # optional; SSH keys when unset
+set sudo_password "<sudo password>"    # optional; passwordless sudo when unset
 ```
 
-也可以用简单写法（`ssh USER@HOST [-p PORT]` 一行，加 `pass: <密码>` 一行；sudo 先试免密，不行时用同一个密码），例如在另一台 x86 机器上测试：`UFG_VM_LOGIN=x86.txt make vm-test`（`x86.txt` 同样不入库）。每个登录文件的连接状态分开存放。
+There is also a simple form (an `ssh USER@HOST [-p PORT]` line plus a `pass: <password>` line; sudo tries passwordless first, then the same password), e.g. to test on another x86 machine: `UFG_VM_LOGIN=x86.txt make vm-test` (`x86.txt` is not committed either). Connection state is kept per login file.
 
-密码只在运行时读取：SSH 密码由 expect 应答提示符，sudo 密码经标准输入交给 `sudo -S`，都不出现在命令行参数中。首次连接时记录主机密钥（`bin/.vm/known_hosts`），之后密钥变化会拒绝连接。需要本机安装 `expect` 和 `rsync`；虚拟机需要 `python3`，on-cpu 与 pagefault 的对照还需要 `perf`（没有时跳过）。
+Passwords are only read at run time: expect answers the SSH prompt and the sudo password goes to `sudo -S` on standard input, so neither appears in command-line arguments. The host key is recorded on first connection (`bin/.vm/known_hosts`), and a changed key is refused later. This needs `expect` and `rsync` locally; the VM needs `python3`, and `perf` for the on-CPU and pagefault comparisons (skipped without it).
 
-## 目录
+## Layout
 
 ```
-cmd/ufg/              命令行
-bpf/                  BPF 程序（CO-RE），生成物位于 internal/collector/*_bpfel.*
-internal/collector/   加载 BPF、读取 map、组装栈；probe 采集器与预探测
-internal/spec/        ProbeSpec：解析、校验、运行环境检查、探针列表
-internal/recipe/      配方库（recipes/*.yaml）、参数代入、按描述匹配配方
-internal/symbolize/   内核 / ELF / 调试文件 / JIT 符号化，demangle
-internal/profile/     统一数据模型与 folded 读写
-internal/render/      SVG 渲染与配色、差分火焰图
-internal/planner/     大模型规划器：OpenAI 兼容的客户端、查询工具、脱敏
-internal/explain/     大模型解读火焰图：摘要与提示词
-test/cdemo/           C 演示程序与栈正确性校验
-DESIGN.md             设计文档：架构、数据模型、验证结果、路线图
+cmd/ufg/              command line
+bpf/                  BPF programs (CO-RE); generated files in internal/collector/*_bpfel.*
+internal/collector/   loading BPF, reading maps, assembling stacks; the probe collector and precheck
+internal/spec/        ProbeSpec: parsing, validation, environment checks, probe listings
+internal/recipe/      the recipe library (recipes/*.yaml), params, matching descriptions to recipes
+internal/symbolize/   kernel / ELF / debug file / JIT symbolization, demangling
+internal/profile/     the common data model and folded I/O
+internal/render/      SVG rendering and palettes, differential flame graphs
+internal/planner/     the model planner: OpenAI-compatible client, lookup tools, redaction
+internal/explain/     explaining flame graphs with a model: summary and prompt
+test/cdemo/           C demos and stack verification
+DESIGN.md             design: architecture, data model, verification results, roadmap
 ```
 
-## 状态
+## Status
 
-M1–M7 已完成：五种火焰图、用户态符号化（含调试文件、JIT、demangle）、栈正确性验证、自定义探针（ProbeSpec、USDT、perf 事件、按值配对）、配方库与按描述匹配配方，以及可选的大模型规划器（OpenAI）。之后加入了 `.eh_frame` 展开（`--unwind dwarf`）、栈很浅时的提示、差分火焰图（`ufg diff`）、pprof 导出、本地模型（`OPENAI_BASE_URL`）和大模型解读火焰图（`ufg explain`）。arm64 与 x86_64 都已验证。其余计划见 [DESIGN.md §11](DESIGN.md)。
+M1-M7 are done: five flame graph types, user symbolization (with debug files, JIT and demangling), stack verification, custom probes (ProbeSpec, USDT, perf events, pairing by value), the recipe library with description matching, and the optional model planner (OpenAI). Added since: `.eh_frame` unwinding (`--unwind dwarf`), hints for shallow stacks, differential flame graphs (`ufg diff`), pprof export, local models (`OPENAI_BASE_URL`), and explaining flame graphs with a model (`ufg explain`). Both arm64 and x86_64 are verified. Further plans: [DESIGN.md §11](DESIGN.md).

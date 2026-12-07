@@ -1,286 +1,288 @@
-# ufg — 通用火焰图生成器 设计文档
+# ufg — a universal flame graph generator: design
 
-> 状态：草案 v0.1 · 2026-12-05
-> 技术栈：Go + cilium/ebpf（BPF 程序用 C 编写、CO-RE、bpf2go 嵌入）
-
----
-
-## 1. 目标与非目标
-
-### 目标
-
-1. **一个二进制，五种火焰图**：内置 `oncpu`、`offcpu`、`wakeup`、`offwake`、`pagefault`，一条命令完成「采集 → 符号化 → 渲染」。
-2. **通用**：五种图共用一套数据模型、符号化器和渲染器。新增一种火焰图时，只需要写一个 BPF 程序和一个很薄的 Go 采集器。
-3. **低开销**：在内核里按栈聚合，用户态只在采集结束时读一次 map，不逐事件上报。
-4. **兼容生态**：可以导出标准 folded 格式，给 flamegraph.pl、inferno、speedscope 用。也可以读入 folded 文件离线渲染，例如来自 BCC 或 perf 的数据。
-5. **部署简单**：静态链接的单个二进制。依赖 CO-RE，目标机不需要编译器和内核头文件。
-6. **可扩展到任意探针**：用户可以用声明式的 ProbeSpec 把任意 kprobe、uprobe、tracepoint 或 perf 事件关联到栈。也可以用自然语言描述问题，由配方库或可选的大模型规划器生成 ProbeSpec，见 §9。
-
-### 非目标（v1）
-
-- 不支持 macOS/Windows 上的采集，但 `ufg render` 离线渲染跨平台可用。
-- 不做持续 profiling 服务（Parca/Pyroscope 那类），只做一次性采集。
-- 默认沿帧指针回溯用户栈；`--unwind dwarf` 按 `.eh_frame` 展开指定进程的栈（§7.3），系统范围的 DWARF 展开不在范围内。
+> Status: draft v0.1 · 2026-12-05
+> Stack: Go + cilium/ebpf (BPF programs in C, CO-RE, embedded with bpf2go)
 
 ---
 
-## 2. 总体架构
+## 1. Goals and non-goals
 
-### 2.1 总览
+### Goals
+
+1. **One binary, five flame graphs**: builtin `oncpu`, `offcpu`, `wakeup`, `offwake` and `pagefault`, with "record → symbolize → render" in one command.
+2. **Universal**: the five graphs share one data model, symbolizer and renderer. A new kind of flame graph needs only a BPF program and a thin Go collector.
+3. **Low overhead**: aggregate by stack in the kernel; user space reads the maps once at the end instead of receiving every event.
+4. **Fits the ecosystem**: export the standard folded format for flamegraph.pl, inferno and speedscope, and read folded files for offline rendering, such as data from BCC or perf.
+5. **Easy to deploy**: a single statically linked binary. Thanks to CO-RE, target machines need no compiler or kernel headers.
+6. **Extensible to any probe**: users can tie any kprobe, uprobe, tracepoint or perf event to stacks with a declarative ProbeSpec, or describe the problem in natural language and have the recipe library or the optional model planner produce the plan; see §9.
+
+### Non-goals (v1)
+
+- No recording on macOS/Windows, though offline rendering with `ufg render` works everywhere.
+- No continuous profiling service (like Parca/Pyroscope); one-off recordings only.
+- User stacks are walked by frame pointer by default; `--unwind dwarf` unwinds the stacks of a given process by `.eh_frame` (§7.3). System-wide DWARF unwinding is out of scope.
+
+---
+
+## 2. Architecture
+
+### 2.1 Overview
 
 ```
-                          ┌──────────── 输入 ────────────┐
-   ufg record <内置类型>   ufg record -f spec.yaml / --recipe   ufg plan "描述"   ufg render -i x.folded
+                          ┌──────────── input ───────────┐
+   ufg record <builtin>   ufg record -f spec.yaml / --recipe   ufg plan "description"   ufg render -i x.folded
           │                       │                              │                   │
           │                       │                ┌─────────────┴────────────┐      │
           │                       │                │ Planner                  │      │
-          │                       │                │  RecipePlanner（关键词）  │      │
-          │                       │                │  LLMPlanner（可选，工具）  │      │
+          │                       │                │  RecipePlanner (keywords)│      │
+          │                       │                │  LLMPlanner (optional)   │      │
           │                       │                └─────────────┬────────────┘      │
           │                       ▼                              ▼                   │
           │                  ProbeSpec ◄─────────────────────────┘                   │
           │                       │                                                  │
-          │                 Validator + 预探测（符号存在、黑名单、内联、开销）              │
+          │                 Validator + precheck (symbols exist, blacklist, inlining, overhead)
           ▼                       ▼                                                  │
-   ┌──────────────── Collector（Go，cilium/ebpf）────────────────┐                   │
-   │ 设置 .rodata 参数 → 加载预编译 BPF → attach → 等待 → 读 map    │                   │
+   ┌──────────────── Collector (Go, cilium/ebpf) ────────────────┐                   │
+   │ set .rodata → load precompiled BPF → attach → wait → read maps │                │
    └──────────────────────────────┬──────────────────────────────┘                   │
-                                  │ RawSample{栈段[], value}                          │
+                                  │ RawSample{stack segments[], value}               │
                                   ▼                                                  │
-                    Symbolizer（kallsyms / ELF / perf-PID.map）                       │
+                    Symbolizer (kallsyms / ELF / perf-PID.map)                        │
                                   ▼                                                  │
                     profile.Profile{Type, Unit, Samples[]} ◄────── ReadFolded ───────┘
                                   ▼
-                     Render：folded / SVG
+                     Render: folded / SVG / pprof
 ```
 
-### 2.2 内核侧（全部预编译，CO-RE）
+### 2.2 Kernel side (all precompiled, CO-RE)
 
-| BPF 程序 | 挂载点 | 用途 |
+| BPF program | Attach point | Used for |
 |---|---|---|
-| `sampler.bpf.c` | perf_event（CPU_CLOCK / PAGE_FAULTS） | on-cpu、pagefault |
+| `sampler.bpf.c` | perf_event (CPU_CLOCK / PAGE_FAULTS) | on-cpu, pagefault |
 | `offcpu.bpf.c` | `tp_btf/sched_switch` | off-cpu |
 | `wakeup.bpf.c` | `sched_switch` + `sched_waking` | wakeup |
 | `offwake.bpf.c` | `sched_switch` + `sched_waking` | offwake |
-| `probe.bpf.c` | 任意 kprobe、uprobe、tracepoint | 自定义探针（ProbeSpec，§9） |
+| `probe.bpf.c` | any kprobe, uprobe, tracepoint, USDT probe or perf event | custom probes (ProbeSpec, §9) |
 
-共同约定：输出都是 `counts: key → u64`，key 里含若干个 `stack_id`；栈存在 `stacks`（STACK_TRACE map）；丢失计数存在 `errors`。用户态的差别只在于一个 key 里有几段栈、怎样拼接。
+Shared conventions: the output is always `counts: key → u64`, where the key contains one or more `stack_id`s; stacks live in `stacks` (a STACK_TRACE map); loss counters in `errors`. In user space the only differences are how many stack segments a key has and how they are joined.
 
-### 2.3 用户侧模块
+### 2.3 User-space modules
 
-| 模块 | 职责 |
+| Module | Responsibility |
 |---|---|
-| `internal/profile` | 统一数据模型（Frame/Sample/Profile）、调用树、folded 读写 |
-| `internal/collector` | Collector 接口与注册表：五种内置图 + 通用探针 |
-| `internal/spec` | ProbeSpec 解析（YAML / 一行式）、静态校验、运行环境检查与探针列表、开销估算（预探测本身挂 BPF，在 `internal/collector`） |
-| `internal/recipe` | 内置配方（`internal/recipe/recipes/*.yaml`，go:embed）、参数代入、RecipePlanner（关键词匹配） |
-| `internal/planner` | LLMPlanner（可选，M7，OpenAI；只输出 ProbeSpec）、查询工具、脱敏 |
-| `internal/envprobe` | 查内核函数、tracepoint、ELF 符号（CLI 和大模型共用） |
-| `internal/symbolize` | 内核与用户态符号化 |
-| `internal/render` | folded、可交互 SVG，按类型配色（HTML 在路线图中） |
+| `internal/profile` | the common data model (Frame/Sample/Profile), call trees, folded I/O, pprof export |
+| `internal/collector` | the Collector interface and registry: five builtin graphs + generic probes |
+| `internal/spec` | ProbeSpec parsing (YAML / one-liner), static validation, environment checks and probe listings, overhead estimates (the precheck itself attaches BPF and lives in `internal/collector`) |
+| `internal/recipe` | builtin recipes (`internal/recipe/recipes/*.yaml`, go:embed), params, the RecipePlanner (keyword matching) |
+| `internal/planner` | the LLMPlanner (optional, M7, OpenAI-compatible), lookup tools, redaction |
+| `internal/explain` | explaining flame graphs with a model: summary and prompt |
+| `internal/symbolize` | kernel and user symbolization |
+| `internal/unwind` | `.eh_frame` parsing into compact unwind rules for `--unwind dwarf` |
+| `internal/render` | folded, interactive SVG, palettes by type, differential flame graphs (HTML is on the roadmap) |
 
-### 2.4 核心设计原则
+### 2.4 Design principles
 
-1. **统一模型**：所有火焰图都规约为「根 → 叶的帧序列 + 数值」。采集和渲染之间只通过 `Profile` 交互。
-2. **零运行时编译**：BPF 全部预编译。ProbeSpec 只通过 `.rodata` 参数和挂载位置来定制程序（见 §9.3）。
-3. **大模型可选**：核心不依赖大模型。大模型只是 ProbeSpec 的生成者之一，产出要经过同样的校验。
+1. **One model**: every flame graph reduces to "frames from root to leaf + a value". Recording and rendering only meet through `Profile`.
+2. **No compilation at run time**: all BPF is precompiled. A ProbeSpec customizes the programs only through `.rodata` parameters and attach points (see §9.3).
+3. **Models are optional**: the core does not depend on a model. A model is just one producer of plans, and its output goes through the same checks.
 
-### 2.5 实现状态（2026-12-07）
+### 2.5 Implementation status (2026-12-07)
 
-- **M1 已完成**：`internal/profile`（数据模型、调用树、folded 读写）、`internal/render`（可交互 SVG：悬停、点击缩放、Ctrl-F 搜索；五种配色）、kallsyms 符号化、`ufg list` / `ufg render`。
-- **M2 已完成**：`oncpu`、`offcpu` 采集器、`ufg record`、用户态 ELF 符号化、采集期间每 200ms 预取进程映射、丢失事件分类统计、`--stack-storage`。与 BCC `profile` 对比，on-cpu 各进程占比相差 ≤2 个百分点；与 bpftrace 对比，off-cpu 各进程占比相差 ≤0.6 个百分点。
-- **M3 已完成**：`wakeup`、`offwake`、`pagefault`（`--fault all|major|minor`、`--period`）采集器；剥离内核栈叶子端的跟踪框架帧；聚合 map 容量随 `--stack-storage` 放大。集成测试用已知答案验证：
-  - pagefault：触碰 5000 个新页，all/minor 计为 5000、major 为 0，`--period 10` 换算后仍为 5000；
-  - wakeup / offwake：管道读写的唤醒链路，唤醒者栈中的 `pipeWriter` 与 `pipe_write`、阻塞栈中的 `pipeReader` 均被正确关联，阻塞时长与理论值一致。
-- **栈正确性验证（`test/cdemo/`）**：用 C 编写的演示程序，每个都有固定的调用链和 2:1 的时间比例，交叉编译后在 Linux 上由 `run.sh` 采集、`verify.py` 逐条核对。核心判据：凡是包含演示叶子函数的栈，必须带有完整、连续、顺序正确的用户态调用链，用户帧位于内核帧之前，内核路径按序出现；offwake 的唤醒者一侧要整体倒置。结果：
-  - oncpu：450 个样本 100% 链完整，两条路径之比 2.10，perf 为 2.09，调用链与 perf 逐帧一致（perf 在 arm64 上会用 LR 补帧，导致调用者重复一次，比较前已合并）；
-  - offcpu：用户链之后接 `__arm64_sys_nanosleep → hrtimer_nanosleep → do_nanosleep → schedule`，比例 1.94，5 秒窗口内计入 4.88 秒；
-  - wakeup：`ufg-reader ← ufg-writer`，唤醒者栈 `writer_outer → writer_notify → … → vfs_write → pipe_write → … → try_to_wake_up`，计入 4.92 秒；
-  - offwake：阻塞侧 `reader_outer → reader_inner → … → pipe_read → schedule`，`--` 之后是倒置的完整写路径，最后是 `ufg-writer`，计入 4.93 秒；
-  - wakeup/offwake 配对（`wakepair_demo`）：一个 reader 交替被两个 waker 唤醒，wakeup 中两个唤醒者的栈互不混杂，比例 2.01；offwake 中 `reader_a_wait` 只与 `waker_a_notify` 配对、`reader_b_wait` 只与 `waker_b_notify` 配对，交叉配对权重为 0；
-  - pagefault（`pagefault_demo`）：minor 两条路径 100% 链完整，比例 2.00，总数与 `perf stat` 完全相同（67584）；major 缺页 100% 落在 `major_outer → major_read`（解除映射 + `fadvise(DONTNEED)` + `MADV_RANDOM` 制造），匿名内存路径为 0，总数 87844，perf stat 为 87912；
-  - mutex 争用（`mutex_demo`，经过真实的 glibc `pthread_mutex_lock/unlock`）：wakeup 中 `mx-waiter ← mx-holder`，唤醒者栈 `hold_x → holder_unlock_x → (libc) → __arm64_sys_futex → futex_wake → wake_up_q → try_to_wake_up`，两个解锁点之比 1.98；offwake 阻塞侧 `waiter_lock → pthread_mutex_lock → (libc) → futex_wait → futex_wait_queue → schedule`，两侧栈 100% 完整；
-  - 无帧记录叶子（`leaf_demo`，naked 函数）：on-cpu 与 off-cpu 都还原出 `main → *_outer → *_mid → naked_*`，修复前的版本缺少 `*_mid`；其余 demo 的叶子都有帧记录，校验其调用链没有出现重复帧；
-  - 调试文件（`oncpu_demo_stripped`）：strip 后的 oncpu_demo，符号只在 `.debug/oncpu_demo_stripped.debug` 中，ufg 经 `.gnu_debuglink` 还原出 100% 完整的调用链；移走调试文件的对照组中样本全部只剩 `[oncpu_demo_stripped]`。
-- 以上均在 Ubuntu 22.04 / 内核 6.8 / arm64 上验证；x86_64 的验证见下方「x86_64」。
-- **已知限制**：短命进程在被预取前退出时无法符号化（v2 用 exec/exit 钩子解决）；进程频繁创建时栈表冲突较多，可用 `--stack-storage` 缓解。
-- **调试文件**：被 strip 的二进制按 build-id / `.gnu_debuglink` 查找调试文件并合并符号表（§5.3）。单元测试用 `internal/symbolize/testdata/debuginfo/` 中的样本覆盖全部查找位置及 CRC、build-id 不匹配时的拒绝；集成验证见下方 `oncpu_demo_stripped`。
-- **无帧记录的叶子函数（arm64）**：叶子函数没有建立帧记录时，调用者的返回地址只在 LR 中，仅靠帧指针回溯会丢掉叶子的直接调用者（例如 `__pthread_mutex_unlock_usercnt → __lll_lock_wake` 中的前者）。BPF 侧经 `bpf_task_pt_regs` 记下用户态 LR（`stack_key.user_lr`），用户态在「LR ≠ 栈中第二帧、LR 不在叶子函数内、LR 可解析」时补上这一帧（`insertLeafCaller`），因此不会像 perf 那样产生重复帧。需要 5.15+（更早的内核自动跳过）。x86_64 没有链接寄存器，返回地址在栈顶：BPF 读出用户态 `[sp]`，只有当它前面紧挨一条 call 指令（`E8 rel32`，或 `FF /2` 的各种间接调用）时才作为候选，再交给同一个 `insertLeafCaller`。函数中间的 `[sp]` 多半是局部变量或保存的寄存器，call 指令的检查把它们挡在外面。
-- **M4 已完成**（交互式 HTML 与进程退出前快照移入路线图，见 §11）：
-  - 已完成：C++ / Rust 符号还原（`--demangle short|full|none`）；JIT 符号（`/tmp/perf-<pid>.map`）。C demo 验证：`cpp_demo` 默认得到 `main → ufg::Engine::run_a → ufg::Worker<2>::spin`，`--demangle full` 得到带参数的 `ufg::Engine::run_a(long)`，均无残留的 mangled 名字；`jit_demo` 在匿名映射中生成两段相同的代码，按 perf map 区分为 `jit_spin_a` / `jit_spin_b`（比例约 2:1），JIT 帧标为 `_[j]`，其调用者 `jit_call` 由 LR 补回。
-- **M5 已完成**：自定义探针（§9）。`internal/spec`（ProbeSpec 的 YAML 与一行式解析、静态校验、运行环境检查、开销估算）、`bpf/probe.bpf.c`（kprobe/kretprobe、uprobe/uretprobe、tracepoint；count / latency / arg / retval / field）、`ufg record -f spec.yaml` 与 `ufg record <探针点> --value …`、`ufg probe ls kernel|tracepoint|user`。验证：
-  - Go 集成测试（`TestProbe*`）：测试线程向 /dev/null 写 20 次、每次 1000 字节，tracepoint 与 kprobe 的 count 都在 `probeWrite` 下精确为 20，`kprobe:vfs_write` arg3、`kretprobe:vfs_write` retval、`sys_enter_write` 的 `count` 字段都精确为 20000；`sampling.every 5` 换算后仍为 20；min / max 过滤在边界处含 / 不含都正确。latency：5 次 50ms 的 nanosleep，`hrtimer_nanosleep` 的 kprobe+kretprobe 与 `sys_enter/exit_nanosleep` 两个 tracepoint 放在同一 spec 中，各自计入约 254ms。预探测测出的频率与负载一致（约 820 次/秒）；全系统采集时不记录 ufg 自己。
-  - C demo（`probe_demo`，经过真实的 glibc malloc）：一行式 `uprobe:libc:malloc` 的次数之比 alloc_big : alloc_small 精确为 1 : 4，`--value arg1` 的字节数之比精确为 4 : 1，100% 带有 `main → alloc_round → alloc_{big,small} → malloc`（malloc 的直接调用者由入口处的返回地址补回）；YAML spec 中两对 uprobe/uretprobe 的 latency 之比 1.88（理论 2 : 1，fast_op 的固定开销占比更大），两条链 100% 完整。
-- **USDT（count / latency）已完成**：`usdt:PATH:PROVIDER:NAME`、`ufg probe ls usdt`。单元测试用 `internal/spec/testdata/usdt/`（真实 `<sys/sdt.h>` 编译，一个带信号量、展开在两处的探针和一个不带信号量的探针）独立核对解析结果：每个位置在文件中都是 `nop`，落在调用它的函数内，信号量指向 `.probes` 节中的变量。C demo（`usdt_demo`）：带信号量、两个位置的 `req__start` 计数 handle_fast : handle_slow = 2.02，不带信号量的 `tick` 为 2.000，两者 100% 链完整；`req__start → req__done` 的 latency 之比 1.86（理论 2 : 1），4 秒内计入 3.92 秒。
-- **M6 已完成**：配方库（§9.4）。前提三项：`perf:` 探针、按值配对（`match`）、配方的 `requires`。验证：
-  - `perf:` 探针（`TestProbePerf`）：`perf:sw:page-faults` 在 `touchPages` 下精确为 5000（与内置 pagefault 图相同，`sampling.every 10` 换算后仍为 5000），major 为 0；`perf:sw:cpu-clock` 199 Hz × 600ms 采到 119 个样本。在 C demo 上与内置图对比：`pagefault_demo` 两条 minor 路径与 major 路径的比例一致，`oncpu_demo` 为 196 / 97（内置 oncpu 为 195 / 98）。
-  - `match`（`TestProbeMatch`）：线程 A `write(fd, K)`、线程 B 等 20ms 后 `read(fd, K)`，入口与出口按 `[fd, count]` 或 `count` 配对，10 轮计入 215.9ms（理论 200ms 加调度延迟）；同一 spec 按线程配对时为 0。真实块设备上 `dd oflag=direct` 的请求按 `[dev, sector]` 配对，延迟记在 `dd` 的提交栈下，部分由 kworker 下发（见配方说明的局限）。
-  - 配方（`internal/recipe`）：15 个配方全部能用默认参数代入并通过校验；字符串参数不能借引号、换行、花括号改动 spec；规划器的 27 条「描述 → 配方」用例全部命中（含应当给出多个候选、应当不命中的描述）。集成测试（`recipe_linux_test.go`）在已知负载上核对数值：syscall-latency（10 × 20ms nanosleep，209–216ms）、futex-wait（10 × 20ms 超时等待，214ms）、context-switches（50 次睡眠，精确 50）、mmap-growth（20 × 3MB，精确 62914560 字节）、page-faults（5000，every 10 时仍为 5000）、cpu（116 个样本）；fsync-latency、block-io-latency 只核对「非零且不超过运行时间」与 `min` 过滤；cache-misses 在没有硬件计数器的虚拟机里给出明确的错误。C demo 中 `--recipe malloc-bytes` 代替一行式的 `--value arg1`，比例仍精确为 4 : 1。
-  - tcp-retransmit：在虚拟机的 `lo` 上临时加 `tc qdisc … netem loss 5%`，用 Python 在回环上做 4 秒 TCP 传输，全系统按配方采集，计数与同一时段 `/proc/net/snmp` 的 RetransSegs 增量完全相同（两次分别为 131 / 131、320 / 320）；第二次中 308 次的内核栈经过 `tcp_ack`（快速重传 / RACK），12 次经过 `tcp_retransmit_timer`（超时重传）。约一半事件发生在软中断里，当前任务是 swapper，与配方说明一致。测完删除 netem。这个测试会改动网络配置，没有放进自动化测试。
-  - direct-reclaim：不制造整机内存压力（可能触发 OOM、杀掉 sshd），而是在临时 cgroup（`memory.max=64M`）里用 dd 写 256MB 缓冲文件，压力只落在这个 cgroup 上。回收停顿（22.4ms）全部记在 `memcg` 探针、`dd → write → ext4_buffered_write_iter → generic_perform_write → …` 下，整机直接回收为 0；用一行式 count 数 `mm_vmscan_memcg_reclaim_begin` 得到 1806 次，与该 cgroup `memory.events` 的 `max` 计数（1806）完全相同。测完删除 cgroup 与文件。整机直接回收（`direct` 探针）没有实测。
-  - 整机直接回收（arm64 VM，6.8，3.8GB 内存、无 swap）：先持有 2.4GB 匿名内存，再由 4 个进程反复申请并写满 300MB、同时读大文件，持续约 8 秒；配方记到 5 次 `direct` 停顿，与 `/proc/vmstat` 的 allocstall 增量、tracefs 中 `mm_vmscan_direct_reclaim_begin` 的条数都是 5。只做一次性的大块申请时 kswapd 跟得上，几乎没有直接回收。
-  - 入口与出口类型不同（arm64 VM，按线程配对）：`kprobe:hrtimer_nanosleep → tracepoint:syscalls:sys_exit_clock_nanosleep` 与 `tracepoint:syscalls:sys_enter_clock_nanosleep → kretprobe:hrtimer_nanosleep` 在 100 × 10ms `clock_nanosleep` 上都记到 1075ms。用户态入口配内核出口在校验时拒绝。x86_64（内核 7.0）上同一测试两对都是 1011ms。
-  - **tracepoint 内核栈叶子重复一帧**：perf_fetch_caller_regs 把 pc 设为 perf_trace_* 的返回地址，回溯又从 perf_trace_* 的帧开始，叶子端两个地址相同（arm64 上看到 `try_to_free_pages` 出现两次）。叶子的 pc 不可能等于其调用者帧中的返回地址，因此内核栈最靠叶子的两个地址相同时去掉一个（`dropRepeatedLeaf`）；修复后重跑，叶子端不再重复。x86_64 上 `sched:sched_process_exec` 的内核栈叶子是 `exec_binprm`，没有重复（20 次 `/bin/true` 记到 20 次）。
-  - 硬件 perf 事件：arm64 VM 与 x86 的 t3.nano 都没有 PMU（`/sys/bus/event_source/devices` 下没有 `cpu`），`cache-misses` 配方在挂载时报错并提示虚拟机里通常没有硬件计数器；有 PMU 时的数值尚未验证。
-- **x86_64**：在 AWS 上的 Ubuntu 24.04（内核 7.0，2 核、412MB 内存）上跑完整的 `make vm-test`（`UFG_VM_LOGIN=x86.txt`），Go 集成测试（collector、symbolize、recipe）与 C demo 栈校验全部通过；修复后在 arm64 VM 上重跑同样全部通过。第一次运行暴露的问题与处理：
-  - **`-d` 把加载时间算进了采集时长**：这台机器加载 BPF 约 0.7 秒，`-d 3s` 实际只采了约 2.3 秒（缺页总数比 perf stat 少 20%）。`collector.Record` 改为从探针挂好之后才开始计时；修复后缺页总数与 perf stat 完全相同（3840）。测试负载也改为等 `Start` 返回再开始，不再固定等几百毫秒。
-  - **x86 上叶子的调用者丢失**：JIT 代码（没有帧记录）丢了 `jit_call`，USDT 位于序言之前（shrink-wrapping）时丢了 `serve`。用上述 `[sp]` + call 指令检查补回后，JIT、USDT、`leaf_demo`（第一次在 x86 上运行）的链全部 100% 完整，比例分别为 2.09、2.03。
-  - **内核 7.0 的系统调用入口 tracepoint 漏事件**：`sys_enter_write` 等带有拷贝用户缓冲区内容的字段（`__data_loc char[] __buf_val`），BPF 程序只能看到一小部分事件。同一循环里每轮一次 lseek、一次 write：`sys_enter_lseek` 208 次、`sys_exit_write` 209 次，`sys_enter_write` 只有 2–11 次。字段本身读得对（count 每次都是 1000）。环境检查对这类 tracepoint 给出警告并建议 `sys_exit_*`、`raw_syscalls:sys_enter` 或 kprobe；测试改用 `sys_exit_write` 的 `ret` 字段，按值配对的测试改为 `flock(fd, LOCK_SH)` → `fcntl(fd, F_GETFD)` 按 `[fd, cmd]` 配对。
-  - **`vfs_fsync_range` 被内联**：内核 7.0 中 `vfs_fsync` 内联了 `vfs_fsync_range`，fsync 不再经过它的入口（kprobe 计数 0，`do_fsync` 与 `sys_enter_fsync` 都是 37）。fsync-latency 配方改用 `sys_enter/exit_fsync` 与 `sys_enter/exit_fdatasync` 两个 tracepoint 探针；不再覆盖 msync、sync_file_range。
-  - **内核 6.16 起匿名管道函数改名**：`pipe_write` / `pipe_read` 成为 `anon_pipe_write` / `anon_pipe_read`，verify.py 用后缀匹配两者。
-  - **多探针 spec 的耗时可以略超过 `-d`**：探针按顺序加载，第一个挂好后、其余还在加载时它已在记录（慢机器上约 0.5 秒），verify.py 的上限放宽到 1.15 倍。
-- **M7 已完成**（大模型规划器，§9.5）：`internal/planner`，OpenAI 的 Chat Completions 接口（工具调用），`ufg plan --llm cloud`。验证：
-  - 单元测试用假的 OpenAI 服务（`httptest`）按剧本回复：正常流程（查配方、查 tracepoint 与字段格式、提交）、spec 两次被退回后修正（字段不是整数；函数不存在并附「did you mean」）、连续 3 次不通过时放弃、模型不调用工具时提醒一次后把它的说明交给用户、调用次数上限、HTTP 401；脱敏：发出的进程库列表中 `/home/alice/` 变成 `/home/$USER/`、`[heap]` 等非文件映射不发送，模型用占位符写的 uprobe 路径在校验前换回真实路径，退回的错误里也不含真实用户名；保存的方案文件可以直接被 `spec.Parse` 读回。
-  - 端到端（arm64 VM，假的 OpenAI 服务）：`ufg plan --llm cloud --pid N --run --yes` 走完「没有配方 → 模型三轮调用 → 校验通过 → 保存方案 → 挂载采集」，工具返回的是 VM 上的真实数据（`syscalls:sys_*_fsync`、`sys_enter_fsync` 的字段），采到 Python 进程 fsync 的栈。
-  - 真实调用（arm64 VM，`gpt-5`）：「进程频繁打开文件，想知道是哪段代码在打开、各打开了多少次」，3 次调用、5505 + 2936 个 token。模型选了 `sys_exit_openat` 而不是会漏事件的 `sys_enter_openat`（系统提示中的提醒起了作用），另外挂了三个 0 次的 open 类 tracepoint；3 秒记到 852 次打开，与负载（约 290 次/秒）吻合。评测集（DESIGN §12 第 7 条）尚未运行。
-  - 同时修正了 M6 的配方匹配：只命中「卡顿」「慢」「延迟」这类泛泛的词时不再直接选中配方（此前「数据库提交时偶尔卡顿」会因「卡顿」选中内存回收配方），这类词只算一半分。
-- **未写**：USDT 参数；评测集。本地模型：`--llm cloud` 加 `OPENAI_BASE_URL` 指向本地的兼容服务（Ollama、vLLM 等），不需要密钥，模型可自动选；不另设 `local` 取值。
+- **M1 done**: `internal/profile` (data model, call trees, folded I/O), `internal/render` (interactive SVG: hover, click to zoom, Ctrl-F search; five palettes), kallsyms symbolization, `ufg list` / `ufg render`.
+- **M2 done**: the `oncpu` and `offcpu` collectors, `ufg record`, user ELF symbolization, prefetching process mappings every 200ms while recording, lost events by category, `--stack-storage`. Against BCC `profile`, per-process on-CPU shares differ by ≤2 percentage points; against bpftrace, per-process off-CPU shares differ by ≤0.6 points.
+- **M3 done**: the `wakeup`, `offwake` and `pagefault` (`--fault all|major|minor`, `--period`) collectors; stripping tracing-machinery frames at the leaf of kernel stacks; the aggregation map scales with `--stack-storage`. Integration tests check known answers:
+  - pagefault: touching 5000 new pages counts 5000 for all/minor and 0 for major, and still 5000 with `--period 10` after scaling;
+  - wakeup / offwake: in a pipe read/write wakeup chain, `pipeWriter` and `pipe_write` in the waker stack and `pipeReader` in the blocked stack are all tied together correctly, with blocked times matching theory.
+- **Stack verification (`test/cdemo/`)**: demos in C, each with fixed call chains and a 2:1 time ratio, cross-compiled, recorded on Linux by `run.sh` and checked stack by stack by `verify.py`. The core rule: every stack containing a demo leaf function must carry the whole user call chain, contiguous and in order, with user frames before kernel frames and the kernel path in order; on the waker side of offwake everything must be reversed. Results:
+  - oncpu: 450 samples, 100% complete chains, path ratio 2.10 (perf: 2.09), call chains identical to perf frame by frame (perf inserts the LR on arm64, which repeats the caller once; merged before comparing);
+  - offcpu: the user chain followed by `__arm64_sys_nanosleep → hrtimer_nanosleep → do_nanosleep → schedule`, ratio 1.94, 4.88s counted in a 5s window;
+  - wakeup: `ufg-reader ← ufg-writer`, waker stack `writer_outer → writer_notify → … → vfs_write → pipe_write → … → try_to_wake_up`, 4.92s counted;
+  - offwake: blocked side `reader_outer → reader_inner → … → pipe_read → schedule`, after `--` the whole write path reversed, ending in `ufg-writer`, 4.93s counted;
+  - wakeup/offwake pairing (`wakepair_demo`): one reader woken in turn by two wakers; in wakeup the two wakers' stacks never mix, ratio 2.01; in offwake `reader_a_wait` pairs only with `waker_a_notify` and `reader_b_wait` only with `waker_b_notify`, crossed pairs weigh 0;
+  - pagefault (`pagefault_demo`): both minor paths 100% complete, ratio 2.00, total identical to `perf stat` (67584); major faults 100% in `major_outer → major_read` (made with unmap + `fadvise(DONTNEED)` + `MADV_RANDOM`), anonymous memory paths 0, total 87844 vs 87912 for perf stat;
+  - mutex contention (`mutex_demo`, through real glibc `pthread_mutex_lock/unlock`): in wakeup `mx-waiter ← mx-holder`, waker stacks `hold_x → holder_unlock_x → (libc) → __arm64_sys_futex → futex_wake → wake_up_q → try_to_wake_up`, the two unlock sites 1.98; offwake blocked side `waiter_lock → pthread_mutex_lock → (libc) → futex_wait → futex_wait_queue → schedule`, both sides 100% complete;
+  - leaves without frame records (`leaf_demo`, naked functions): on-CPU and off-CPU both restore `main → *_outer → *_mid → naked_*`, where the version before the fix lacked `*_mid`; the other demos' leaves have frame records, and their chains are checked for repeated frames;
+  - debug files (`oncpu_demo_stripped`): oncpu_demo stripped, with symbols only in `.debug/oncpu_demo_stripped.debug`; ufg restores 100% complete chains through `.gnu_debuglink`; in the control run with the debug file moved away, every sample shows only `[oncpu_demo_stripped]`.
+- All of the above verified on Ubuntu 22.04 / kernel 6.8 / arm64; for x86_64 see "x86_64" below.
+- **Known limits**: short-lived processes that exit before being prefetched cannot be symbolized (to be solved with exec/exit hooks in v2); with frequent process creation the stack table sees more collisions, which `--stack-storage` eases.
+- **Debug files**: stripped binaries get debug files by build-id / `.gnu_debuglink`, whose symbol tables are merged (§5.3). Unit tests with the samples in `internal/symbolize/testdata/debuginfo/` cover every lookup location and rejection on CRC or build-id mismatch; for the integration check see `oncpu_demo_stripped` above.
+- **Leaf functions without frame records (arm64)**: when a leaf function has no frame record, its caller's return address is only in the LR, and a frame-pointer walk alone loses the leaf's direct caller (such as the former in `__pthread_mutex_unlock_usercnt → __lll_lock_wake`). BPF records the user LR through `bpf_task_pt_regs` (`stack_key.user_lr`), and user space inserts that frame (`insertLeafCaller`) when "LR ≠ the second frame of the stack, LR is not inside the leaf function, and LR resolves", so there are no repeated frames as with perf. Needs 5.15+ (skipped automatically on older kernels). x86_64 has no link register and the return address is at the top of the stack: BPF reads the user `[sp]` and takes it as a candidate only when a call instruction directly precedes it (`E8 rel32`, or the various `FF /2` indirect calls), then hands it to the same `insertLeafCaller`. In the middle of a function, `[sp]` is mostly locals or saved registers, which the call instruction check keeps out.
+- **M4 done** (interactive HTML and snapshots before process exit moved to the roadmap, see §11):
+  - Done: C++ / Rust demangling (`--demangle short|full|none`); JIT symbols (`/tmp/perf-<pid>.map`). C demo checks: `cpp_demo` gives `main → ufg::Engine::run_a → ufg::Worker<2>::spin` by default and `ufg::Engine::run_a(long)` with parameters under `--demangle full`, with no mangled names left; `jit_demo` generates two identical pieces of code in an anonymous mapping, told apart by the perf map as `jit_spin_a` / `jit_spin_b` (about 2:1), JIT frames marked `_[j]`, and their caller `jit_call` restored from the LR.
+- **M5 done**: custom probes (§9). `internal/spec` (YAML and one-liner parsing of ProbeSpecs, static validation, environment checks, overhead estimates), `bpf/probe.bpf.c` (kprobe/kretprobe, uprobe/uretprobe, tracepoint; count / latency / arg / retval / field), `ufg record -f spec.yaml` and `ufg record <probe point> --value …`, `ufg probe ls kernel|tracepoint|user`. Checks:
+  - Go integration tests (`TestProbe*`): the test thread writes 1000 bytes to /dev/null 20 times; the tracepoint and kprobe counts are exactly 20 under `probeWrite`, and `kprobe:vfs_write` arg3, `kretprobe:vfs_write` retval and the `count` field of `sys_enter_write` are all exactly 20000; `sampling.every 5` still gives 20 after scaling; min / max filters are right at the boundaries, inclusive and exclusive. Latency: 5 nanosleeps of 50ms, with `hrtimer_nanosleep` kprobe+kretprobe and the `sys_enter/exit_nanosleep` tracepoints in one spec, each counting about 254ms. The precheck's measured rate matches the workload (about 820 per second); system-wide recording does not record ufg itself.
+  - C demo (`probe_demo`, through real glibc malloc): the one-liner `uprobe:libc:malloc` counts alloc_big : alloc_small at exactly 1 : 4, and `--value arg1` bytes at exactly 4 : 1, 100% with `main → alloc_round → alloc_{big,small} → malloc` (malloc's direct caller restored from the return address at entry); two uprobe/uretprobe pairs in a YAML spec give a latency ratio of 1.88 (theory 2 : 1; fast_op's fixed overhead weighs more), both chains 100% complete.
+- **USDT (count / latency) done**: `usdt:PATH:PROVIDER:NAME`, `ufg probe ls usdt`. Unit tests check the parse independently with `internal/spec/testdata/usdt/` (built with the real `<sys/sdt.h>`: a probe with a semaphore expanded in two places and one without): every location is a `nop` in the file, inside the function that uses it, and the semaphore points at a variable in the `.probes` section. C demo (`usdt_demo`): `req__start` with a semaphore and two locations counts handle_fast : handle_slow = 2.02, `tick` without a semaphore 2.000, both 100% complete; latency `req__start → req__done` 1.86 (theory 2 : 1), 3.92s counted in 4s.
+- **M6 done**: the recipe library (§9.4). Three prerequisites: `perf:` probes, pairing by value (`match`), and recipe `requires`. Checks:
+  - `perf:` probes (`TestProbePerf`): `perf:sw:page-faults` gives exactly 5000 under `touchPages` (as the builtin pagefault graph, and still 5000 with `sampling.every 10` after scaling), major 0; `perf:sw:cpu-clock` at 199 Hz × 600ms takes 119 samples. Against the builtin graphs on the C demos: `pagefault_demo` has the same ratios for both minor paths and the major path, and `oncpu_demo` gives 196 / 97 (builtin oncpu: 195 / 98).
+  - `match` (`TestProbeMatch`): thread A does `write(fd, K)`, thread B `read(fd, K)` 20ms later; entries and exits paired by `[fd, count]` or `count` count 215.9ms over 10 rounds (theory 200ms plus scheduling delay); the same spec paired by thread gives 0. On a real block device, `dd oflag=direct` requests paired by `[dev, sector]` record their latency under `dd`'s submission stack, some issued by kworker (see the recipe's limits).
+  - Recipes (`internal/recipe`): all 15 recipes fill in with default params and pass the checks; string params cannot change the spec with quotes, newlines or braces; the planner's 27 "description → recipe" cases all hit (including descriptions that should give several candidates or none). Integration tests (`recipe_linux_test.go`) check values on known workloads: syscall-latency (10 × 20ms nanosleep, 209-216ms), futex-wait (10 × 20ms timed waits, 214ms), context-switches (50 sleeps, exactly 50), mmap-growth (20 × 3MB, exactly 62914560 bytes), page-faults (5000, still 5000 with every 10), cpu (116 samples); fsync-latency and block-io-latency only check "non-zero and within the run time" and the `min` filter; cache-misses gives a clear error in VMs without hardware counters. In the C demo, `--recipe malloc-bytes` replaces the one-liner `--value arg1` with the ratio still exactly 4 : 1.
+  - tcp-retransmit: with a temporary `tc qdisc … netem loss 5%` on the VM's `lo` and a 4-second TCP transfer over loopback in Python, recording system-wide with the recipe, the count matched the RetransSegs increase in `/proc/net/snmp` over the same period exactly (131 / 131 and 320 / 320 in two runs); in the second run 308 kernel stacks went through `tcp_ack` (fast retransmit / RACK) and 12 through `tcp_retransmit_timer` (timeout). About half the events happened in softirq with swapper as the current task, as the recipe's description says. netem was removed afterwards. This test changes the network configuration and is not automated.
+  - direct-reclaim: rather than creating whole-machine memory pressure (which may trigger the OOM killer and kill sshd), dd wrote a 256MB buffered file in a temporary cgroup (`memory.max=64M`), so only that cgroup was under pressure. All reclaim stalls (22.4ms) were recorded under the `memcg` probe and `dd → write → ext4_buffered_write_iter → generic_perform_write → …`, with whole-machine direct reclaim 0; a one-liner count of `mm_vmscan_memcg_reclaim_begin` gave 1806, exactly the `max` count in the cgroup's `memory.events` (1806). The cgroup and file were removed afterwards. Whole-machine direct reclaim (the `direct` probe) was not tested here.
+  - Whole-machine direct reclaim (arm64 VM, 6.8, 3.8GB of memory, no swap): holding 2.4GB of anonymous memory, then 4 processes repeatedly allocating and filling 300MB while reading a large file, for about 8 seconds; the recipe recorded 5 `direct` stalls, matching both the allocstall increase in `/proc/vmstat` and the number of `mm_vmscan_direct_reclaim_begin` events in tracefs (5). With a single large allocation kswapd keeps up and there is almost no direct reclaim.
+  - Entries and exits of different types (arm64 VM, paired by thread): `kprobe:hrtimer_nanosleep → tracepoint:syscalls:sys_exit_clock_nanosleep` and `tracepoint:syscalls:sys_enter_clock_nanosleep → kretprobe:hrtimer_nanosleep` both recorded 1075ms over 100 × 10ms `clock_nanosleep`. A user entry with a kernel exit is rejected by the checks. On x86_64 (kernel 7.0) the same test gave 1011ms for both pairs.
+  - **A repeated leaf frame in tracepoint kernel stacks**: perf_fetch_caller_regs sets the pc to perf_trace_*'s return address, and the walk starts at perf_trace_*'s frame, so the leaf has two identical addresses (`try_to_free_pages` twice on arm64). A leaf's pc can never equal the return address in its caller's frame, so when the two leafmost kernel addresses are equal, one is dropped (`dropRepeatedLeaf`); rerun after the fix, the leaf no longer repeats. On x86_64 the kernel leaf of `sched:sched_process_exec` is `exec_binprm` without a repeat (20 runs of `/bin/true` gave 20).
+  - Hardware perf events: neither the arm64 VM nor the x86 t3.nano has a PMU (no `cpu` under `/sys/bus/event_source/devices`); the `cache-misses` recipe fails at attach time and says VMs usually lack hardware counters. Values with a PMU are not verified yet.
+- **x86_64**: the full `make vm-test` (`UFG_VM_LOGIN=x86.txt`) on Ubuntu 24.04 on AWS (kernel 7.0, 2 cores, 412MB of memory): the Go integration tests (collector, symbolize, recipe) and the C demo stack checks all pass; rerun on the arm64 VM after the fixes, also all passing. Problems found on the first run and how they were handled:
+  - **`-d` counted load time as recording time**: loading BPF took about 0.7s on this machine, so `-d 3s` recorded only about 2.3s (20% fewer page faults than perf stat). `collector.Record` now starts timing once the probes are attached; after the fix the fault total equals perf stat's exactly (3840). Test workloads now wait for `Start` to return instead of a fixed few hundred milliseconds.
+  - **Lost leaf callers on x86**: JIT code (no frame records) lost `jit_call`, and USDT probes placed before the prologue (shrink-wrapping) lost `serve`. Restored by the `[sp]` + call instruction check above, after which the JIT, USDT and `leaf_demo` (first run on x86) chains are all 100% complete, with ratios 2.09 and 2.03.
+  - **Syscall entry tracepoints miss events on kernel 7.0**: `sys_enter_write` and the like have fields that copy user buffer contents (`__data_loc char[] __buf_val`), and BPF programs see only a small part of their events. With one lseek and one write per round in the same loop: `sys_enter_lseek` 208, `sys_exit_write` 209, `sys_enter_write` only 2-11. The fields themselves read correctly (count is 1000 every time). The environment check warns about such tracepoints and suggests `sys_exit_*`, `raw_syscalls:sys_enter` or a kprobe; the tests now use the `ret` field of `sys_exit_write`, and the pairing-by-value test pairs `flock(fd, LOCK_SH)` → `fcntl(fd, F_GETFD)` by `[fd, cmd]`.
+  - **`vfs_fsync_range` inlined**: on kernel 7.0 `vfs_fsync` inlines `vfs_fsync_range`, so fsync no longer passes its entry (kprobe count 0, while `do_fsync` and `sys_enter_fsync` both gave 37). The fsync-latency recipe now uses two tracepoint probes, `sys_enter/exit_fsync` and `sys_enter/exit_fdatasync`, and no longer covers msync and sync_file_range.
+  - **Anonymous pipe functions renamed since kernel 6.16**: `pipe_write` / `pipe_read` became `anon_pipe_write` / `anon_pipe_read`; verify.py matches both by suffix.
+  - **The time of multi-probe specs may slightly exceed `-d`**: probes load in order, and the first one records while the rest are still loading (about 0.5s on a slow machine); verify.py's upper bound is relaxed to 1.15×.
+- **M7 done** (the model planner, §9.5): `internal/planner`, OpenAI's Chat Completions API (tool calling), `ufg plan --llm cloud`. Checks:
+  - Unit tests with a fake OpenAI server (`httptest`) replying from a script: the normal flow (look up recipes, look up tracepoints and field formats, submit), a spec rejected twice and then fixed (a field that is not an integer; a function that does not exist, with "did you mean"), giving up after 3 failures in a row, reminding once when the model calls no tool and then handing its explanation to the user, the call limit, HTTP 401; redaction: `/home/alice/` in the process library list sent becomes `/home/$USER/`, non-file mappings such as `[heap]` are not sent, uprobe paths the model writes with placeholders are restored before checking, and rejection errors contain no real user name either; saved plan files read back with `spec.Parse`.
+  - End to end (arm64 VM, fake OpenAI server): `ufg plan --llm cloud --pid N --run --yes` goes through "no recipe → three model calls → checks pass → plan saved → attach and record", with tools returning real data from the VM (`syscalls:sys_*_fsync`, the fields of `sys_enter_fsync`), recording the fsync stacks of a Python process.
+  - Real calls (arm64 VM, `gpt-5`): "a process opens files often; which code opens them, and how many times each", 3 calls, 5505 + 2936 tokens. The model chose `sys_exit_openat` rather than `sys_enter_openat`, which misses events (the reminder in the system prompt worked), and also attached three open-like tracepoints that stayed at 0; 852 opens recorded in 3 seconds, matching the workload (about 290 per second). The evaluation set (§12 item 7) has not been run yet.
+  - The M6 recipe matching was fixed along the way: generic words alone ("stall", "slow", "latency") no longer pick a recipe (before, "数据库提交时偶尔卡顿", "database commits sometimes stall", picked the memory reclaim recipe through 卡顿, "stall"), and such words score half.
+- **Not written**: USDT arguments; the evaluation set. Local models: `--llm cloud` with `OPENAI_BASE_URL` pointing at a local compatible server (Ollama, vLLM, ...), no key needed, the model picked automatically; there is no separate `local` value.
 
 ---
 
-## 3. 统一数据模型
+## 3. The common data model
 
-### 3.1 内核侧 key
+### 3.1 Kernel keys
 
 ```c
-struct stack_key {            // 一段「线程 + 栈」
+struct stack_key {            // one "thread + stacks" segment
     __u32 tgid, tid;
-    __s32 user_stack_id;      // <0: 无用户栈
-    __s32 kern_stack_id;      // <0: 无内核栈
-    char  comm[16];           // 线程名
-    char  pcomm[16];          // 进程名（group_leader->comm，在内核里读，短命进程也拿得到）
-    __u64 user_lr;            // 用户态 LR，补回无帧记录叶子的调用者（§2.5）
+    __s32 user_stack_id;      // <0: no user stack
+    __s32 kern_stack_id;      // <0: no kernel stack
+    char  comm[16];           // thread name
+    char  pcomm[16];          // process name (group_leader->comm, read in the kernel, so short-lived processes have it too)
+    __u64 user_lr;            // user LR, to restore the caller of leaves without frame records (§2.5)
+    __u64 user_hash;          // with --unwind dwarf: the key of the stack in ustacks (§7.3)
 };
 ```
 
-| 类型 | counts 的 key | value |
+| Type | counts key | value |
 |---|---|---|
-| oncpu / pagefault | `stack_key` | 命中次数 |
-| offcpu | `stack_key`（阻塞线程） | 阻塞纳秒 |
-| wakeup | `{stack_key waker; char target_comm[16]; char target_pcomm[16]}` | 被唤醒者的阻塞纳秒 |
-| offwake | `{stack_key target; stack_key waker}` | 阻塞纳秒 |
+| oncpu / pagefault | `stack_key` | hits |
+| offcpu | `stack_key` (the blocked thread) | blocked nanoseconds |
+| wakeup | `{stack_key waker; char target_comm[16]; char target_pcomm[16]}` | the wakee's blocked nanoseconds |
+| offwake | `{stack_key target; stack_key waker}` | blocked nanoseconds |
 
-Go 侧用布局相同的 struct 直接解码，不依赖 bpf2go 生成的类型名，这样四个程序可以共用一套读取代码。
+The Go side decodes with structs of the same layout rather than bpf2go's generated type names, so the four programs share one reading path.
 
-### 3.2 用户侧模型（`internal/profile`）
+### 3.2 The user-space model (`internal/profile`)
 
 ```go
 type Frame   struct { Name string; Kind FrameKind; Role Role }
-type Sample  struct { Stack []Frame /* 根 → 叶 */; Value uint64 }
+type Sample  struct { Stack []Frame /* root → leaf */; Value uint64 }
 type Profile struct { Type string; Unit Unit; Samples []Sample; Meta map[string]string; Lost uint64 }
 ```
 
-- `FrameKind`：`User` / `Kernel` / `JIT` / `Process`（合成的进程名帧）/ `Separator`（`--`）/ `Unknown`。
-- `Role`：`Primary` / `Waker`。off-wake 图的同一条栈里有两种角色，渲染器按角色选色系。
-- `Unit`：`samples` / `ns` / `faults`，tooltip 和标题据此格式化。
+- `FrameKind`: `User` / `Kernel` / `JIT` / `Process` (synthetic process name frames) / `Separator` (`--`) / `Unknown`.
+- `Role`: `Primary` / `Waker`. One stack of the off-wake graph has both roles, and the renderer picks palettes by role.
+- `Unit`: `samples` / `ns` / `faults`, which tooltips and titles format by.
 
-### 3.3 段（segment）拼接规则
+### 3.3 Joining segments
 
-每段栈展开成「根 → 叶」的顺序：
+Each stack segment expands from root to leaf:
 
 ```
-[进程名] ; [线程名] ; user[n-1] … user[0] ; kern[m-1] … kern[0]
+[process] ; [thread] ; user[n-1] … user[0] ; kern[m-1] … kern[0]
 ```
 
-根部的进程/线程帧由 `--comm` 决定：
+`--comm` decides the process / thread frames at the root:
 
-| `--comm` | 根部 | 用途 |
+| `--comm` | Root | Use |
 |---|---|---|
-| `both`（默认） | 进程名 → 线程名；两者相同（单线程程序、主线程）时只保留进程名 | 先按进程看占比，展开后看线程分工 |
-| `process` | 只有进程名 | 全系统概览 |
-| `thread` | 只有线程名 | 与 BCC / perf 的 folded 输出一致，便于对照 |
+| `both` (default) | process → thread; only the process when they are equal (single-threaded programs, main threads) | shares by process first, the roles of threads when expanded |
+| `process` | the process name only | a system-wide overview |
+| `thread` | the thread name only | the same as BCC / perf folded output, for comparison |
 
-多线程程序只用线程名时会在根部散成几十块（Java 的 `GC Thread#0..7`、`C2 CompilerThre` 等），看不出整个进程的占比；只用进程名又看不到线程分工。默认的两层结构兼顾两者，且不影响单线程程序。注意：「进程名」是线程组 leader 的 comm，主线程若用 `pthread_setname_np` 改了名，进程名也随之改变。带编号的线程名（`GC Thread#0..7`）暂不合并，以免误合并本应区分的线程。
+With thread names only, multi-threaded programs scatter into dozens of boxes at the root (Java's `GC Thread#0..7`, `C2 CompilerThre`, ...) and the share of the whole process is lost; with process names only, the roles of threads are invisible. The default two levels give both, without affecting single-threaded programs. Note that the "process name" is the comm of the thread group leader, so when the main thread renames itself with `pthread_setname_np`, the process name changes too. Numbered thread names (`GC Thread#0..7`) are not merged for now, to avoid merging threads that should stay apart.
 
-内核返回的 IP 数组以叶子为首，所以要反转。用户栈在前、内核栈在后，因为调用方向是 syscall 从用户态进入内核。
+The kernel returns IP arrays leaf first, so they are reversed. User stacks come before kernel stacks, since syscalls enter the kernel from user space.
 
-| 类型 | 一条样本的帧序列 |
+| Type | Frames of one sample |
 |---|---|
 | oncpu / offcpu / pagefault | `seg(self)` |
-| wakeup | 被唤醒者的进程/线程帧 → `seg(waker)` |
+| wakeup | the wakee's process/thread frames → `seg(waker)` |
 | offwake | `seg(target)` → `--` → `reverse(seg(waker))` |
 
-offwake 采用 Brendan Gregg offwaketime 的经典布局：唤醒者的栈倒着叠在阻塞栈上方，两段的叶子在 `--` 处相接。下半部分回答「在等什么」，上半部分回答「是谁、从哪条路径解除了等待」。
+offwake uses the classic layout of Brendan Gregg's offwaketime: the waker's stack is stacked upside down on top of the blocked stack, the two leaves meeting at `--`. The bottom half answers "what is it waiting for", the top half "who ended the wait, and from which path".
 
-### 3.4 folded 格式与注解
+### 3.4 The folded format and annotations
 
-输出格式为 `a;b;c 123`，沿用 flamegraph.pl 的后缀约定，并做了一处扩展：
+The output format is `a;b;c 123`, following flamegraph.pl's suffix conventions with one extension:
 
-| 后缀 | 含义 |
+| Suffix | Meaning |
 |---|---|
-| `_[k]` | 内核帧 |
-| `_[j]` | JIT 帧 |
-| `_[w]` | 唤醒者一侧（本项目扩展） |
+| `_[k]` | kernel frame |
+| `_[j]` | JIT frame |
+| `_[w]` | the waker side (this project's extension) |
 
-读入时，`--` 之后的帧自动视为唤醒者，所以 BCC `offwaketime -f` 的输出不带注解也能正确着色。
+When reading, frames after `--` are taken as the waker side, so the output of BCC's `offwaketime -f` is colored correctly without annotations.
 
 ---
 
-## 4. 五种火焰图
+## 4. The five flame graphs
 
 ### 4.1 On-CPU
 
-| 项 | 设计 |
+| | Design |
 |---|---|
-| 问题 | CPU 时间花在哪些代码路径上 |
-| 挂载点 | 每个在线 CPU 打开一个 `PERF_TYPE_SOFTWARE / PERF_COUNT_SW_CPU_CLOCK` 事件，按频率采样，用 `PERF_EVENT_IOC_SET_BPF` 挂上 `sampler.bpf.c` |
-| key / value | `stack_key` → 次数 |
-| 默认参数 | `-F 99`。用 99 而不是 100，是为了避免和定时任务同步造成采样偏差 |
-| 过滤 | `-p/-t`、`--user-only/--kernel-only`、`--include-idle`（默认丢弃 tid 0 的 idle） |
-| 配色 | `hot`：用户态红黄，内核橙色 |
-| 说明 | 使用软件时钟，因此在虚拟机和容器里也可用；硬件 cycles 事件放到路线图 |
+| Question | Which code paths does the CPU time go to |
+| Attach point | a `PERF_TYPE_SOFTWARE / PERF_COUNT_SW_CPU_CLOCK` event per online CPU, sampled by frequency, with `sampler.bpf.c` attached through `PERF_EVENT_IOC_SET_BPF` |
+| key / value | `stack_key` → hits |
+| Defaults | `-F 99`. 99 rather than 100, to avoid sampling in lockstep with periodic tasks |
+| Filters | `-p/-t`, `--user-only/--kernel-only`, `--include-idle` (the idle task, tid 0, is dropped by default) |
+| Palette | `hot`: red-yellow for user space, orange for the kernel |
+| Notes | uses the software clock, so it works in VMs and containers; hardware cycles are on the roadmap |
 
 ### 4.2 Off-CPU
 
-| 项 | 设计 |
+| | Design |
 |---|---|
-| 问题 | 线程不在 CPU 上时在等什么：锁、I/O、sleep、调度延迟 |
-| 挂载点 | `tp_btf/sched_switch` |
-| 算法 | 触发时 `current == prev`。① prev 换下 CPU 时，在它自己的上下文里抓栈并记录 `start[prev.tid] = {ts, key}`。② next 换上 CPU 时，取出 `start[next.tid]`，累加 `now - ts` |
-| key / value | `stack_key` → 纳秒 |
-| 过滤 | `--state R,S,D`（默认三种都统计；`R` 表示被抢占，反映的是 CPU 争用），`--min-block 1us`，`--max-block` |
-| 配色 | `io`：蓝色系 |
-| 坑 | ① 栈要在 prev 换下时抓，换上时 current 已经变了。② 5.14 起 `task_struct::state` 改名为 `__state`，用 CO-RE 的 `bpf_core_field_exists` 兼容。③ 开销与调度频率成正比，繁忙机器上可能达到每秒几十万次，需在文档中提示 |
+| Question | What threads wait for while off the CPU: locks, I/O, sleep, scheduling delay |
+| Attach point | `tp_btf/sched_switch` |
+| Algorithm | When it fires, `current == prev`. (1) When prev leaves the CPU, take its stack in its own context and record `start[prev.tid] = {ts, key}`. (2) When next comes on the CPU, take `start[next.tid]` and add `now - ts` |
+| key / value | `stack_key` → nanoseconds |
+| Filters | `--state R,S,D` (all three by default; `R` means preempted, which reflects CPU contention), `--min-block 1us`, `--max-block` |
+| Palette | `io`: blues |
+| Pitfalls | (1) The stack must be taken when prev leaves; when next comes on, current has already changed. (2) Since 5.14 `task_struct::state` is renamed `__state`, handled with CO-RE's `bpf_core_field_exists`. (3) The overhead is proportional to the scheduling rate, which can reach hundreds of thousands per second on a busy machine; the docs should say so |
 
 ### 4.3 Wakeup
 
-| 项 | 设计 |
+| | Design |
 |---|---|
-| 问题 | 我关心的线程是被谁、从哪条代码路径唤醒的 |
-| 挂载点 | `tp_btf/sched_switch`（记录 wakee 开始阻塞的时刻）+ `tp_btf/sched_waking`（在唤醒者上下文中抓栈） |
-| 为何用 sched_waking | 它在 `try_to_wake_up` 入口、唤醒者上下文中触发。`sched_wakeup` 在远程唤醒（ttwu_queue）时可能运行在目标 CPU 上，此时 current 不再是真正的唤醒者 |
-| key / value | `{waker stack_key, target_comm, target_pcomm}` → wakee 的阻塞纳秒 |
-| 过滤语义 | `-p/-t/--state` 作用于 **wakee**；唤醒者不过滤，它可能是中断上下文里被打断的任意任务 |
-| 帧序列 | 被唤醒者的进程/线程帧 → 唤醒者的进程/线程帧 → 唤醒者栈（根 → 叶，`try_to_wake_up` 在顶端） |
-| 配色 | `wakeup`：青色系 |
-| 方向 | 与其他图一致：底部是入口，顶部是叶子。唤醒者栈从入口开始合并，回答「唤醒者的哪段代码在唤醒我」，这也是排查时最终要改的地方。不把唤醒者栈改为叶子在前：那样会先按唤醒机制（`futex_wake`、`pipe_write`、时钟中断……）合并，而这个视角 offwake 图已经提供（其唤醒侧正是叶子在前，且带着阻塞栈）。需要上下翻转的 icicle 视图时用 `--inverted` |
+| Question | Who woke the thread I care about, and from which code path |
+| Attach point | `tp_btf/sched_switch` (records when the wakee starts blocking) + `tp_btf/sched_waking` (takes the stack in the waker's context) |
+| Why sched_waking | It fires at the entry of `try_to_wake_up`, in the waker's context. `sched_wakeup` may run on the target CPU for remote wakeups (ttwu_queue), where current is no longer the real waker |
+| key / value | `{waker stack_key, target_comm, target_pcomm}` → the wakee's blocked nanoseconds |
+| Filter semantics | `-p/-t/--state` apply to the **wakee**; wakers are not filtered, since they may be any task interrupted in interrupt context |
+| Frame order | the wakee's process/thread frames → the waker's process/thread frames → the waker's stack (root → leaf, `try_to_wake_up` at the top) |
+| Palette | `wakeup`: cyans |
+| Direction | As in the other graphs: entry points at the bottom, leaves at the top. Waker stacks merge from their entry points, answering "which code of the waker is waking me", which is where a fix eventually goes. Waker stacks are not turned leaf first: that would merge them by wakeup mechanism first (`futex_wake`, `pipe_write`, timer interrupts, ...), a view the offwake graph already gives (its waker side is exactly leaf first, and carries the blocked stack). For an upside-down icicle view use `--inverted` |
 
 ### 4.4 Off-Wake
 
-| 项 | 设计 |
+| | Design |
 |---|---|
-| 问题 | 把 off-cpu 和 wakeup 合在一张图里：阻塞路径与解除阻塞的路径 |
-| 挂载点 | 同 wakeup，外加一个 `wakers` map |
-| 算法 | prev 阻塞：`start[tid] = {ts, 阻塞栈}`，并清除残留的 `wakers[tid]`。sched_waking(p)：若 p 在 start 中，`wakers[p] = 唤醒者栈`。next 恢复：组合 `{阻塞栈, 唤醒者栈}`，累加阻塞时长 |
-| 无唤醒者 | 例如被抢占的情况，没有经过 ttwu。此时唤醒者栈 id 为 -1，渲染时只显示阻塞栈和 `--` |
-| key / value | `{target stack_key, waker stack_key}` → 纳秒（80 字节 key） |
-| 配色 | `offwake`：下半部分蓝色，`--` 灰色，上半部分青色 |
-| 限制 | 只追溯**一层**唤醒者。A 被 B 唤醒，B 又在等 C，这种多层链（chain graph）放到路线图 |
+| Question | Off-cpu and wakeup in one graph: the blocking path and the path that ended the block |
+| Attach point | as wakeup, plus a `wakers` map |
+| Algorithm | prev blocks: `start[tid] = {ts, blocked stack}`, clearing any stale `wakers[tid]`. sched_waking(p): if p is in start, `wakers[p] = waker stack`. next resumes: combine `{blocked stack, waker stack}` and add the blocked time |
+| No waker | e.g. after preemption, which does not go through ttwu. The waker stack id is then -1, and the graph shows only the blocked stack and `--` |
+| key / value | `{target stack_key, waker stack_key}` → nanoseconds (an 80-byte key) |
+| Palette | `offwake`: blue lower half, gray `--`, cyan upper half |
+| Limits | Only **one level** of wakers. Chains where A is woken by B while B waits for C (chain graphs) are on the roadmap |
 
 ### 4.5 Page Fault
 
-| 项 | 设计 |
+| | Design |
 |---|---|
-| 问题 | 哪些代码路径在触碰新内存，导致 RSS 增长或 major fault |
-| 挂载点 | 复用 `sampler.bpf.c`，perf 事件换成 `PERF_COUNT_SW_PAGE_FAULTS`，`--fault=major` 和 `--fault=minor` 分别对应 `_MAJ` / `_MIN` |
-| 为何不用 `exceptions:page_fault_user` | 那个 tracepoint 只在 x86 上有；软件 perf 事件在所有架构上都有 |
-| key / value | `stack_key` → 次数 × 采样周期 |
-| 默认参数 | `--period 1`，即每次缺页都记录。缺页风暴时可以调大以降低开销 |
-| 配色 | `mem`：绿色系 |
+| Question | Which code paths touch new memory, causing RSS growth or major faults |
+| Attach point | reuses `sampler.bpf.c` with the perf event `PERF_COUNT_SW_PAGE_FAULTS`; `--fault=major` and `--fault=minor` use `_MAJ` / `_MIN` |
+| Why not `exceptions:page_fault_user` | that tracepoint exists only on x86; the software perf events exist on every architecture |
+| key / value | `stack_key` → hits × sampling period |
+| Defaults | `--period 1`, recording every fault. Raise it during fault storms to cut overhead |
+| Palette | `mem`: greens |
 
-### 4.6 小结
+### 4.6 Summary
 
-| 类型 | 挂载点 | BPF 程序 | 单位 | 配色 |
+| Type | Attach point | BPF program | Unit | Palette |
 |---|---|---|---|---|
 | oncpu | perf SW CPU_CLOCK | sampler | samples | hot |
 | offcpu | tp_btf/sched_switch | offcpu | ns | io |
@@ -288,49 +290,49 @@ offwake 采用 Brendan Gregg offwaketime 的经典布局：唤醒者的栈倒着
 | offwake | sched_switch + sched_waking | offwake | ns | offwake |
 | pagefault | perf SW PAGE_FAULTS | sampler | faults | mem |
 
-### 4.7 示例：用 C 演示程序生成并读图
+### 4.7 Example: making and reading graphs with the C demos
 
-`test/cdemo/` 中的演示程序有固定的调用链和已知的比例，适合拿来熟悉每种图的样子（程序说明与校验结果见 §2.5）。
+The demos in `test/cdemo/` have fixed call chains and known ratios, which makes them good for learning what each graph looks like (the demos and their verification results are in §2.5).
 
-**生成**
+**Making them**
 
 ```bash
-make cdemo build-linux                         # Mac 上交叉编译演示程序和 ufg
-# Linux 上（root）：采集全部 19 份 folded 到 out/，并逐条校验
+make cdemo build-linux                         # on a Mac: cross-compile the demos and ufg
+# on Linux (root): record all 19 folded files into out/ and check them one by one
 ./run.sh ../ufg-linux-arm64 5
-# 任意平台：把 folded 渲染为 SVG
+# anywhere: render a folded file as SVG
 ufg render --type offwake -o wakepair-offwake.svg out/wakepair-offwake.folded
-open *.svg                                     # macOS，用浏览器查看
+open *.svg                                     # macOS: view in the browser
 ```
 
-SVG 可交互：点击方块放大该层，点 `all` 复原；`Ctrl-F` 或右上角搜索按函数名高亮。
+The SVGs are interactive: click a box to zoom into it, click `all` to reset; `Ctrl-F` or the search at the top right highlights functions by name.
 
-**各图的样子**
+**What each graph looks like**
 
-| 文件 | 演示程序 | 能看到什么 |
+| File | Demo | What you see |
 |---|---|---|
-| `oncpu.svg` | `oncpu_demo` | `path_a` / `path_b` 两座塔，宽度约 2:1；每座塔自下而上为 `oncpu_demo → _start → __libc_start_main → main → path_x_outer → path_x_middle → path_x_leaf` |
-| `offcpu.svg` | `offcpu_demo` | 两条睡眠路径，宽度约 2:1；用户帧 `sleep_x_inner` 之上接内核路径 `__arm64_sys_nanosleep → hrtimer_nanosleep → do_nanosleep → schedule` |
-| `wakeup.svg`<br>`wakepair-wakeup.svg` | `wake_demo`<br>`wakepair_demo` | 底部是被唤醒者的进程名和线程名（`wake_demo;ufg-reader`），其上是唤醒者的进程名、线程名和栈：`writer_notify → … → pipe_write → … → try_to_wake_up`；wakepair 中 `pr-waker-a` 与 `pr-waker-b` 两座塔约 2:1，互不混杂 |
-| `offwake.svg`<br>`wakepair-offwake.svg` | `wake_demo`<br>`wakepair_demo` | 下半截蓝色是阻塞侧（`reader_x_wait → … → pipe_read → schedule`），中间灰色 `--` 为分隔，上半截青色是倒置的唤醒侧（`try_to_wake_up` 在下，唤醒者的线程名、进程名在塔顶）；`reader_a_wait` 上方只有 `pr-waker-a`，`reader_b_wait` 上方只有 `pr-waker-b` |
-| `pagefault-minor.svg` | `pagefault_demo` | 缺页落在 `minor_a_touch` / `minor_b_touch`，宽度 2:1 |
-| `pagefault-major.svg` | `pagefault_demo` | 只有一座塔 `main → major_outer → major_read`，匿名内存路径不出现 |
-| `mutex-wakeup.svg`<br>`mutex-offwake.svg` | `mutex_demo` | 唤醒者是 `holder_unlock_a/b` 里的 `pthread_mutex_unlock → futex_wake`，约 2:1；offwake 阻塞侧为 `waiter_lock → pthread_mutex_lock → futex_wait → schedule`。libc 内部函数显示为 `[libc.so.6]`，装上 `libc6-dbg` 后显示真实函数名 |
-| `leaf-oncpu.svg`<br>`leaf-offcpu.svg` | `leaf_demo` | 叶子 `naked_spin` / `naked_nanosleep` 没有帧记录，图中仍是完整的 `main → *_outer → *_mid → naked_*`（`*_mid` 由 LR 补回） |
-| `cpp.svg`<br>`cpp-full.svg` | `cpp_demo` | 可读的 C++ 名字 `ufg::Engine::run_a → ufg::Worker<2>::spin`；`--demangle full` 时带参数 `(long)` |
-| `jit.svg` | `jit_demo` | 顶端是 JIT 帧 `jit_spin_a` / `jit_spin_b`（2:1），名字来自 `/tmp/perf-<pid>.map` |
-| `oncpu-stripped.svg`<br>`oncpu-stripped-nodebug.svg` | `oncpu_demo_stripped` | 前者与 `oncpu.svg` 相同（符号来自调试文件）；后者是移走调试文件后的对照，演示函数全部变成 `[oncpu_demo_stripped]` |
+| `oncpu.svg` | `oncpu_demo` | two towers, `path_a` / `path_b`, about 2:1 wide; each tower reads bottom-up `oncpu_demo → _start → __libc_start_main → main → path_x_outer → path_x_middle → path_x_leaf` |
+| `offcpu.svg` | `offcpu_demo` | two sleep paths, about 2:1 wide; above the user frame `sleep_x_inner` the kernel path `__arm64_sys_nanosleep → hrtimer_nanosleep → do_nanosleep → schedule` |
+| `wakeup.svg`<br>`wakepair-wakeup.svg` | `wake_demo`<br>`wakepair_demo` | at the bottom the wakee's process and thread names (`wake_demo;ufg-reader`), above them the waker's process name, thread name and stack: `writer_notify → … → pipe_write → … → try_to_wake_up`; in wakepair the towers of `pr-waker-a` and `pr-waker-b` are about 2:1 and never mix |
+| `offwake.svg`<br>`wakepair-offwake.svg` | `wake_demo`<br>`wakepair_demo` | the blue lower half is the blocked side (`reader_x_wait → … → pipe_read → schedule`), the gray `--` in the middle separates, the cyan upper half is the reversed waker side (`try_to_wake_up` at the bottom, the waker's thread and process names at the top); above `reader_a_wait` there is only `pr-waker-a`, above `reader_b_wait` only `pr-waker-b` |
+| `pagefault-minor.svg` | `pagefault_demo` | faults land in `minor_a_touch` / `minor_b_touch`, 2:1 wide |
+| `pagefault-major.svg` | `pagefault_demo` | a single tower `main → major_outer → major_read`; the anonymous memory paths do not appear |
+| `mutex-wakeup.svg`<br>`mutex-offwake.svg` | `mutex_demo` | the wakers are `pthread_mutex_unlock → futex_wake` in `holder_unlock_a/b`, about 2:1; the offwake blocked side is `waiter_lock → pthread_mutex_lock → futex_wait → schedule`. libc internals show as `[libc.so.6]`, or as real function names once `libc6-dbg` is installed |
+| `leaf-oncpu.svg`<br>`leaf-offcpu.svg` | `leaf_demo` | the leaves `naked_spin` / `naked_nanosleep` have no frame records, yet the graph still shows the whole `main → *_outer → *_mid → naked_*` (`*_mid` restored from the LR) |
+| `cpp.svg`<br>`cpp-full.svg` | `cpp_demo` | readable C++ names `ufg::Engine::run_a → ufg::Worker<2>::spin`; with `--demangle full` the parameters `(long)` too |
+| `jit.svg` | `jit_demo` | JIT frames `jit_spin_a` / `jit_spin_b` (2:1) at the top, named from `/tmp/perf-<pid>.map` |
+| `oncpu-stripped.svg`<br>`oncpu-stripped-nodebug.svg` | `oncpu_demo_stripped` | the first is identical to `oncpu.svg` (symbols from the debug file); the second, with the debug file moved away, is the control: every demo function becomes `[oncpu_demo_stripped]` |
 
-**读图时容易误解的两点**（以 `wakepair-offwake.svg` 为例，均非缺陷）：
+**Two things easy to misread** (in `wakepair-offwake.svg`; neither is a bug):
 
-- **图中不止 reader 的塔**：按进程（`-p`）采集时，进程内每个线程的阻塞都会出现。例如 `pr-waker-a` 每次 `sleep 60ms` 后被时钟中断唤醒，它的塔是阻塞侧 `waker_a_outer → nanosleep → schedule`、唤醒侧 hrtimer 中断路径。因此总量约为「线程数 × 采集时长」（3 个线程 × 5 秒 ≈ 14.8 秒），而不是 5 秒。
-- **唤醒者 comm 为 `swapper/N`**：唤醒发生在空闲 CPU 的中断上下文中，当前任务是该 CPU 的 idle 任务，内核把它命名为 `swapper/N`，因此显示正确。
+- **There are towers other than the reader's**: recording by process (`-p`) shows the blocking of every thread in the process. For example, `pr-waker-a` is woken by a timer interrupt after each `sleep 60ms`, so its tower has the blocked side `waker_a_outer → nanosleep → schedule` and the hrtimer interrupt path on the waker side. The total is therefore about "threads × recording time" (3 threads × 5 seconds ≈ 14.8 seconds), not 5 seconds.
+- **The waker comm is `swapper/N`**: the wakeup happened in interrupt context on an idle CPU, where the current task is that CPU's idle task, which the kernel names `swapper/N`; so the name is right.
 
 ---
 
-## 5. Go 侧模块设计
+## 5. Go modules
 
-### 5.1 Collector 接口
+### 5.1 The Collector interface
 
 ```go
 type Options struct {
@@ -349,8 +351,8 @@ type Options struct {
 
 type Collector interface {
     Type() profile.Type
-    Start(opts Options) error                               // 加载并挂载
-    Collect(sym symbolize.Symbolizer) (*profile.Profile, error) // 读 map、符号化、组装
+    Start(opts Options) error                               // load and attach
+    Collect(sym symbolize.Symbolizer) (*profile.Profile, error) // read maps, symbolize, assemble
     Close() error
 }
 
@@ -358,18 +360,18 @@ func Register(name string, f func() Collector)
 func New(name string) (Collector, error)
 ```
 
-- `collector_linux.go`：五个实现。`collector_other.go`：非 Linux 平台返回 “only supported on Linux”。
-- 公共 helper 有三个：`openPerfEvents(attr, cpus)`、`attachTracing(prog)`、`readStack(stacks, id)`。
-- 读 map 统一用 `Map.Iterate()`；栈通过 `stacks.Lookup(id, &[127]uint64{})` 取出，遇到 0 截断。
-- 读取 `errors`（per-CPU 数组）后求和，写入 `Profile.Lost`。不为 0 时提示用户调大 map。
+- `collector_linux.go`: the five implementations. `collector_other.go`: returns "only supported on Linux" on other platforms.
+- Three shared helpers: `openPerfEvents(attr, cpus)`, `attachTracing(prog)`, `readStack(stacks, id)`.
+- Maps are always read with `Map.Iterate()`; stacks come from `stacks.Lookup(id, &[127]uint64{})`, cut at the first 0.
+- `errors` (a per-CPU array) is read, summed and stored in `Profile.Lost`. When it is non-zero, the user is told to enlarge the maps.
 
-### 5.2 加载与配置
+### 5.2 Loading and configuration
 
-- 用 bpf2go 为每个 `.bpf.c` 生成 `loadXxx()`，得到 `CollectionSpec`。
-- 过滤参数写进 `.rodata`：`spec.Variables["targ_tgid"].Set(...)`。校验器会把它们当常量处理，裁掉无用分支，过滤几乎零开销。
-- 统一按名称访问：`coll.Maps["counts"|"stacks"|"errors"]` 和 `coll.Programs[...]`。
+- bpf2go generates a `loadXxx()` per `.bpf.c`, giving a `CollectionSpec`.
+- Filter parameters go into `.rodata`: `spec.Variables["targ_tgid"].Set(...)`. The verifier treats them as constants and prunes dead branches, so filtering costs almost nothing.
+- Everything is accessed by name: `coll.Maps["counts"|"stacks"|"errors"]` and `coll.Programs[...]`.
 
-### 5.3 符号化（`internal/symbolize`）
+### 5.3 Symbolization (`internal/symbolize`)
 
 ```go
 type Symbolizer interface {
@@ -378,169 +380,169 @@ type Symbolizer interface {
 }
 ```
 
-| 来源 | 做法 |
+| Source | Approach |
 |---|---|
-| 内核 | 解析 `/proc/kallsyms`，排序后二分查找；包括模块符号 `[mod]` |
-| 用户 ELF | 读 `/proc/<pid>/maps` 找到映射；通过 `/proc/<pid>/root/<path>` 打开 ELF，这样容器内的二进制也能读到；file offset 经 PT_LOAD 换算成 vaddr；在 `.symtab` 和 `.dynsym` 中二分查找；按 build-id 缓存 |
-| 调试信息 | 文件没有 `.symtab`（被 strip）时查找单独的调试文件并合并其 `.symtab`，规则与 GDB 一致：先按 build-id 找 `<debug-dir>/.build-id/xx/yyyy.debug`（校验文件内 build-id），再按 `.gnu_debuglink` 找 `<二进制目录>/<名字>`、`<二进制目录>/.debug/<名字>`、`<debug-dir>/<二进制目录>/<名字>`（校验 CRC32）。每个路径先在 `/proc/<pid>/root` 下找，再在宿主机上找。`debug-dir` 默认 `/usr/lib/debug`，可用 `--debug-dir` 修改。Ubuntu 上装 `libc6-dbg` 等 `*-dbg`/`*-dbgsym` 包即可还原 libc 内部函数名 |
-| 同址别名 | 同一地址常有多个名字（glibc 的 `read` / `__libc_read` / `__GI___libc_read`），按固定规则选一个，结果与符号读入顺序无关：有大小的优先 → 排除 glibc 内部别名 `__GI_`/`__EI_` → 开头下划线少的优先 → GLOBAL > WEAK > LOCAL → 名字短的优先 → 字典序。下划线规则先于绑定规则，因此显示 `read` 而非 `__libc_read`（perf 先比绑定，常显示后者） |
-| JIT | 地址落在匿名映射（含 `[anon:…]`）时读取 perf map（Java 的 perf-map-agent、Node 的 `--perf-basic-prof`、.NET 的 `DOTNET_PerfMapEnabled` 等），帧类型为 JIT（folded 中 `_[j]`）。文件名用进程在自己 PID 命名空间中的 pid（`/proc/<pid>/status` 的 NSpid），先在 `/proc/<pid>/root/tmp/` 下找，再找宿主机 `/tmp/`。与 perf 一样只接受属于该进程用户或 root 的文件（`/tmp` 人人可写，可被他人伪造），并限制文件大小与名字长度。地址未命中且文件有更新时重新读取，因为 JIT 会持续追加；预取时一并读取 |
-| C++/Rust | 用 `github.com/ianlancetaylor/demangle` 还原 Itanium C++（`_Z…`）和 Rust（旧式与 v0）符号，ELF 与 JIT 名字都适用。`--demangle short`（默认）去掉参数列表和 `[clone .cold]` 等后缀：火焰图方块通常放不下参数，同一函数的克隆体也应合并；`full` 保留完整签名，用于区分重载；`none` 保留原始符号。Rust 旧式符号末尾的哈希总会去掉 |
-| 失败 | 输出 `[unknown]` 或 `module+0xoff` |
+| Kernel | parse `/proc/kallsyms`, sort, binary search; module symbols `[mod]` included |
+| User ELF | find the mapping in `/proc/<pid>/maps`; open the ELF through `/proc/<pid>/root/<path>`, so binaries inside containers are readable; convert file offsets to vaddrs through PT_LOAD; binary search in `.symtab` and `.dynsym`; cache by build-id |
+| Debug info | when a file has no `.symtab` (stripped), find the separate debug file and merge its `.symtab`, with GDB's rules: first by build-id at `<debug-dir>/.build-id/xx/yyyy.debug` (checking the build-id in the file), then by `.gnu_debuglink` at `<binary dir>/<name>`, `<binary dir>/.debug/<name>`, `<debug-dir>/<binary dir>/<name>` (checking the CRC32). Each path is tried under `/proc/<pid>/root` first, then on the host. `debug-dir` defaults to `/usr/lib/debug` and is set with `--debug-dir`. On Ubuntu, installing `libc6-dbg` and other `*-dbg`/`*-dbgsym` packages restores libc's internal function names |
+| Aliases at one address | One address often has several names (glibc's `read` / `__libc_read` / `__GI___libc_read`); one is chosen by fixed rules, independent of the order symbols are read: sized first → glibc internal aliases `__GI_`/`__EI_` excluded → fewer leading underscores → GLOBAL > WEAK > LOCAL → shorter names → lexical order. The underscore rule comes before the binding rule, so `read` is shown rather than `__libc_read` (perf compares binding first and often shows the latter) |
+| JIT | when an address falls in an anonymous mapping (including `[anon:…]`), read the perf map (Java's perf-map-agent, Node's `--perf-basic-prof`, .NET's `DOTNET_PerfMapEnabled`, ...), with frame kind JIT (`_[j]` in folded). The file name uses the process's pid in its own PID namespace (NSpid in `/proc/<pid>/status`), looked up under `/proc/<pid>/root/tmp/` first, then in the host's `/tmp/`. As perf does, only files owned by the process's user or root are accepted (`/tmp` is world-writable, so others could forge them), with limits on file size and name length. When an address misses and the file has been updated it is read again, since JITs keep appending; prefetching reads it too |
+| C++/Rust | `github.com/ianlancetaylor/demangle` restores Itanium C++ (`_Z…`) and Rust (legacy and v0) symbols, for both ELF and JIT names. `--demangle short` (the default) drops parameter lists and suffixes such as `[clone .cold]`: flame graph boxes rarely have room for parameters, and clones of one function should merge; `full` keeps whole signatures, to tell overloads apart; `none` keeps the raw symbols. The hash at the end of legacy Rust symbols is always removed |
+| Failure | `[unknown]` or `module+0xoff` |
 
-**进程提前退出**：采集期间每 200ms 预取一次活跃进程的 maps 与 ELF 符号，长期运行的服务（本工具的主要对象）因此不受影响，采集期间退出也无妨。仍有三个缺口：活不到一次预取的短命进程（构建、脚本、CI）用户栈为 `[unknown]`；进程原地 exec 后，exec 之前的栈可能按新映射解析；dlclose 后地址被复用。
+**Processes that exit early**: while recording, the maps and ELF symbols of active processes are prefetched every 200ms, so long-running services (this tool's main targets) are unaffected, even if they exit during the recording. Three gaps remain: short-lived processes that don't live until a prefetch (builds, scripts, CI) get `[unknown]` user stacks; after a process execs in place, stacks from before the exec may be resolved against the new mappings; addresses reused after dlclose.
 
-路线图中的方案（2026-12-07 评估，因主要对象是长期服务而推迟）：像 perf 一样打开一个不采样的 perf 事件（`PERF_COUNT_SW_DUMMY`，开启 `mmap2`/`comm`/`task`），由内核推送 MMAP2 / FORK / EXEC / EXIT 记录，自己维护每个进程的映射表；收到可执行映射时立即加载 ELF（此时进程仍在，`/proc/<pid>/root` 可用），按事件里的设备号与 inode 复用符号缓存；事件丢失或内核不支持时退回 200ms 轮询。需要自己解析 perf 环形缓冲区（cilium/ebpf 的 perf reader 只处理 BPF 输出），约 300–400 行。不采用的做法：挂 `sched_process_exit`（此时 mm 已释放，maps 为空）；只在 exec 时通知预取（仍有竞争，exec 时库尚未加载）。
+The plan on the roadmap (assessed 2026-12-07 and postponed, since the main targets are long-running services): like perf, open a non-sampling perf event (`PERF_COUNT_SW_DUMMY` with `mmap2`/`comm`/`task` on) so the kernel pushes MMAP2 / FORK / EXEC / EXIT records, and keep each process's mappings ourselves; load the ELF as soon as an executable mapping arrives (the process is still alive, so `/proc/<pid>/root` works), reusing the symbol cache by the device and inode in the event; fall back to 200ms polling when events are lost or the kernel lacks support. This needs our own parser for the perf ring buffer (cilium/ebpf's perf reader handles only BPF output), about 300–400 lines. Rejected approaches: hooking `sched_process_exit` (the mm is already released and maps is empty); only notifying the prefetcher on exec (still racy, and libraries are not loaded yet at exec).
 
-### 5.4 渲染（`internal/render`）
+### 5.4 Rendering (`internal/render`)
 
-| 格式 | 说明 |
+| Format | Notes |
 |---|---|
-| `folded` | 见 §3.4 |
-| `svg` | 自己实现 flamegraph.pl 的布局：子节点按字母序排列，宽度与 Total 成比例，宽度小于 0.1px 的节点裁掉；每个矩形带 `<title>` tooltip（名称、值、百分比）；内嵌少量 JS 实现点击缩放和搜索 |
-| `html`（路线图） | 嵌入 JSON 树和一个 JS 视图，支持缩放、搜索、icicle/倒置切换、按 Role 和 Kind 高亮；面向 SVG 渲染吃力的超大图 |
-| `pprof` | gzip 压缩的 profile.proto，`-o` 以 `.pb.gz` / `.pprof` / `.pb` 结尾时自动选用，见下文 |
+| `folded` | see §3.4 |
+| `svg` | our own implementation of flamegraph.pl's layout: children sorted alphabetically, widths proportional to Total, nodes narrower than 0.1px pruned; each rectangle has a `<title>` tooltip (name, value, percentage); a little embedded JS for click-to-zoom and search |
+| `html` (roadmap) | an embedded JSON tree and a JS view with zoom, search, icicle/inverted switching and highlighting by Role and Kind; for huge graphs that strain SVG |
+| `pprof` | gzipped profile.proto, chosen automatically when `-o` ends in `.pb.gz` / `.pprof` / `.pb`; see below |
 
-**on-cpu 的数值**：数据始终是样本数（folded 输出因此与 flamegraph.pl / BCC / perf 兼容）；已知采样频率时，标题和 tooltip 同时显示估算的 CPU 时间（样本数 ÷ 频率），例如 `Total: 491 samples ≈ 4.96s CPU @ 99Hz`、`path_a_leaf (331 samples ≈ 3.34s CPU, 67.41%)`。时间比样本数直观，并且不同采样频率下可以直接比较（样本数不能）；它是估算值，样本少时误差大，多核上可超过墙钟时间。`ufg record` 自动带上频率；`ufg render` 渲染 folded 文件时用 `--freq 99` 提供，否则只显示样本数。
+**On-CPU values**: the data is always sample counts (so the folded output stays compatible with flamegraph.pl / BCC / perf); when the sampling frequency is known, titles and tooltips also show the estimated CPU time (samples ÷ frequency), e.g. `Total: 491 samples ≈ 4.96s CPU @ 99Hz`, `path_a_leaf (331 samples ≈ 3.34s CPU, 67.41%)`. Time is more intuitive than sample counts and comparable across sampling frequencies (sample counts are not); it is an estimate, rough when samples are few, and can exceed wall time on multiple cores. `ufg record` passes the frequency on automatically; when `ufg render` renders a folded file, give it with `--freq 99`, otherwise only sample counts are shown.
 
-**pprof 导出**（`profile.WritePprof`）。protobuf 编码手写（varint、长度前缀、packed repeated 三种就够用），不为此引入 `github.com/google/pprof/profile` 及其依赖。映射规则：每个不同的帧（名字、类型、角色都相同）对应一个 Function 和一个 Location（各一行 Line，不带地址和 Mapping，因为符号已经解析好）；函数名与 folded 中的写法相同（`_[k]` / `_[j]` / `_[w]` 后缀），所以两种格式之间名字一一对应，栈根部的进程 / 线程名也作为帧保留，在 pprof 里可以 `-focus` 某个进程。相同的栈先合并，location_id 从叶子到根。样本类型：on-cpu 为 `samples/count`，已知采样频率时再加一列 `cpu/nanoseconds`（值 = 样本数 × 1e9 / 频率）并写 period_type / period，与 Go 自己的 CPU profile 一致，`-sample_index=cpu` 即按估算的 CPU 时间排序；耗时类为 `<类型>/nanoseconds`；其他为 `<类型>/<单位>`。`duration` 元数据写入 duration_nanos，类型标题写入 comment。验证：单元测试用 `go tool pprof -raw` 读回，逐项核对样本类型、period、duration、每个样本的值和 location 顺序；真实 arm64 采集（oncpu_demo，264:132 样本 @99Hz）转换后 `pprof -top -sample_index=cpu` 显示 path_a_leaf 2.67s、path_b_leaf 1.33s，与火焰图一致。
+**pprof export** (`profile.WritePprof`). The protobuf encoding is hand-written (varints, length prefixes and packed repeated fields are enough), rather than pulling in `github.com/google/pprof/profile` and its dependencies. Mapping: each distinct frame (same name, kind and role) becomes one Function and one Location (one Line each, with no address or Mapping, since symbols are already resolved); function names are written as in folded (with the `_[k]` / `_[j]` / `_[w]` suffixes), so names correspond one to one between the two formats, and the process / thread names at the root are kept as frames, so pprof can `-focus` on a process. Identical stacks are merged first, location_ids running from leaf to root. Sample types: on-cpu is `samples/count`, plus a `cpu/nanoseconds` column (value = samples × 1e9 / frequency) and period_type / period when the sampling frequency is known, as in Go's own CPU profiles, so `-sample_index=cpu` sorts by estimated CPU time; duration types are `<type>/nanoseconds`; others are `<type>/<unit>`. The `duration` metadata goes into duration_nanos and the type title into comment. Verification: unit tests read the result back with `go tool pprof -raw` and check sample types, period, duration, every sample's value and location order; a real arm64 recording (oncpu_demo, 264:132 samples @99Hz) converted and shown with `pprof -top -sample_index=cpu` gives path_a_leaf 2.67s and path_b_leaf 1.33s, matching the flame graph.
 
-配色确定性：同一函数名在多次运行中保持同一颜色，颜色由「名称哈希 → 色系内偏移」得到，便于多张图对比。
+Deterministic colors: the same function name keeps the same color across runs, derived as "name hash → offset within the palette", which helps when comparing graphs.
 
-| Palette | 用户帧 | 内核帧 | 唤醒者 | 合成帧 |
+| Palette | User frames | Kernel frames | Wakers | Synthetic frames |
 |---|---|---|---|---|
-| hot | 红→黄 | 橙 | — | 灰 |
-| io | 蓝 | 深蓝 | — | 灰 |
-| wakeup | 青 | 深青 | — | 灰 |
-| offwake | 蓝 | 深蓝 | 青 | 灰 |
-| mem | 绿 | 深绿 | — | 灰 |
+| hot | red→yellow | orange | — | gray |
+| io | blue | dark blue | — | gray |
+| wakeup | cyan | dark cyan | — | gray |
+| offwake | blue | dark blue | cyan | gray |
+| mem | green | dark green | — | gray |
 
-**差分火焰图**（`ufg diff BEFORE AFTER`，`render.DiffSVG`）。与 flamegraph.pl 的 difffolded 思路相同：形状取一份 profile（默认 after，`--shape before` 取 before，以便看到消失的路径），另一份沿相同的帧路径（名字、类型、角色都相同）匹配到每个节点，按节点总量（含子孙）之差着色：红色为 after 更多、蓝色为更少，深浅以变化最大的帧为满格（虚拟根节点 all 不参与，否则不缩放时它总是最大），没变的帧接近白色。默认先把 before 按总量缩放到与 after 相同（`--normalize`），比较占比而不是绝对值。悬停提示给出两边的值与变化百分比，只在一边出现的帧标为 new / gone。单位不同的两份 profile 拒绝比较。渲染复用 SVG 的布局与交互（缩放、搜索），只通过 `Options.FrameColor` / `FrameInfo` 换掉颜色与提示。验证：oncpu_demo（path_a:path_b = 2:1）与把 path_b 的计算量改为 3 倍的版本（实测 175:221）各采 4 秒，差分图中 path_a 一侧为蓝（-33.7%）、path_b 一侧为红（+67.4%），公共的 main 以下为白。
+**Differential flame graphs** (`ufg diff BEFORE AFTER`, `render.DiffSVG`). The same idea as flamegraph.pl's difffolded: the shape comes from one profile (after by default; `--shape before` takes before, to show paths that disappeared), the other is matched to each node along the same frame path (same name, kind and role), and nodes are colored by the difference of their totals (including descendants): red where after has more, blue where it has less, with the frame that changed most at full intensity (the virtual root all is excluded, since without scaling it would always be the largest); frames that did not change are near white. By default before is first scaled to the same total as after (`--normalize`), comparing shares rather than absolute values. Tooltips give both values and the percentage change, and frames present on one side only are marked new / gone. Profiles with different units are refused. Rendering reuses the SVG layout and interaction (zoom, search), swapping only the colors and tooltips through `Options.FrameColor` / `FrameInfo`. Verification: oncpu_demo (path_a:path_b = 2:1) and a version with three times the work in path_b (measured 175:221), 4 seconds each; in the differential graph the path_a side is blue (-33.7%), the path_b side red (+67.4%), and the shared frames below main white.
 
 ---
 
 ## 6. CLI
 
 ```
-ufg list                                    # 列出内置火焰图类型
-ufg record <type> [flags] -o out.svg        # 采集并渲染
-ufg render -i in.folded --type offcpu -o out.svg   # 离线渲染（跨平台）
-ufg render --type oncpu --freq 99 in.folded        # on-cpu：同时显示估算的 CPU 时间
+ufg list                                    # list the builtin flame graph types
+ufg record <type> [flags] -o out.svg        # record and render
+ufg render -i in.folded --type offcpu -o out.svg   # offline rendering (any platform)
+ufg render --type oncpu --freq 99 in.folded        # on-cpu: also show estimated CPU time
 
-通用 flags:
-  -p, --pid N          只看某进程          -t, --tid N        只看某线程
-  -d, --duration 10s   采集时长（Ctrl-C 可提前结束）
-  -o, --output FILE    按扩展名推断格式（.svg/.folded），或用 --format 指定
+Common flags:
+  -p, --pid N          one process only        -t, --tid N        one thread only
+  -d, --duration 10s   recording time (Ctrl-C ends early)
+  -o, --output FILE    format from the extension (.svg/.folded), or set with --format
   --user-only / --kernel-only / --include-idle
-  --comm both|process|thread   栈根部用进程名、线程名或两者（默认 both，见 §3.3）
-  --demangle short|full|none   C++/Rust 符号的显示方式（默认 short：不带参数）
-  --debug-dir /usr/lib/debug   调试文件根目录，逗号分隔（build-id 与 .gnu_debuglink 查找）
+  --comm both|process|thread   root frames: process name, thread name or both (default both, see §3.3)
+  --demangle short|full|none   how C++/Rust symbols are shown (default short: no parameters)
+  --debug-dir /usr/lib/debug   debug file roots, comma-separated (build-id and .gnu_debuglink lookup)
   --title, --width 1200, --min-width 0.1, --inverted
 
 oncpu:      -F, --freq 99
 pagefault:  --fault all|major|minor   --period 1
 offcpu/wakeup/offwake:
-            --state R,S,D   --min-block 1us   --max-block 0(不限)
+            --state R,S,D   --min-block 1us   --max-block 0 (no limit)
 ```
 
-示例：
+Examples:
 
 ```bash
 sudo ufg record oncpu   -p $(pgrep nginx) -d 30s -o nginx-cpu.svg
 sudo ufg record offcpu  --state D -d 10s -o io-wait.svg
 sudo ufg record offwake -p 1234 --min-block 1ms -o lock.svg
 sudo ufg record pagefault -p 1234 -o mem.svg
-ufg render -i offwaketime.folded --type offwake -o ow.svg     # 渲染 BCC 的输出
+ufg render -i offwaketime.folded --type offwake -o ow.svg     # render BCC's output
 ```
 
-自定义探针与规划相关的命令见 §9.7。
+The commands for custom probes and planning are in §9.7.
 
 ---
 
-## 7. 运行环境与约束
+## 7. Environment and constraints
 
-### 7.1 内核要求
+### 7.1 Kernel requirements
 
-| 能力 | 最低内核 |
+| Feature | Minimum kernel |
 |---|---|
-| BTF（`/sys/kernel/btf/vmlinux`）+ CO-RE | 5.2，需要 `CONFIG_DEBUG_INFO_BTF=y` |
+| BTF (`/sys/kernel/btf/vmlinux`) + CO-RE | 5.2, with `CONFIG_DEBUG_INFO_BTF=y` |
 | `tp_btf` | 5.5 |
 | `sched_waking` tracepoint | 4.3 |
-| CAP_BPF / CAP_PERFMON 拆分 | 5.8 |
-| `bpf_task_pt_regs`（补回无帧记录叶子函数的调用者，可选） | 5.15 |
-| `bpf_loop`（`--unwind dwarf`，可选） | 5.17 |
+| CAP_BPF / CAP_PERFMON split | 5.8 |
+| `bpf_task_pt_regs` (restores the callers of leaves without frame records; optional) | 5.15 |
+| `bpf_loop` (`--unwind dwarf`; optional) | 5.17 |
 
-**结论**：最低 5.5，推荐 5.8 及以上。主流发行版（Ubuntu 20.10+、RHEL 8.2+、Debian 11+）都满足。
+**In short**: 5.5 at least, 5.8 or later recommended. Mainstream distributions (Ubuntu 20.10+, RHEL 8.2+, Debian 11+) all qualify.
 
-**降级方案**（路线图）：没有 BTF 的内核用 `raw_tp/sched_switch` 配合外置 BTF（BTFHub）。
+**Fallback** (roadmap): kernels without BTF use `raw_tp/sched_switch` with external BTF (BTFHub).
 
-### 7.2 权限
+### 7.2 Privileges
 
-需要 root，或者 `CAP_BPF + CAP_PERFMON`（pagefault 和 oncpu 还需要 perf_event 权限）。启动时检查并给出明确报错。
+Needs root, or `CAP_BPF + CAP_PERFMON` (pagefault and oncpu also need perf_event permission). Checked at startup with a clear error.
 
-### 7.3 用户栈与帧指针
+### 7.3 User stacks and frame pointers
 
-`bpf_get_stackid(BPF_F_USER_STACK)` 依赖帧指针。没有帧指针的程序，用户栈只剩一两层。
+`bpf_get_stackid(BPF_F_USER_STACK)` relies on frame pointers. Programs without frame pointers get only one or two levels of user stack.
 
-- Ubuntu 24.04 和 Fedora 38 起，发行版默认开启 `-fno-omit-frame-pointer`。
-- Go 默认保留帧指针。
-- Java 需要 `-XX:+PreserveFramePointer`；Node 需要 `--perf-basic-prof` 生成 JIT map。
-- 叶子函数没有帧记录时，它的直接调用者只在 LR（arm64）或栈顶 `[sp]`（x86_64）中。ufg 记下它并在需要时补帧（§2.5）：x86_64 上只有当 `[sp]` 前面紧挨一条 call 指令时才采用；uprobe 入口那一刻 `[sp]` 一定是返回地址，不做这项检查（§9.3）。
-- 没有帧指针的程序用 `--unwind dwarf`，见下。
+- Since Ubuntu 24.04 and Fedora 38, distributions build with `-fno-omit-frame-pointer` by default.
+- Go keeps frame pointers by default.
+- Java needs `-XX:+PreserveFramePointer`; Node needs `--perf-basic-prof` for its JIT map.
+- When a leaf function has no frame record, its direct caller is only in the LR (arm64) or at the top of the stack, `[sp]` (x86_64). ufg records it and inserts the frame when needed (§2.5): on x86_64 only when a call instruction directly precedes `[sp]`; at a uprobe entry `[sp]` is always the return address, so the check is skipped there (§9.3).
+- For programs without frame pointers, use `--unwind dwarf`; see below.
 
-**两种回溯方式的取舍**。帧指针回溯由内核完成（`bpf_get_stackid`），几乎没有开销、适用于全系统，但要求链上每个函数都保留帧指针；`.eh_frame` 展开不要求重新编译，代价是启动时解析目标进程的库（ufg 多约 25MB 内存、内核多约 20MB 的表），且只能用于指定的进程、需要 5.17+。默认是帧指针，`--unwind dwarf` 只在显式指定时使用，不改成默认、也不按条件自动切换（已决定）：Go 与 Ubuntu 24.04 / Fedora 38 起的系统库都保留了帧指针，此时 `.eh_frame` 展开拿不到更多，只多了开销；需要时由栈很浅的提示（见下）引导用户打开。
+**Choosing between the two walks**. Frame-pointer walking is done by the kernel (`bpf_get_stackid`), costs almost nothing and works system-wide, but needs every function on the chain to keep its frame pointer; `.eh_frame` unwinding needs no rebuild, at the cost of parsing the target process's libraries at startup (about 25MB more memory in ufg and about 20MB of tables in the kernel), and works only for a given process, on 5.17+. Frame pointers are the default; `--unwind dwarf` is used only when asked for, neither made the default nor switched on automatically by conditions (decided): Go and the system libraries of Ubuntu 24.04 / Fedora 38 onward keep frame pointers, where `.eh_frame` unwinding gains nothing and only adds overhead; when it is needed, the shallow-stack hint (below) leads users to it.
 
-**栈很浅时的提示**（`profile.TruncatedUserStacks`）。按帧指针采集结束时，若按权重超过一半的用户栈不完整，提示改用 `--unwind dwarf`（没有 `-p` 时一并提示）。只看每条栈的第一段用户态帧，两种信号：最外层不是入口（`_start`、`__libc_start_main`、`thread_start` / `start_thread` / `clone3`、`runtime.goexit` 等）——x86_64 上没有帧指针时回溯在半路停下；或经过 `__libc_start_main` 后下一层不是 `main` / `__libc_start_call_main`——arm64 上叶子沿 x29 直接跳到 libc 保存的帧记录，最外层仍是 `_start`，只看最外层发现不了。最外层无法符号化的栈不参与判断，避免去掉符号的程序误报。在 arm64 VM 上：`-fomit-frame-pointer` 的 demo 提示 100%，帧指针构建的 oncpu / offcpu / mutex demo 与 `--unwind dwarf` 都不提示。
+**The hint for shallow stacks** (`profile.TruncatedUserStacks`). When a frame-pointer recording ends and more than half of the user stacks by weight are incomplete, it suggests `--unwind dwarf` (and `-p`, if it was missing). Only the first run of user frames of each stack is looked at, with two signals: the outermost frame is not an entry point (`_start`, `__libc_start_main`, `thread_start` / `start_thread` / `clone3`, `runtime.goexit`, ...) — on x86_64 without frame pointers the walk stops halfway; or the frame after `__libc_start_main` is not `main` / `__libc_start_call_main` — on arm64 a leaf jumps along x29 straight to the frame record saved by libc, so the outermost frame is still `_start` and looking only at it would miss it. Stacks whose outermost frame cannot be symbolized are left out, so stripped programs don't trigger false alarms. On the arm64 VM: the `-fomit-frame-pointer` demo gives the hint at 100%; the frame-pointer builds of the oncpu / offcpu / mutex demos and `--unwind dwarf` give no hint.
 
-**`.eh_frame` 展开（`--unwind dwarf`）**。思路与 opentelemetry-ebpf-profiler、parca-agent 相同：用户态把调用帧信息解释成紧凑规则，BPF 在内核里逐帧展开，聚合仍在内核中完成。
+**`.eh_frame` unwinding (`--unwind dwarf`)**. The same idea as opentelemetry-ebpf-profiler and parca-agent: user space interprets call frame information into compact rules, BPF unwinds frame by frame in the kernel, and aggregation still happens in the kernel.
 
-- **规则生成**（`internal/unwind`）：解析 `.eh_frame` 的 CIE/FDE，执行 CFA 指令得到完整的行表（与 `llvm-dwarfdump --eh-frame` 逐行一致：arm64 与 x86_64 的 Ubuntu 22.04 libc 共约 5.4 万行），再按架构压缩成每行 16 字节的规则：CFA 以 SP 或 FP 为基准加偏移、返回地址与保存的 FP 相对 CFA 的位置，另有 x86_64 PLT 桩（CFA 表达式 `RSP+8+((RIP&15)>=11?8:0)`）与栈底（返回地址 undefined）两种特殊规则。表达不了的行（DWARF 表达式、以其他寄存器为基准，libc 中约 0.03%）记为「无规则」。
-- **BPF 侧**（`bpf/unwind.h`）：`unwind_entries` 是所有文件规则首尾相接的数组；`unwind_procs` 按进程记可执行映射的地址范围、装载偏移和规则段位置。每一步先二分查找映射、再二分查找规则（帧 0 用 PC，之后用返回地址减 1，避免以 call 结尾的函数查到下一个函数），算出 CFA，读出返回地址和 FP；arm64 上返回地址仍在 x30 时只在最内层帧可用，并去掉指针认证位。没有规则时按帧指针走一步。调用者的 CFA 必须高于当前 SP（还没建立栈帧的 arm64 叶子例外），否则停止。步进用 `bpf_loop`（5.17+）。结果按整条栈的 64 位哈希存入 `ustacks`，`stack_key.user_stack_id` 记为 -2、`user_hash` 记哈希；最内层帧没有规则时同样记下 LR / 栈顶，交给 `insertLeafCaller`（JIT 叶子）。
-- **用户态**：按 `/proc/<pid>/maps` 为每个可执行文件（按设备号与 inode 去重）生成规则，经 `/proc/<pid>/root` 打开（容器内的进程也适用）；装载偏移由与映射文件范围相交的可执行 PT_LOAD 段算出（lld 的代码段文件偏移不按页对齐）。规则数组预留与初始规则同样多（至少 256K 条）的空间，每秒检查映射变化，为新 `dlopen` 的库补规则。
-- **验证**（arm64 VM，6.8）：`-fomit-frame-pointer` 编译的 oncpu_demo，帧指针回溯只得到 `__libc_start_main → path_a_middle → path_a_leaf`（中间一层靠 LR 补回），`--unwind dwarf` 得到完整的 `__libc_start_call_main → main → path_a_outer → path_a_middle → path_a_leaf`，比例 262:134。C demo 全套校验（oncpu、offcpu、wakeup、offwake、pagefault、mutex、无帧记录叶子、C++、JIT、uprobe、USDT）在 `UFG_FLAGS="--unwind dwarf"` 下全部通过。帧指针构建的程序经 libc `qsort` 回调时两种方式一致（Ubuntu 的 arm64 libc 保留帧记录）；BPF 平均每次运行约 165ns，与帧指针回溯相当。
-  x86_64（AWS t3.nano，内核 7.0，Ubuntu 24.04）：同一 demo 帧指针回溯只得到 `path_a_middle → path_a_leaf`，`--unwind dwarf` 得到 `_start → __libc_start_main → [libc] → main → path_a_outer → path_a_middle → path_a_leaf`（260:134）；C demo 全套在 dwarf 下除计时比例（这台 2 核小机器上 perf 自己的比例也只有 1.67）外全部通过。Ubuntu 24.04 的 libc 已开启帧指针，经 `qsort` 回调的栈两种方式一致。
-- **校验器开销**：最初的二分查找写成 if/else，每一步校验器都要分别探索两条路径，嵌在 `bpf_loop` 回调里的 24 步查找使 oncpu 程序的校验指令数达到 379,420 条（帧指针版本 218 条）；在 412MB 内存的 x86 机器上，校验器本身耗尽了内核内存（不可回收的 slab 约 270MB），ufg 被 OOM 杀掉。改成不带分支的算术更新（`search_step`，空 asm 防止编译器变回条件跳转）后降到 2,385 条。
-- **停止原因**：`--unwind dwarf` 结束时打印每种停止原因的次数（`Unwind (dwarf): end=…`）：`end` 是正常到达栈底；`read_ra` / `read_fp` 是栈内容读不出来（例如内存紧张时栈页被换出，BPF 只能做不缺页的读取，帧指针回溯同样会截断）；`no_rule` 是按帧指针走的步数；`bad_cfa`、`fp_step`、`lr_not_leaf` 说明规则或栈内容不可信。x86 小机器上同时运行 perf stat 时，major 缺页的栈偶尔在 `read_ra` 处截断，帧指针回溯在同样条件下也有少量截断。
-- **限制**：只展开 `-p` / `-t` 指定的进程；每进程至多 256 个可执行映射；没有 `.debug_frame`（只在调试文件里有的帧信息）与 vdso 的规则，这些代码按帧指针走。
+- **Rule generation** (`internal/unwind`): parse the CIEs/FDEs of `.eh_frame` and run the CFA instructions to get the full row table (identical row by row to `llvm-dwarfdump --eh-frame`: about 54,000 rows across the arm64 and x86_64 Ubuntu 22.04 libcs), then compress it per architecture into 16-byte rules: the CFA as SP or FP plus an offset, where the return address and saved FP sit relative to the CFA, plus two special rules, x86_64 PLT stubs (the CFA expression `RSP+8+((RIP&15)>=11?8:0)`) and the bottom of the stack (return address undefined). Rows that cannot be expressed (DWARF expressions, other base registers; about 0.03% in libc) are recorded as "no rule".
+- **BPF side** (`bpf/unwind.h`): `unwind_entries` is an array of every file's rules end to end; `unwind_procs` holds per process the address ranges, load biases and rule segments of executable mappings. Each step binary searches the mapping, then the rule (frame 0 by PC, later frames by return address minus 1, so functions ending in a call don't find the next function), computes the CFA, and reads the return address and FP; on arm64 a return address still in x30 is usable only in the innermost frame, with pointer authentication bits stripped. With no rule it takes one frame-pointer step. The caller's CFA must be above the current SP (except for arm64 leaves that have not set up a frame yet), or it stops. Stepping uses `bpf_loop` (5.17+). The result is stored in `ustacks` under a 64-bit hash of the whole stack, with `stack_key.user_stack_id` set to -2 and `user_hash` to the hash; when the innermost frame has no rule, the LR / top of stack is recorded as well and handed to `insertLeafCaller` (JIT leaves).
+- **User space**: rules are generated for each executable (deduplicated by device and inode) in `/proc/<pid>/maps`, opened through `/proc/<pid>/root` (so processes in containers work too); the load bias comes from the executable PT_LOAD segment that intersects the mapped file range (lld's code segment file offsets are not page aligned). The rule array reserves as much room as the initial rules take (at least 256K entries), and mappings are checked every second, adding rules for libraries newly `dlopen`ed.
+- **Verification** (arm64 VM, 6.8): oncpu_demo built with `-fomit-frame-pointer` gives only `__libc_start_main → path_a_middle → path_a_leaf` with the frame-pointer walk (the middle level restored from the LR), and the whole `__libc_start_call_main → main → path_a_outer → path_a_middle → path_a_leaf` with `--unwind dwarf`, ratio 262:134. The whole C demo check suite (oncpu, offcpu, wakeup, offwake, pagefault, mutex, leaves without frame records, C++, JIT, uprobe, USDT) passes under `UFG_FLAGS="--unwind dwarf"`. For frame-pointer builds calling back through libc's `qsort`, both walks agree (Ubuntu's arm64 libc keeps frame records); BPF takes about 165ns per run on average, on par with the frame-pointer walk.
+  x86_64 (AWS t3.nano, kernel 7.0, Ubuntu 24.04): the same demo gives only `path_a_middle → path_a_leaf` with the frame-pointer walk, and `_start → __libc_start_main → [libc] → main → path_a_outer → path_a_middle → path_a_leaf` (260:134) with `--unwind dwarf`; the whole C demo suite passes under dwarf except the timing ratios (perf's own ratio on this small 2-core machine is only 1.67). Ubuntu 24.04's libc has frame pointers on, and stacks through `qsort` callbacks agree between the two walks.
+- **Verifier cost**: the binary search was first written with if/else, so the verifier explored both paths at every step, and the 24-step lookup inside the `bpf_loop` callback took the oncpu program to 379,420 verified instructions (218 for the frame-pointer version); on an x86 machine with 412MB of memory, the verifier itself exhausted kernel memory (about 270MB of unreclaimable slab) and ufg was OOM-killed. Rewritten as branchless arithmetic updates (`search_step`, with an empty asm to stop the compiler turning them back into conditional jumps), it dropped to 2,385.
+- **Stop reasons**: at the end, `--unwind dwarf` prints how often each stop reason occurred (`Unwind (dwarf): end=…`): `end` is reaching the bottom of the stack normally; `read_ra` / `read_fp` mean stack contents could not be read (e.g. stack pages swapped out under memory pressure: BPF can only do reads that don't fault, and frame-pointer walks are truncated the same way); `no_rule` counts frame-pointer steps; `bad_cfa`, `fp_step` and `lr_not_leaf` mean the rules or stack contents were not trustworthy. On the small x86 machine with perf stat running at the same time, stacks of major faults were occasionally cut at `read_ra`, and frame-pointer walks under the same conditions were cut a little too.
+- **Limits**: only the processes given by `-p` / `-t` are unwound; at most 256 executable mappings per process; there are no rules from `.debug_frame` (frame info only in debug files) or for the vdso, so that code is walked by frame pointer.
 
 ---
 
-## 8. 开销与正确性
+## 8. Overhead and correctness
 
-| 风险 | 对策 |
+| Risk | Mitigation |
 |---|---|
-| 栈表哈希冲突（`-EEXIST`） | 计入 `errors[ERR_STACK_COLLISION]`：只丢栈，权重照常计入；`--stack-storage` 可调，默认 16384 |
-| counts map 已满 | 计入 `ERR_COUNTS_FULL`：样本整条丢失。容量随 `--stack-storage` 设为其 4 倍（默认 65536） |
-| 内核栈叶子端混入跟踪框架帧 | tp_btf 程序抓到的内核栈末尾带有 `__bpf_trace_*`、`bpf_trace_run*`、`bpf_prog_*` 等采集器自身的帧。符号化后，在叶子端 8 帧内找到离根最近的框架帧，将其及之后的帧全部去掉（JIT 地址可能被解析成别的名字，所以不能只按名字剥离） |
-| start map 满（线程很多） | 计入 `ERR_START_FULL`；`MAX_THREADS` 默认 65536 |
-| sched_switch 高频 | 过滤放在 `.rodata` 中零开销；文档中给出预估：每次切换约 1–2µs |
-| 采集窗口边界 | 采集开始前已经阻塞、在窗口内被唤醒的线程不会被统计，窗口结束时仍在阻塞的也不会。属于已知偏差，在 Meta 中注明 |
-| PID 命名空间 | key 中是 init ns 的 pid，`-p` 也按 init ns 解释；容器场景后续支持 `--cgroup` |
-| 多次运行间 key 复用 | 每次 record 都重新加载 BPF object，map 是新的 |
+| Stack table hash collisions (`-EEXIST`) | counted in `errors[ERR_STACK_COLLISION]`: only the stack is lost, the weight still counts; `--stack-storage` adjusts it, default 16384 |
+| The counts map is full | counted in `ERR_COUNTS_FULL`: the whole sample is lost. Its size follows `--stack-storage` at 4× (default 65536) |
+| Tracing machinery frames at the leaf of kernel stacks | kernel stacks taken by tp_btf programs end in the collector's own frames, such as `__bpf_trace_*`, `bpf_trace_run*` and `bpf_prog_*`. After symbolization, find the machinery frame nearest the root within 8 frames of the leaf and drop it and everything after (JIT addresses may resolve to other names, so stripping by name alone won't do) |
+| The start map is full (many threads) | counted in `ERR_START_FULL`; `MAX_THREADS` defaults to 65536 |
+| High sched_switch rates | filters in `.rodata` cost nothing; the docs give an estimate: about 1–2µs per switch |
+| Edges of the recording window | threads already blocked before recording starts and woken inside the window are not counted, nor those still blocked when the window ends. A known bias, noted in Meta |
+| PID namespaces | keys hold init-namespace pids, and `-p` is read in the init namespace too; `--cgroup` for containers later |
+| Key reuse across runs | each record reloads the BPF object, so the maps are new |
 
 ---
 
-## 9. 自定义探针与智能规划
+## 9. Custom probes and planning
 
-### 9.1 动机与分层
+### 9.1 Motivation and layers
 
-五种内置图解决的是通用问题。实际排障往往需要「把某个具体事件关联到栈」，例如「谁在触发 TCP 重传」「哪条路径的 fsync 慢」「谁在大量调用 malloc 申请大块内存」。
+The five builtin graphs answer general questions. Real troubleshooting often needs "tie this specific event to stacks", e.g. "who triggers TCP retransmits", "which path has slow fsyncs", "who calls malloc for large blocks".
 
-这类需求分两层处理：
+Such needs are handled in two layers:
 
-| 层 | 职责 | 是否需要大模型 |
+| Layer | Responsibility | Needs a model? |
 |---|---|---|
-| **ProbeSpec + 通用采集器** | 把任意事件 → 栈 → 数值表达出来并执行 | 不需要，这是核心 |
-| **规划器（Planner）** | 把自然语言描述翻译成 ProbeSpec | 可选：配方库覆盖常见场景，大模型覆盖开放式描述 |
+| **ProbeSpec + generic collector** | express and run any event → stack → value | no; this is the core |
+| **Planner** | turn a natural-language description into a ProbeSpec | optional: the recipe library covers common cases, a model covers open-ended descriptions |
 
-**原则：核心永远不依赖大模型。** 大模型只是 ProbeSpec 的一个生成者，和用户手写、配方库处于同等地位。它的输出必须经过与手写 spec 相同的校验。
+**Principle: the core never depends on a model.** A model is just one producer of ProbeSpecs, on the same footing as hand-written specs and the recipe library. Its output must pass the same checks as a hand-written spec.
 
 ```
-自然语言描述 ──► RecipePlanner ──命中──┐
-          └───► LLMPlanner（+工具） ───┴──► ProbeSpec ──► Validator ──► 预探测 ──► 用户确认
-                                          ▲                                       │
-           ufg record -f spec.yaml ───────┘ (手写/复用)                           ▼
-                                                              通用采集器 ──► Profile ──► 渲染
+description ──► RecipePlanner ──hit──┐
+          └───► LLMPlanner (+tools) ──┴──► ProbeSpec ──► Validator ──► precheck ──► user confirms
+                                          ▲                                         │
+           ufg record -f spec.yaml ───────┘ (hand-written / reused)                 ▼
+                                                              generic collector ──► Profile ──► render
 ```
 
 ### 9.2 ProbeSpec
@@ -549,361 +551,362 @@ ufg render -i offwaketime.folded --type offwake -o ow.svg     # 渲染 BCC 的�
 apiVersion: ufg/v1
 name: fsync-latency
 title: "fsync latency by stack"
-probes:                                 # 可以有多个，每个探针在图中有自己的合成根帧
+probes:                                 # one or more; each probe gets its own synthetic root frame in the graph
   - name: fsync
-    entry: kprobe:vfs_fsync_range       # 单点探针只写 entry
-    exit:  kretprobe:vfs_fsync_range    # 有 exit 时才能用 latency 模式
-    # match: [dev, sector]              # 可选：入口与出口按值配对（tracepoint 字段或 argN），默认按线程
+    entry: kprobe:vfs_fsync_range       # single-point probes have only entry
+    exit:  kretprobe:vfs_fsync_range    # latency mode needs an exit
+    # match: [dev, sector]              # optional: pair entries and exits by value (tracepoint fields or argN); by thread by default
 value:
   mode: latency                         # count | latency | arg | retval | field
-  # arg: 2                              # mode=arg：用第 N 个参数（从 1 开始）加权
-  # field: bytes                        # mode=field：tracepoint 字段
-unit: ns                                # 省略时按 mode 推断
+  # arg: 2                              # mode=arg: weight by the Nth argument (from 1)
+  # field: bytes                        # mode=field: a tracepoint field
+unit: ns                                # inferred from mode when omitted
 stack: user+kernel                      # user | kernel | user+kernel
 filter:
   pid: 0
   comm: ""
-  min: 1ms                              # 小于该值的不计
+  min: 1ms                              # smaller values are not counted
 sampling:
-  every: 1                              # 每 N 次事件记录一次，热点函数可以调大；perf 探针为采样周期
-  # freq: 99                            # 只用于 perf 探针：按频率采样（Hz），与 every 二选一
+  every: 1                              # record one in N events, raise for hot functions; the sampling period for perf probes
+  # freq: 99                            # perf probes only: sample by frequency (Hz), instead of every
 palette: io
 ```
 
-**探针类型**
+**Probe types**
 
-| 写法 | 例子 | 说明 | 状态 |
+| Syntax | Example | Notes | Status |
 |---|---|---|---|
-| `kprobe:FUNC` / `kretprobe:FUNC` | `kprobe:tcp_retransmit_skb` | 函数可能被内联，校验阶段会检查 | 已支持（M5） |
-| `uprobe:PATH:SYM` / `uretprobe:PATH:SYM` | `uprobe:/lib/x86_64-linux-gnu/libc.so.6:malloc` | PATH 可以是绝对路径、库名（如 `libc`）或 `pid:1234`（该进程的主程序），见 §9.3 | 已支持（M5） |
-| `tracepoint:CAT:NAME` | `tracepoint:block:block_rq_issue` | ABI 稳定，跨内核版本时优先选用 | 已支持（M5） |
-| `perf:TYPE:EVENT` | `perf:sw:page-faults`、`perf:hw:cache-misses` | TYPE 为 sw / hw，事件见 `ufg probe ls perf`；只用于 count，由内核按周期（`sampling.every`）或频率（`sampling.freq`）采样 | 已支持（M6） |
-| `builtin:NAME` | — | 不作为探针：五种内置图作为 builtin 配方使用（`ufg record --recipe offcpu`），它们的逻辑特殊，不与其他探针混在一个 spec 中 | — |
-| `usdt:PATH:PROVIDER:NAME` | `usdt:/usr/sbin/mysqld:mysql:query__start` | 用户态静态探针（`.note.stapsdt`），PATH 写法同 uprobe | count / latency 已支持；参数（arg）在路线图 |
+| `kprobe:FUNC` / `kretprobe:FUNC` | `kprobe:tcp_retransmit_skb` | the function may be inlined; checked during validation | supported (M5) |
+| `uprobe:PATH:SYM` / `uretprobe:PATH:SYM` | `uprobe:/lib/x86_64-linux-gnu/libc.so.6:malloc` | PATH may be an absolute path, a library name (e.g. `libc`) or `pid:1234` (that process's main program); see §9.3 | supported (M5) |
+| `tracepoint:CAT:NAME` | `tracepoint:block:block_rq_issue` | stable ABI, preferred across kernel versions | supported (M5) |
+| `perf:TYPE:EVENT` | `perf:sw:page-faults`, `perf:hw:cache-misses` | TYPE is sw / hw, events listed by `ufg probe ls perf`; count only, sampled by the kernel by period (`sampling.every`) or frequency (`sampling.freq`) | supported (M6) |
+| `builtin:NAME` | — | not a probe: the five builtin graphs are used as builtin recipes (`ufg record --recipe offcpu`); their logic is special and does not mix with other probes in one spec | — |
+| `usdt:PATH:PROVIDER:NAME` | `usdt:/usr/sbin/mysqld:mysql:query__start` | user static probes (`.note.stapsdt`), PATH as for uprobe | count / latency supported; arguments (arg) on the roadmap |
 
-**取值模式**
+**Value modes**
 
-| mode | 含义 | 适用探针 |
+| mode | Meaning | Probes |
 |---|---|---|
-| `count` | 事件次数 × `sampling.every`；perf 探针按周期采样时 × 周期，按频率采样时为样本数 | 全部 |
-| `latency` | 入口到返回的耗时，**栈在入口时抓取** | entry + exit 成对（见下表） |
-| `arg` | 第 N 个参数的值（1–6，例如 malloc 的 size） | kprobe / uprobe |
-| `retval` | 返回值（例如 read 读到的字节数）；负值（`-errno`）不计入 | kretprobe / uretprobe |
-| `field` | tracepoint 字段（例如 `bytes`），只接受 1/2/4/8 字节的整数 | tracepoint |
+| `count` | events × `sampling.every`; for perf probes × the period when sampling by period, samples when sampling by frequency | all |
+| `latency` | time from entry to return, **with the stack taken at entry** | entry + exit pairs (see the table below) |
+| `arg` | the value of the Nth argument (1–6, e.g. malloc's size) | kprobe / uprobe |
+| `retval` | the return value (e.g. bytes read by read); negative values (`-errno`) are not counted | kretprobe / uretprobe |
+| `field` | a tracepoint field (e.g. `bytes`); 1/2/4/8-byte integers only | tracepoint |
 
-`sampling.every > 1` 只用于 count（其他取值无法按跳过的次数补偿）；`filter.min/max` 不用于 count，latency 写时长，其他写整数。
+`sampling.every > 1` is for count only (other values can't be compensated for skipped events); `filter.min/max` don't apply to count, take durations for latency and integers otherwise.
 
-**latency 的入口 / 出口配对**（按线程配对，入口与出口可以是不同类型）
+**Pairing entries and exits for latency** (paired by thread; entry and exit may be of different types)
 
-| 入口 | 可用的出口 | 例子 |
+| Entry | Possible exits | Example |
 |---|---|---|
-| kprobe | kretprobe、kprobe、tracepoint | `vfs_fsync_range` → `kretprobe:vfs_fsync_range` |
-| uprobe | uretprobe、uprobe、usdt | `uprobe:libc:fsync` → `uretprobe:libc:fsync` |
-| usdt | usdt、uprobe、uretprobe | `usdt:mysqld:mysql:query__start` → `usdt:mysqld:mysql:query__done` |
-| tracepoint | tracepoint、kprobe、kretprobe | `raw_syscalls:sys_enter` → `raw_syscalls:sys_exit` |
+| kprobe | kretprobe, kprobe, tracepoint | `vfs_fsync_range` → `kretprobe:vfs_fsync_range` |
+| uprobe | uretprobe, uprobe, usdt | `uprobe:libc:fsync` → `uretprobe:libc:fsync` |
+| usdt | usdt, uprobe, uretprobe | `usdt:mysqld:mysql:query__start` → `usdt:mysqld:mysql:query__done` |
+| tracepoint | tracepoint, kprobe, kretprobe | `raw_syscalls:sys_enter` → `raw_syscalls:sys_exit` |
 
-入口不能是返回探针。一行式写法中 kprobe / uprobe 省略 `--exit` 时，自动配上同一函数的 kretprobe / uretprobe；usdt 是函数中间的一个点，没有「对应的返回」，必须给出 `--exit`。入口和出口不在同一线程上时（如块设备请求：在进程里下发，在中断里完成），用 `match` 按值配对：一到两个键，每个是 tracepoint 字段名或 `argN`，入口和出口各自按同名读出，值相等的配成一对，例如 `match: [dev, sector]`。
+The entry cannot be a return probe. In the one-line form, a kprobe / uprobe without `--exit` is paired with the kretprobe / uretprobe of the same function; a usdt is a point in the middle of a function with no "matching return", so it needs `--exit`. When entry and exit are not on the same thread (as with block device requests: issued in the process, completed in an interrupt), `match` pairs them by value: one or two keys, each a tracepoint field name or `argN`, read by the same name at entry and exit, pairing the ones whose values are equal, e.g. `match: [dev, sector]`.
 
-**已验证的组合**（Ubuntu 22.04 / 内核 6.8 / arm64，数值与理论值一致，详见 §2.5）：
+**Verified combinations** (Ubuntu 22.04 / kernel 6.8 / arm64, values matching theory; details in §2.5):
 
-| 探针 | count | latency | arg | retval | field |
+| Probe | count | latency | arg | retval | field |
 |---|---|---|---|---|---|
-| kprobe / kretprobe | ✓ | ✓（kprobe → kretprobe） | ✓ | ✓ | — |
-| uprobe / uretprobe | ✓ | ✓（uprobe → uretprobe） | ✓ | 未单独验证 | — |
-| tracepoint | ✓ | ✓（tracepoint → tracepoint） | — | — | ✓ |
-| usdt | ✓（有 / 无信号量，多位置） | ✓（usdt → usdt） | 未支持 | — | — |
+| kprobe / kretprobe | ✓ | ✓ (kprobe → kretprobe) | ✓ | ✓ | — |
+| uprobe / uretprobe | ✓ | ✓ (uprobe → uretprobe) | ✓ | not separately verified | — |
+| tracepoint | ✓ | ✓ (tracepoint → tracepoint) | — | — | ✓ |
+| usdt | ✓ (with / without semaphore, several locations) | ✓ (usdt → usdt) | not supported | — | — |
 
-跨类型的 latency 配对（如 tracepoint → kretprobe）由同一套程序实现，尚未单独验证。上表在 arm64（内核 6.8）与 x86_64（内核 7.0）上都已验证。
+Latency pairs across types (e.g. tracepoint → kretprobe) are implemented by the same programs and verified separately in §2.5. The table above is verified on both arm64 (kernel 6.8) and x86_64 (kernel 7.0).
 
-> **系统调用入口 tracepoint**：较新的内核（实测 7.0）中，`sys_enter_write`、`sys_enter_openat` 等带用户缓冲区或字符串参数的事件会把用户内存的内容一并记录（`__data_loc` 字段），挂在上面的 BPF 程序只能看到一小部分事件。环境检查对这类事件给出警告；需要完整计数时用 `sys_exit_*`、`raw_syscalls:sys_enter` 或对应的 kprobe。
+> **Syscall entry tracepoints**: on newer kernels (seen on 7.0), events with user buffer or string arguments such as `sys_enter_write` and `sys_enter_openat` record the user memory contents as well (`__data_loc` fields), and BPF programs attached to them see only a small part of the events. The environment check warns about such events; for complete counts use `sys_exit_*`, `raw_syscalls:sys_enter` or the matching kprobe.
 
-### 9.3 通用 BPF 程序（`bpf/probe.bpf.c`）
+### 9.3 The generic BPF programs (`bpf/probe.bpf.c`)
 
-用一组**预编译**的通用程序覆盖所有 ProbeSpec，不在目标机上编译，保住单二进制和 CO-RE。
+A set of **precompiled** generic programs covers every ProbeSpec, so nothing is compiled on the target machine and the single binary and CO-RE are preserved.
 
-| 程序 | 段 | 作用 |
+| Program | Section | Role |
 |---|---|---|
-| `kp_event` | `kprobe` | count / arg 模式：抓栈并累加 |
-| `kp_entry` / `kp_exit` | `kprobe` / `kretprobe` | latency / retval：入口把 `{ts, stack_key}` 存入 `start[tid]`，返回时取出并累加 |
-| `up_event` / `up_entry` / `up_exit` | `uprobe` / `uretprobe` | 同上，用于用户态 |
-| `tp_event` | `tracepoint` | count / field 模式 |
+| `kp_event` | `kprobe` | count / arg modes: take the stack and add |
+| `kp_entry` / `kp_exit` | `kprobe` / `kretprobe` | latency / retval: the entry stores `{ts, stack_key}` in `start[tid]`, the return takes it and adds |
+| `up_event` / `up_entry` / `up_exit` | `uprobe` / `uretprobe` | the same, for user space |
+| `tp_event` | `tracepoint` | count / field modes |
 
-关键实现点：
+Key points:
 
-- **挂载位置在运行时决定**：同一个 kprobe 程序可以用 `link.Kprobe(sym, prog)` 挂到任意函数上；uprobe 用 `link.OpenExecutable(path).Uprobe(sym, prog)`。
-- **多个探针**：每个探针单独加载一份 object，探针下标（`probe_id`）和取值参数写在各自的 `.rodata` 中；第一份之外的 object 用 cilium/ebpf 的 `MapReplacements` 共用第一份的 map（栈表、聚合表、入口表、丢失计数），结果都在同一个 `counts` 里。渲染时 `probe_id` 转成合成根帧 `[probe:fsync]`。（实现时放弃了原定的 attach cookie：cookie 需要 5.15+，旧内核仍要走「每探针一份」的路径；统一走这一条，各探针还能有不同的 tracepoint 字段偏移。程序本身很小，多加载几份的开销可以忽略。）
-- **参数读取**：`arg_index` 写在 `.rodata`，程序内 `switch` 到第 n 个参数寄存器，用 `bpf_probe_read_kernel` 读取（直接解引用时 clang 会把 switch 合并成「ctx + 计算出的偏移」，校验器不允许）。寄存器位置与架构相关，bpf2go 按 `-target amd64,arm64` 分别生成；仓库里的 `vmlinux.h` 来自 arm64，x86_64 的 `struct pt_regs` 按内核布局自行声明。x86 的 `__x64_sys_*` 只有一个参数（指向用户态寄存器），按参数取值时应改用 `tracepoint:syscalls:sys_enter_*` 的字段，校验阶段会提示。
-- **tracepoint 字段**：用户态解析 `/sys/kernel/tracing/events/CAT/NAME/format`，得到字段的偏移和大小，写进 `.rodata`；程序内用 `bpf_probe_read_kernel(ctx + off)` 读取，宽度限定为 1/2/4/8 字节。
-- **采样**：`sampling.every > 1` 时用 per-CPU 计数器，每 N 次才抓一次栈，用来压低热点函数的开销。
-- **key**：在 `stack_key` 基础上加一个 `__u32 probe_id`，Go 侧仍走统一的读取和符号化流程。
-- **latency 配对**：入口表的键是 `{k[2], probe_id}`：默认 `k[0]` 是 tid；有 `match` 时是从入口 / 出口读出的值（各自一组 rodata 说明从哪个参数或字段读）。入口表是 LRU：按值配对时有的入口永远等不到出口（例如请求被合并），不能占满表。出口不做 pid / comm 过滤，只有被放行的入口才有记录。入口在抓栈之后才取时间戳，不把抓栈的开销算进耗时；先挂出口再挂入口。同一线程上递归或嵌套调用同一函数时，内层入口会覆盖外层。
-- **perf 探针**：`pe_event`（perf_event 类型）挂在每个 CPU 上打开的 perf 事件上，每个样本记 `event_weight`（按周期采样时为周期，按频率采样时为 1）；采样在内核里完成，不用 `sample_every`。与 on-cpu 图一致，idle 默认不计入。只有一个 `perf:sw:cpu-clock` 探针且按频率采样时，记下频率，渲染时把样本数换算成 CPU 时间。
-- **uprobe 入口的调用者**：uprobe 在函数第一条指令上触发，函数还没建立帧记录，它的调用者只在返回地址里。arm64 上就是已经记录的 LR；x86_64 上入口处的 `[sp]` 就是返回地址，BPF 读出后同样交给 `insertLeafCaller`（§7.3）。uretprobe 不做这一步。
-- **中断上下文与自身**：事件常在中断上下文中触发，当前任务可能是 idle，因此不像调度类图那样默认丢弃 tid 0。全系统采集（未指定 pid/tid）时排除 ufg 自己：它在采集期间遍历 map、读 /proc 预取符号，会大量触发 vfs_read、rcu 等常见函数。
-- **取值过滤**：`filter.min/max` 在内核侧比较（含边界）；retval 与有符号的 tracepoint 字段为负值（如 `-errno`）时不计入。
+- **Attach points are decided at run time**: one kprobe program can be attached to any function with `link.Kprobe(sym, prog)`; uprobes use `link.OpenExecutable(path).Uprobe(sym, prog)`.
+- **Several probes**: each probe loads its own copy of the object, with the probe index (`probe_id`) and value parameters in its own `.rodata`; the objects after the first share the first one's maps (stack table, aggregation table, entry table, loss counters) through cilium/ebpf's `MapReplacements`, so all results land in the same `counts`. At render time `probe_id` becomes the synthetic root frame `[probe:fsync]`. (The originally planned attach cookies were dropped during implementation: cookies need 5.15+, so older kernels would still need the one-object-per-probe path; using that path everywhere also lets probes have different tracepoint field offsets. The programs are small, so loading a few more copies costs next to nothing.)
+- **Reading arguments**: `arg_index` lives in `.rodata`, and the program `switch`es to the nth argument register, read with `bpf_probe_read_kernel` (with a direct dereference clang merges the switch into "ctx + a computed offset", which the verifier rejects). Register locations depend on the architecture, so bpf2go generates per `-target amd64,arm64`; the repository's `vmlinux.h` comes from arm64, so x86_64's `struct pt_regs` is declared by hand following the kernel layout. On x86, `__x64_sys_*` takes a single argument (a pointer to the user registers), so values by argument should use the fields of `tracepoint:syscalls:sys_enter_*` instead; validation says so.
+- **Tracepoint fields**: user space parses `/sys/kernel/tracing/events/CAT/NAME/format` for the field's offset and size and writes them into `.rodata`; the program reads with `bpf_probe_read_kernel(ctx + off)`, with widths limited to 1/2/4/8 bytes.
+- **Sampling**: with `sampling.every > 1`, a per-CPU counter takes a stack only every N events, to keep the overhead of hot functions down.
+- **Key**: `stack_key` plus a `__u32 probe_id`, so the Go side keeps the shared reading and symbolization path.
+- **Latency pairing**: the entry table's key is `{k[2], probe_id}`: by default `k[0]` is the tid; with `match`, the values read at entry / exit (each side with its own set of rodata saying which argument or field to read). The entry table is an LRU: when pairing by value, some entries never see their exit (e.g. merged requests) and must not fill the table. Exits do no pid / comm filtering, since only entries that passed have records. The entry takes its timestamp after taking the stack, so the cost of the stack is not counted in the latency; exits are attached before entries. With recursive or nested calls to the same function on one thread, the inner entry overwrites the outer.
+- **perf probes**: `pe_event` (of type perf_event) is attached to a perf event opened on each CPU, and each sample adds `event_weight` (the period when sampling by period, 1 when sampling by frequency); sampling happens in the kernel, without `sample_every`. As in the on-cpu graph, idle is not counted by default. When there is a single `perf:sw:cpu-clock` probe sampled by frequency, the frequency is recorded so rendering can convert samples to CPU time.
+- **The caller at uprobe entry**: a uprobe fires on the first instruction of a function, before it sets up a frame record, so its caller is only in the return address. On arm64 that is the LR, which is already recorded; on x86_64 `[sp]` at entry is the return address, which BPF reads and likewise hands to `insertLeafCaller` (§7.3). uretprobes skip this.
+- **Interrupt context and ufg itself**: events often fire in interrupt context, where the current task may be idle, so tid 0 is not dropped by default as in the scheduler graphs. System-wide recordings (no pid/tid) exclude ufg itself: while recording it walks maps and reads /proc to prefetch symbols, which hits common functions such as vfs_read and rcu a lot.
+- **Value filters**: `filter.min/max` are compared in the kernel (inclusive); negative retvals and signed tracepoint fields (such as `-errno`) are not counted.
 
-迁移：`pagefault` 等价于 `perf:sw:page-faults` + count 模式，`oncpu` 等价于 `perf:sw:cpu-clock` 按频率采样，曾作为配方 `page-faults`、`cpu` 提供，并在 C demo 上与内置图对比过结果一致；之后这两个配方改为直接指向内置图（§9.4）。内置图的命令（`ufg record oncpu|pagefault`）保留不变。
+Migration: `pagefault` is equivalent to `perf:sw:page-faults` + count mode, and `oncpu` to `perf:sw:cpu-clock` sampled by frequency. They were once offered as the recipes `page-faults` and `cpu`, checked against the builtin graphs on the C demos with the same results; those two recipes were later changed to point at the builtin graphs directly (§9.4). The builtin graph commands (`ufg record oncpu|pagefault`) are unchanged.
 
-**USDT**：从 ELF 的 `.note.stapsdt` 读出每个探针的位置、信号量和参数描述（与 libbpf 相同：地址按 `.stapsdt.base` 校正，位置按可执行段换算成文件偏移，信号量按所在节换算），在每个位置上按文件偏移挂 uprobe，复用 `kp_*` 程序。同一 provider:name 展开在多处时每处一个 link。带信号量的探针把信号量的文件偏移交给内核（`ref_ctr_offset`，4.20+），内核在挂载期间把它加一，程序才会执行探针处的代码。USDT 位于函数中间，不做 uprobe 入口的补帧。参数（如 `-4@%edi`）需要按架构解码寄存器与内存操作数，尚未支持。
+**USDT**: each probe's location, semaphore and argument descriptions are read from the ELF's `.note.stapsdt` (as libbpf does: addresses adjusted by `.stapsdt.base`, locations converted to file offsets by the executable segment, semaphores by their section), and a uprobe is attached by file offset at each location, reusing the `kp_*` programs. A provider:name expanded in several places gets one link per place. For probes with semaphores the semaphore's file offset is handed to the kernel (`ref_ctr_offset`, 4.20+), which increments it while attached, so the program runs the code at the probe. USDT probes sit in the middle of functions, so the uprobe entry caller fix is not applied. Arguments (such as `-4@%edi`) need decoding of register and memory operands per architecture, not supported yet.
 
-**uprobe 的目标（PATH）**：绝对路径；库名或程序名（如 `libc`，指定 `-p` 时在该进程的内存映射中找，否则在系统库目录和 PATH 中找，忽略单独的 `.debug` 文件）；或 `pid:N`（该进程的主程序）。uprobe 只认文件本身的符号表：被 strip 的文件只能挂导出符号，单独的调试文件帮不上忙。
+**uprobe targets (PATH)**: an absolute path; a library or program name (such as `libc`, looked up in the process's memory mappings when `-p` is given, otherwise in the system library directories and PATH, ignoring separate `.debug` files); or `pid:N` (that process's main program). uprobes only use the file's own symbol tables: stripped files can only be probed at exported symbols, and separate debug files don't help.
 
-### 9.4 配方库（`internal/recipe/recipes/*.yaml`，go:embed 内置）
+### 9.4 The recipe library (`internal/recipe/recipes/*.yaml`, embedded with go:embed)
 
-配方是带元数据和参数的 ProbeSpec 模板。spec 写成文本模板，参数在解析前代入，因此整数、时长等参数可以直接出现在 YAML 的数值位置：
+A recipe is a ProbeSpec template with metadata and parameters. The spec is a text template, with parameters filled in before parsing, so integer, duration and other parameters can appear in numeric positions in the YAML:
 
 ```yaml
 apiVersion: ufg/v1
 kind: Recipe
 name: fsync-latency
-summary: 哪条代码路径的 fsync 慢
-description: |                  # 读图方法与局限，ufg recipes show 时显示
-  fsync 与 fdatasync 系统调用从进入到返回的时间……
-keywords: [fsync, fdatasync, 刷盘, 落盘, sync, 持久化, 写入慢, ...]
-requires: {kernel: "5.5", note: "其他条件的说明"}   # 可选
+summary: which code paths have slow fsyncs
+description: |                  # how to read the graph and its limits; shown by ufg recipes show
+  Time from entering to returning from the fsync and fdatasync syscalls...
+keywords: [fsync, fdatasync, flush, durability, 刷盘, 落盘, sync, 持久化, ...]
+requires: {kernel: "5.5", note: "other conditions"}   # optional
 params:
-  min: {type: duration, default: "0", help: 只统计不短于它的调用，例如 1ms}
+  min: {type: duration, default: "0", help: "count only calls at least this long, e.g. 1ms"}
 spec: |
   probes:
     - name: fsync
       entry: tracepoint:syscalls:sys_enter_fsync
       exit:  tracepoint:syscalls:sys_exit_fsync
-    # 另有 fdatasync 一个探针
+    # plus one probe for fdatasync
   value: {mode: latency}
   filter: {min: {{ .min }}}
   stack: user+kernel
   palette: io
 ```
 
-或者 `builtin: offcpu`，指向内置火焰图（没有 spec 与参数）。
+Or `builtin: offcpu`, pointing at a builtin flame graph (no spec, no parameters).
 
-- **参数**：类型为 int、duration、string，先按类型校验再代入；string 只允许字母、数字和 `_ . / + @ : -`，不能借引号、换行、花括号改动 spec 的结构。代入后的 spec 走与手写 spec 完全相同的解析、校验与环境检查。pid / tid / comm、栈类型等由 record 的通用参数给出，不作为配方参数。
-- **requires**：`kernel` 是最低内核版本，采集前与 `/proc/sys/kernel/osrelease` 比较，不满足时直接说明原因；tracepoint、内核函数是否存在由 spec 的环境检查负责；`note` 是其他条件的说明（如硬件计数器），采集时打印。
-- **加载时校验**：每个配方在加载时用默认参数代入一次，模板或 spec 有错时单元测试失败。
+- **Parameters**: of type int, duration or string, checked by type before being filled in; strings allow only letters, digits and `_ . / + @ : -`, so quotes, newlines and braces cannot change the spec's structure. The filled-in spec goes through exactly the same parsing, validation and environment checks as a hand-written one. pid / tid / comm, stack kinds and the like come from record's common flags, not recipe parameters.
+- **requires**: `kernel` is the minimum kernel version, compared with `/proc/sys/kernel/osrelease` before recording, explaining the reason when it is not met; whether tracepoints and kernel functions exist is up to the spec's environment check; `note` describes other conditions (such as hardware counters) and is printed when recording.
+- **Validation at load time**: every recipe is filled in once with its default parameters when loaded, so errors in a template or spec fail the unit tests.
 
-首批配方（`ufg recipes`）：
+Recipes (`ufg recipes`):
 
-| 配方 | 探针 | 取值 | 参数 |
+| Recipe | Probes | Value | Parameters |
 |---|---|---|---|
 | tcp-retransmit | `tracepoint:tcp:tcp_retransmit_skb` | count | — |
 | syscall-latency | `raw_syscalls:sys_enter` → `sys_exit` | latency | min |
-| fsync-latency | `syscalls:sys_enter_fsync` → `sys_exit_fsync`、`sys_enter_fdatasync` → `sys_exit_fdatasync` | latency | min |
-| block-io-latency | `block:block_rq_issue` → `block_rq_complete`，`match: [dev, sector]` | latency | min |
-| malloc-bytes | `uprobe:{{lib}}:malloc` | arg 1（字节） | lib（默认 libc） |
-| mmap-growth | `syscalls:sys_enter_mmap` | field len（字节） | — |
-| futex-wait | `kprobe:futex_wait` → kretprobe（5.16+） | latency | min |
-| direct-reclaim | `vmscan:mm_vmscan_direct_reclaim_begin` → `end`（direct）、`mm_vmscan_memcg_reclaim_begin` → `end`（memcg，cgroup 达到内存上限） | latency | — |
-| cache-misses | `perf:hw:cache-misses`（需要硬件计数器） | count | period |
+| fsync-latency | `syscalls:sys_enter_fsync` → `sys_exit_fsync`, `sys_enter_fdatasync` → `sys_exit_fdatasync` | latency | min |
+| block-io-latency | `block:block_rq_issue` → `block_rq_complete`, `match: [dev, sector]` | latency | min |
+| malloc-bytes | `uprobe:{{lib}}:malloc` | arg 1 (bytes) | lib (default libc) |
+| mmap-growth | `syscalls:sys_enter_mmap` | field len (bytes) | — |
+| futex-wait | `kprobe:futex_wait` → kretprobe (5.16+) | latency | min |
+| direct-reclaim | `vmscan:mm_vmscan_direct_reclaim_begin` → `end` (direct), `mm_vmscan_memcg_reclaim_begin` → `end` (memcg, a cgroup at its memory limit) | latency | — |
+| cache-misses | `perf:hw:cache-misses` (needs hardware counters) | count | period |
 | context-switches | `perf:sw:context-switches` | count | every |
-| cpu / page-faults | 内置图 oncpu / pagefault | — | 内置图的参数（`-F`、`--include-idle`；`--fault`、`--period`） |
-| offcpu / wakeup / offwake | 内置图 | — | 内置图的参数 |
+| cpu / page-faults | the builtin graphs oncpu / pagefault | — | the builtin graphs' flags (`-F`, `--include-idle`; `--fault`, `--period`) |
+| offcpu / wakeup / offwake | builtin graphs | — | the builtin graphs' flags |
 
-cpu、page-faults 起初是等价的 spec（`perf:sw:cpu-clock` 按频率采样、`perf:sw:page-faults` 计数，参数 freq / every），后来改成指向内置图：两者采的是同一个东西，内置图还多了 idle 过滤、major / minor 之分，`ufg recipes` 里也应当显示为内置图。代价是 `--set freq=` / `--set every=` 不再可用，报错时指向内置图的参数。perf 软件事件的 spec 路径仍由 `TestPerfSpecCPU`、`TestPerfSpecPageFaults`（原来的两个配方 spec）覆盖。
+cpu and page-faults started as equivalent specs (`perf:sw:cpu-clock` sampled by frequency, `perf:sw:page-faults` counted, with params freq / every) and were later pointed at the builtin graphs: both record the same thing, the builtin graphs also have idle filtering and the major / minor split, and `ufg recipes` should show them as builtin graphs. The cost is that `--set freq=` / `--set every=` no longer work, and the error points at the builtin graphs' flags. The spec path for perf software events is still covered by `TestPerfSpecCPU` and `TestPerfSpecPageFaults` (the two former recipe specs).
 
-> **block-io-latency 的局限**：栈是下发时（`block_rq_issue`）的栈。同步 I/O 多在发起的进程里下发，栈指向业务代码；缓冲写、预读与合并后的请求常由 kworker、jbd2 等内核线程下发，栈只到内核。准确的提交栈在 `block_bio_queue`，但 bio 会合并进 request，按扇区配对会有一部分对不上，因此先用 issue → complete。
+> **Limits of block-io-latency**: the stack is the one at issue time (`block_rq_issue`). Synchronous I/O is mostly issued in the process that started it, so the stack points at application code; buffered writes, readahead and merged requests are often issued by kernel threads such as kworker and jbd2, with kernel-only stacks. The accurate submission stack is at `block_bio_queue`, but bios get merged into requests, and pairing by sector would miss some, so issue → complete comes first.
 >
-> **futex-wait** 用 `futex_wait` 的 kprobe，而不是 `syscalls:sys_enter_futex`：后者混着 WAIT、WAKE 等操作，要区分就需要按字段等值过滤（`op == FUTEX_WAIT`），这是 spec 尚未提供的功能。`futex_wait` 在 5.16 拆分 futex 代码后成为独立的非 static 函数。
+> **futex-wait** uses a kprobe on `futex_wait` rather than `syscalls:sys_enter_futex`: the latter mixes WAIT, WAKE and other operations, and telling them apart needs filtering on field equality (`op == FUTEX_WAIT`), which specs don't offer yet. `futex_wait` became a separate non-static function when the futex code was split up in 5.16.
 
-**RecipePlanner**（`recipe.PlanFor`，不依赖大模型）：按关键词给每个配方打分。中文关键词按子串匹配，分数是字数（越长越具体）；英文关键词按单词匹配，4 个字母以上的词允许词尾变化（retransmits 匹配 retransmit），每个词 2 分；配方名中的单词也算关键词。最高分明显领先（至少是第二名的 1.5 倍）时直接选中，否则列出最多 3 个候选；低于 2 分视为没有命中。单元测试是一组「描述 → 期望配方」的用例，包括应当给出多个候选（「内存一直在涨」）与应当不命中的描述。`recipe.Search`（`ufg recipes search` 与模型的 `search_recipes` 工具）用同样的打分，但没有 2 分的线：搜索是主动查找，单字「锁」也应当找到 futex-wait；分数线只决定 `ufg plan` 是否替用户选配方。
+**RecipePlanner** (`recipe.PlanFor`, no model): scores each recipe by keywords. Chinese keywords match as substrings and score their length in characters (longer is more specific); English keywords match whole words, words of 4+ letters allowing inflected endings (retransmits matches retransmit), 2 points per word; the words of the recipe name count as keywords too. Generic words (stall, slow, latency, ...) score half. When the top score clearly leads (at least 1.5× the second), it is picked; otherwise up to 3 candidates are listed; below 2 points counts as no match. The unit tests are a set of "description → expected recipe" cases, in Chinese and English, including descriptions that should give several candidates ("内存一直在涨", "memory keeps growing") and ones that should match nothing. `recipe.Search` (`ufg recipes search` and the model's `search_recipes` tool) uses the same scoring without the 2-point threshold: searching is deliberate lookup, so the single character 锁 ("lock") should still find futex-wait; the threshold only decides whether `ufg plan` picks a recipe for the user.
 
-否定（`recipe/negation.go`）：描述先按标点和转折词（但、但是、却、but……）切成小句，否定的小句不参与匹配，`Plan.Ignored` 记下它们，`ufg plan` 会打印出来。「CPU 不高，怀疑在等磁盘」说的是 CPU 不是问题，此前却因 cpu、高两个词选中 cpu 配方。判定只覆盖常见说法：否定词（不、没）后面（跳过太、很、是、那么等程度词）紧跟评价词（高、慢、多、严重……），或否定词之后出现「问题 / 瓶颈」；英文是 not / no / isn't 等之后三个词内出现 high、slow、problem、bottleneck 等。否定词后面不是评价词的（「不动」「不可中断」「上不去」）和正反问句（「是不是锁的问题」「慢不慢」「有没有瓶颈」，否定词两侧是同一个字）都不算。这是规则而不是理解：更绕的说法（「CPU 倒还好」）仍会匹配错，`-i` 可以当场纠正。
+Negation (`recipe/negation.go`): the description is first split into clauses at punctuation and contrastive words (但, 但是, 却, but, ...); negated clauses take no part in matching, `Plan.Ignored` records them and `ufg plan` prints them. "CPU 不高，怀疑在等磁盘" ("CPU is not high, I suspect it waits for the disk") says the CPU is not the problem, yet used to pick the cpu recipe through the words cpu and 高 ("high"). Only common phrasings are covered: a negator (不, 没) directly followed (skipping degree words such as 太, 很, 是, 那么) by a judgement word (高 high, 慢 slow, 多 many, 严重 severe, ...), or 问题 / 瓶颈 ("problem" / "bottleneck") after a negator; in English, high, slow, problem, bottleneck and the like within three words after not / no / isn't and similar. A negator not followed by a judgement word (不动 "not moving", 不可中断 "uninterruptible", 上不去 "won't go up") and A-not-A questions (是不是锁的问题 "is it a lock problem", 慢不慢 "is it slow", 有没有瓶颈 "is there a bottleneck", with the same character on both sides of the negator) don't count. These are rules, not understanding: more roundabout phrasings (CPU 倒还好, "the CPU is actually fine") still mismatch, which `-i` can correct on the spot.
 
-### 9.5 大模型规划器（`LLMPlanner`，可选）
+### 9.5 The model planner (`LLMPlanner`, optional)
 
-**大模型真正发挥作用的地方**：把模糊的症状映射到具体的内核或应用函数，例如「写文件偶尔卡 200ms」→ `vfs_fsync_range` / `jbd2` / `blk_mq`；判断该测计数、延迟还是参数；知道函数在不同内核版本中的名称变化。这些是规则覆盖不全的领域知识。
+**Where a model really helps**: mapping vague symptoms to concrete kernel or application functions, e.g. "writing a file sometimes stalls for 200ms" → `vfs_fsync_range` / `jbd2` / `blk_mq`; judging whether to measure counts, latency or arguments; knowing how function names change across kernel versions. This is domain knowledge that rules can't fully cover.
 
 ```go
 type Planner interface {
     Plan(ctx context.Context, req PlanRequest) (*Plan, error)
 }
 type PlanRequest struct {
-    Description string        // 用户的自然语言描述
-    Target      TargetInfo    // pid、comm、主程序路径（可选）
-    Env         EnvInfo       // 内核版本、架构、BTF 是否可用、权限
+    Description string        // the user's natural-language description
+    Target      TargetInfo    // pid, comm, main program path (optional)
+    Env         EnvInfo       // kernel version, architecture, BTF availability, privileges
 }
 type Plan struct {
     Spec         spec.ProbeSpec
-    Rationale    string        // 为什么选这些探针
+    Rationale    string        // why these probes
     Alternatives []spec.ProbeSpec
     Source       string        // "recipe:tcp-retransmit" | "llm:<model>"
 }
 ```
 
-**约束大模型的四条硬规则**
+**Four hard rules for the model**
 
-1. **只输出 ProbeSpec**，用 JSON Schema 约束输出。**绝不生成 BPF C 代码**，执行能力完全由预编译的通用程序决定。
-2. **通过工具查询真实环境，不凭记忆猜符号：**
+1. **It outputs only ProbeSpecs**, constrained by a JSON Schema. **It never generates BPF C code**: what can run is decided entirely by the precompiled generic programs.
+2. **It queries the real environment through tools instead of guessing symbols from memory:**
 
-   | 工具 | 数据来源 |
+   | Tool | Data source |
    |---|---|
    | `list_kernel_functions(pattern)` | `available_filter_functions` ∩ BTF |
    | `list_tracepoints(pattern)` | `/sys/kernel/tracing/events` |
-   | `get_tracepoint_format(cat, name)` | format 文件 |
-   | `get_function_signature(func)` | BTF（内核）或 DWARF（用户态） |
+   | `get_tracepoint_format(cat, name)` | the format file |
+   | `get_function_signature(func)` | BTF (kernel) or DWARF (user space) |
    | `list_binary_symbols(path or pid, pattern)` | ELF `.symtab` / `.dynsym` |
    | `list_process_libs(pid)` | `/proc/<pid>/maps` |
-   | `search_recipes(query)` | 配方库，优先复用已有配方 |
+   | `search_recipes(query)` | the recipe library, to reuse existing recipes first |
 
-   每个工具都有结果条数上限和模式匹配，避免把几万个符号塞进上下文。
-3. **输出照常校验**：与手写 spec 走同一个 Validator（§9.6）。校验失败时，把错误信息回传给模型重试，最多 3 轮。
-4. **人在回路**：默认展示 Plan（探针、取值模式、理由、预估开销），用户确认后才挂载。`--yes` 跳过确认。
+   Every tool has a result limit and pattern matching, so tens of thousands of symbols don't flood the context.
+3. **Its output is checked as usual**: by the same Validator as hand-written specs (§9.6). When validation fails, the errors go back to the model for another try, at most 3 rounds.
+4. **A human in the loop**: by default the Plan (probes, value mode, rationale, estimated overhead) is shown, and probes are attached only after the user confirms. `--yes` skips the confirmation.
 
-**提供方与隐私**
+**Providers and privacy**
 
-- 实现（M7）：OpenAI 的 Chat Completions 接口（工具调用），直接用 `net/http`，不引入新依赖；遵循 `https_proxy`。
-- `--llm=off|cloud`，默认 `off`，需显式开启。本地模型服务（Ollama、vLLM、llama.cpp、LM Studio）提供同一套接口，所以不另设 `local` 模式：`cloud` 连到 `OPENAI_BASE_URL`（默认 api.openai.com），指向本地服务就是用本地模型，与 OpenAI 官方 SDK 的约定一致（`planner.NewClientFromEnv`）：
-  - 地址是 api.openai.com 时，`OPENAI_API_KEY` 必需，模型默认 `gpt-5`。
-  - 其他地址：`OPENAI_API_KEY` 可选，设了就原样发送（用户自己把地址指向了这个服务；本地服务不需要时应 unset，README 有提示），没设就不带 Authorization 头（Ollama、本地 vLLM 默认不校验）。没有通用的默认模型：`--llm-model` 与 `UFG_LLM_MODEL` 都没给时 `GET /models`，恰好一个就用它，多个则报错并列出，零个或连不上也报错。
-  - 本地模型的工具调用能力参差不齐，交出的方案同样要过校验（§9.6），所以小模型最多是多重试几次或失败，不会挂上非法的探针。
-- 实际提供的工具：`search_recipes`、`get_recipe`、`list_kernel_functions`、`list_tracepoints`、`get_tracepoint_format`、`get_function_signature`（内核 BTF）、`list_binary_symbols`、`list_usdt_probes`、`list_process_libs`，以及提交方案的 `submit_plan`（spec 的 YAML + 理由）。列表工具默认返回 50 条、最多 200 条，并给出总数。模型调用最多 25 次，提交未通过校验最多 3 次；模型直接回答而不提交时提醒一次。
-- 发送给模型的内容（描述、符号名、进程名、内核版本）先经过脱敏：主机名换成 `<host>`，`/home/<用户>/`、`/Users/<用户>/` 换成 `$USER`，模型提交的 spec 再换回真实值；进程的命令行参数从不发送（`list_process_libs` 只发可执行映射的文件路径）。`--show-prompt` 打印实际发送的每条消息。
+- Implementation (M7): OpenAI's Chat Completions API (tool calling), with plain `net/http` and no new dependencies; honors `https_proxy`.
+- `--llm=off|cloud`, default `off`, so it must be turned on explicitly. Local model servers (Ollama, vLLM, llama.cpp, LM Studio) offer the same API, so there is no separate `local` mode: `cloud` connects to `OPENAI_BASE_URL` (default api.openai.com), and pointing it at a local server means using a local model, following the conventions of OpenAI's official SDKs (`planner.NewClientFromEnv`):
+  - When the address is api.openai.com, `OPENAI_API_KEY` is required and the model defaults to `gpt-5`.
+  - Other addresses: `OPENAI_API_KEY` is optional; if set it is sent as is (the user pointed the address at this service; unset it when a local server doesn't need it, as the README says), and if not there is no Authorization header (Ollama and local vLLM don't check by default). There is no general default model: when neither `--llm-model` nor `UFG_LLM_MODEL` is given, `GET /models`; exactly one is used, several are an error that lists them, and none or no connection are errors too.
+  - Local models vary in how well they call tools, and their plans go through the same checks (§9.6), so a small model at worst retries a few more times or fails; it never attaches an invalid probe.
+- The tools actually offered: `search_recipes`, `get_recipe`, `list_kernel_functions`, `list_tracepoints`, `get_tracepoint_format`, `get_function_signature` (kernel BTF), `list_binary_symbols`, `list_usdt_probes`, `list_process_libs`, and `submit_plan` to hand in a plan (the spec's YAML + rationale). List tools return 50 entries by default, at most 200, with the total. At most 25 model calls, at most 3 submissions that fail validation; when the model answers directly without submitting, it is reminded once.
+- What is sent to the model (descriptions, symbol names, process names, kernel version) is redacted first: the host name becomes `<host>`, `/home/<user>/` and `/Users/<user>/` become `$USER`, and the spec the model submits is mapped back to real values; process command-line arguments are never sent (`list_process_libs` sends only file paths of executable mappings). `--show-prompt` prints every message actually sent.
 
-**交互式规划**（`ufg plan --llm cloud -i`）：规划循环是一个可以继续的会话（`planner.Session`）：`Next` 让对话继续到模型交出一份通过校验的方案；`Revise` 把用户的修改意见作为新的 user 消息接在同一段对话后面；`Check` 在本地校验用户手工编辑的 YAML（不调用模型），`Edited` 记下编辑结果，在下一次 `Revise` 时一并告诉模型。一次性的 `Plan()` 就是 `Start().Next()`，不带 `-i` 时行为不变。
+**Interactive planning** (`ufg plan --llm cloud -i`): the planning loop is a conversation that can continue (`planner.Session`): `Next` continues until the model hands in a plan that passes validation; `Revise` appends the user's requested changes as a new user message to the same conversation; `Check` validates YAML the user edited by hand, locally (no model call), and `Edited` records the edit so the next `Revise` tells the model about it. The one-shot `Plan()` is just `Start().Next()`; without `-i` the behavior is unchanged.
 
-- 提问：交互模式下多提供一个 `ask_user` 工具（问题 + 可选的选项），系统提示词补充「描述有歧义且影响探针选择时才问，第一版方案前最多问两个，能用工具查到的不问；方案被采纳后用户可能要求修改，届时提交完整的新 spec」。模型直接用文字提问（不调用工具）时，也把文字交给用户回答，而不是像非交互模式那样提醒它提交。问题和选项里的占位符换回真实值再显示，用户的回答脱敏后再发送。
-- 会话要继续，所以一轮回复中的**每个**工具调用都必须有对应的 tool 消息（否则下一次请求会被 API 拒绝）。原来的循环在 `submit_plan` 通过时立即返回，现在先处理完这一轮的全部调用：通过的提交回复 accepted，同一轮里多余的提交回复 ignored。
-- 终端（`cmd/ufg/plan_interactive.go`）：方案列成表（每个探针的名字、类型、入口、出口、配对键，下面是取值、单位、栈、过滤条件），附理由、警告和累计 token；`y` 采用（`--run` 时不再二次确认）、`e` 用 `$VISUAL`/`$EDITOR` 编辑、`q` 放弃、其他输入作为修改意见。修改失败（网络、校验多次不过）时保留上一份方案，可以重试。Ctrl-C 保存最后一份通过校验的方案后退出（退出码 130），信号处理在进入采集前撤销，不影响 `record` 自己的 Ctrl-C。标准输入不是终端时拒绝 `-i`。
-- 测试：用假的 OpenAI 服务覆盖「工具提问 → 文字提问 → 提交 → 修改意见 → 再提交」（核对修改请求中每个工具调用都有回复、用户消息已脱敏）、手工编辑（本地校验不调用模型，之后的修改意见带上编辑后的 spec）、非交互模式不提供 `ask_user`。实测（gpt-5，arm64 VM，用 Python pty 驱动终端）：「打开文件很慢……」得到 raw_syscalls 的延迟方案（4 次调用），提出修改意见后在同一对话中重新提交（第 5 次调用），`y` 后保存，共约 15k token。这次的修改意见（改为按耗时）与原方案相同，模型保留方案并说明。补测：同一描述，第一版仍是 raw_syscalls（统计所有系统调用，3 次调用），审阅时输入「只看 openat，不要所有系统调用」，模型在同一对话中改为 `syscalls:sys_enter_openat` / `sys_exit_openat` 的延迟（第 5 次调用），名字、标题、理由随之更新，共约 16.8k token；保存的方案用 `record -f` 实际采集（6.8 内核）：一个持续 9 秒的 cat 循环期间 4 秒采到 49,778 个事件，cat 的 openat 都在（短命进程的栈无法符号化，见路线图的退出前快照）。
+- Questions: in interactive mode an extra `ask_user` tool (a question + optional choices) is offered, and the system prompt adds "ask only when the description is ambiguous in a way that changes probe choice, at most two questions before the first plan, never anything the tools can look up; after a plan is accepted the user may ask for changes, and then submit a complete new spec". When the model asks in plain text (without the tool), the text is handed to the user to answer too, instead of reminding it to submit as in non-interactive mode. Placeholders in questions and choices are mapped back to real values before display, and the user's answers are redacted before sending.
+- The conversation continues, so **every** tool call in a reply must have a matching tool message (otherwise the next request is rejected by the API). The old loop returned as soon as `submit_plan` passed; now all calls in the round are handled first: an accepted submission is answered accepted, extra submissions in the same round ignored.
+- The terminal (`cmd/ufg/plan_interactive.go`): the plan is shown as a table (each probe's name, kind, entry, exit and pairing keys, followed by value, unit, stack and filters), with the rationale, warnings and cumulative tokens; `y` accepts (`--run` then asks no second time), `e` edits with `$VISUAL`/`$EDITOR`, `q` gives up, anything else is a requested change. When a revision fails (network, repeated validation failures), the previous plan is kept and can be retried. Ctrl-C saves the last plan that passed validation and exits (exit code 130); the signal handler is removed before recording starts, so it doesn't interfere with `record`'s own Ctrl-C. `-i` is refused when stdin is not a terminal.
+- Tests: a fake OpenAI server covers "question by tool → question in text → submit → requested change → submit again" (checking that every tool call in the revision request is answered and the user message is redacted), hand edits (validated locally without a model call, with later requested changes carrying the edited spec), and that non-interactive mode doesn't offer `ask_user`. Live runs (gpt-5, arm64 VM, terminal driven with a Python pty): "opening files is slow..." got a raw_syscalls latency plan (4 calls); after a requested change it resubmitted in the same conversation (the 5th call), and `y` saved it, about 15k tokens in all. That requested change (switch to latency) matched the original plan, and the model kept the plan and said so. Follow-up: the same description again got raw_syscalls first (counting all syscalls, 3 calls); typing "only openat, not every syscall" at review made the model switch, in the same conversation, to the latency of `syscalls:sys_enter_openat` / `sys_exit_openat` (the 5th call), updating name, title and rationale, about 16.8k tokens in all; the saved plan, recorded with `record -f` (kernel 6.8): during a 9-second cat loop, 4 seconds took 49,778 events, all of cat's openat calls included (the stacks of short-lived processes can't be symbolized; see the snapshot before exit on the roadmap).
 
-**方案的三种形式**：模型交出的方案（`submit_plan` 的 `kind`）可以是内置火焰图（类型 + 参数）、配方（名字 + 参数）或自定义探针（ProbeSpec），提示词要求选能回答问题的最简单的一种，并列出每种内置火焰图回答什么问题、能设哪些参数（`planner.builtinReference`）。原来模型只能交 ProbeSpec：内置火焰图用专门的 BPF 程序，写不成 ProbeSpec，模型选不了；用配方时也只能把它展开成 spec，丢掉配方名与参数。
+**Three forms of plan**: the plan the model hands in (the `kind` of `submit_plan`) can be a builtin flame graph (type + flags), a recipe (name + params) or custom probes (a ProbeSpec), and the prompt asks for the simplest form that answers the question, listing what each builtin flame graph answers and which flags it takes (`planner.builtinReference`). Before, the model could only hand in ProbeSpecs: builtin flame graphs use dedicated BPF programs and can't be written as ProbeSpecs, so the model couldn't choose them; and using a recipe meant expanding it into a spec, losing the recipe name and params.
 
-- 内置火焰图的参数表（`planner.builtinFlags`）只含与类型相关的 record 参数：oncpu 的 `-F`、`--include-idle`，offcpu / wakeup / offwake 的 `--state`、`--min-block`、`--max-block`，pagefault 的 `--fault`、`--period`，以及通用的 `--kernel-only` / `--user-only`；按类型检查取值。`-p`、`-d`、`-o` 等来自用户的命令行，模型不能设。`cmd/ufg` 的测试用每种类型的全部参数（合法取值）调用 `runRecord(... -h)`，核对这张表与 record 的实际参数一致。
-- 配方：`recipe.Get`、内核版本（`requires.kernel`）、参数（类型、未知参数），基于探针的配方再对展开后的 spec 做运行环境检查；指向内置火焰图的配方按内置火焰图处理（没有参数）。
-- 保存：自定义探针仍是 `plan-<时间>.yaml`（`ufg record -f`）；内置火焰图与配方一条命令就能复现，保存成 `plan-<时间>.sh`（`exec "${UFG:-ufg}" record … "$@"`，可执行；ufg 不在 PATH 上时用 `UFG=` 指定），追加的参数交给 record。`--run` 时用 `Plan.RecordArgs` 拼出 record 的参数。
-- 交互模式下，关键词匹配命中配方时，配方作为第一版方案（`Session.CheckRecipe`，不调用模型），确认即可；提修改意见时才交给模型，`SeedRecipe` 让第一条修改意见带上「关键词匹配选了配方 X」。没有配置模型服务时用一个总是报错的 Chatter 代替，仍能确认配方。`e` 编辑配方时打开展开后的 spec，编辑后成为自定义探针；内置火焰图没有 YAML，提示改用修改意见。
-- 兼容：没有 `kind` 但有 `spec_yaml` 的提交按自定义探针处理；`Kind` 为空的 Plan 也按自定义探针处理（`IsSpec`）。
-- 实测（gpt-5，arm64 VM，pty 驱动）：「进程经常处于 D 状态，想知道它在等什么」（不命中配方）→ 模型直接交 `offcpu --state D`（2 次调用，约 6.3k token），理由说明了只看 D 状态的取舍；保存的 `.sh` 在 VM 上运行，一个跨越整个采集的 `dd oflag=direct` 的写入等待（`vfs_write → ext4_file_write_iter → …`）出现在图中。「服务偶尔很慢，CPU 不高，怀疑在等磁盘」被关键词匹配到 cpu 配方（见下），`-i` 先显示它（0 token），输入「CPU 不高，这个配方不对。改成内置的 offcpu，只看 D 状态」后模型改为 `offcpu --state D`（1 次调用，约 3.3k token）。不经模型的路径：「fsync 很慢」→ fsync-latency 配方 → `y` → 保存的脚本采到 Python 进程的 fsync 栈。实测中发现保存的脚本写死了 `ufg`，在 ufg 不在 PATH 上的 VM 上无法运行，因此改为 `${UFG:-ufg}`。
-- 实测发现关键词匹配不理解否定，「CPU 不高」命中了 cpu 配方（匹配到 cpu、高）；已修，见 §9.4 的否定规则。修后这条描述不再选 cpu，而是列出 block-io-latency / fsync-latency 两个候选（加 `--llm cloud` 时交给模型）。
+- The flag table of builtin flame graphs (`planner.builtinFlags`) has only the record flags that relate to the type: oncpu's `-F` and `--include-idle`, offcpu / wakeup / offwake's `--state`, `--min-block` and `--max-block`, pagefault's `--fault` and `--period`, and the common `--kernel-only` / `--user-only`; values are checked per type. `-p`, `-d`, `-o` and the like come from the user's command line and can't be set by the model. A `cmd/ufg` test calls `runRecord(... -h)` with every flag of every type (with valid values), checking the table against record's actual flags.
+- Recipes: `recipe.Get`, the kernel version (`requires.kernel`), params (types, unknown params), and for probe-based recipes the environment check of the expanded spec; recipes that point at builtin flame graphs are handled as builtin flame graphs (no params).
+- Saving: custom probes are still `plan-<time>.yaml` (`ufg record -f`); builtin flame graphs and recipes are reproduced by a single command, saved as `plan-<time>.sh` (`exec "${UFG:-ufg}" record … "$@"`, executable; set `UFG=` when ufg is not on PATH), with extra arguments passed on to record. With `--run`, `Plan.RecordArgs` builds record's arguments.
+- In interactive mode, when keyword matching hits a recipe, the recipe is the first plan (`Session.CheckRecipe`, no model call) and can just be confirmed; only a requested change goes to the model, with `SeedRecipe` making the first requested change say "keyword matching chose recipe X". Without a configured model service, a Chatter that always fails stands in, and the recipe can still be confirmed. `e` on a recipe opens the expanded spec, which becomes custom probes once edited; builtin flame graphs have no YAML, so the user is told to request a change instead.
+- Compatibility: a submission without `kind` but with `spec_yaml` is treated as custom probes; a Plan with an empty `Kind` is treated as custom probes too (`IsSpec`).
+- Live runs (gpt-5, arm64 VM, pty driven): "进程经常处于 D 状态，想知道它在等什么" ("the process is often in D state; what is it waiting for", no recipe hit) → the model handed in `offcpu --state D` directly (2 calls, about 6.3k tokens), with a rationale explaining the trade-off of looking only at D state; the saved `.sh` ran on the VM, and the write wait of a `dd oflag=direct` spanning the whole recording (`vfs_write → ext4_file_write_iter → …`) showed in the graph. "服务偶尔很慢，CPU 不高，怀疑在等磁盘" ("the service is sometimes slow, CPU is not high, I suspect it waits for the disk") was matched by keywords to the cpu recipe (see below); `-i` showed it first (0 tokens), and after typing "CPU is not high, this recipe is wrong. Use the builtin offcpu, D state only" the model switched to `offcpu --state D` (1 call, about 3.3k tokens). The path without a model: "fsync 很慢" ("fsync is slow") → the fsync-latency recipe → `y` → the saved script recorded the fsync stacks of a Python process. The live run found that saved scripts hard-coded `ufg` and didn't run on a VM where ufg is not on PATH, hence `${UFG:-ufg}`.
+- The live runs found that keyword matching didn't understand negation: "CPU 不高" hit the cpu recipe (matching cpu and 高). Fixed; see the negation rules in §9.4. After the fix this description no longer picks cpu but lists two candidates, block-io-latency / fsync-latency (handed to the model with `--llm cloud`).
 
-**可复现**：每次规划都保存方案：自定义探针是 `plan-<时间>.yaml`（`ufg record -f` 复用），内置图与配方是 `plan-<时间>.sh`。之后直接复用，不再经过模型。
+**Reproducible**: every planning run saves its plan: custom probes as `plan-<time>.yaml` (reused with `ufg record -f`), builtin graphs and recipes as `plan-<time>.sh`. Later runs reuse them directly, without the model.
 
-**进度与推理强度**：用户报告 `ufg plan --llm cloud` 在「planning with gpt-5...」之后长时间没有任何输出，像卡住了。在 arm64 VM 上逐个计时规划工具：`list_kernel_functions` 约 0.1 秒（读 kallsyms），`get_function_signature` 约 0.03 秒（BTF），其余都在 1 毫秒左右，所以时间都花在模型上：gpt-5 是推理模型，每次调用常要十几秒到一分钟，规划又要好几轮。处理：
+**Progress and reasoning effort**: a user reported that `ufg plan --llm cloud` printed nothing for a long time after "planning with gpt-5...", as if stuck. Timing each planning tool on the arm64 VM: `list_kernel_functions` about 0.1s (reading kallsyms), `get_function_signature` about 0.03s (BTF), the rest about 1ms, so the time is all spent in the model: gpt-5 is a reasoning model, each call often takes ten seconds to a minute, and planning takes several rounds. What was done:
 
-- `LLMPlanner.Progress` 回调报告每一轮的阶段（`waiting` / `reply` / `failed` / `tools`）、模型耗时、这一次的 token、模型调用的工具（名字与截断的参数，还原了脱敏占位符；`submit_plan` 只显示方案形式）。命令行在终端上每秒刷新「[n] waiting for MODEL… Ns」，回复后换成一行 `[n] MODEL 14.2s, 2310+812 tokens → search_recipes(…), …`；工具合计超过 0.5 秒时另报。不是终端时不刷新，只打印每轮的结果行。`ufg explain` 只有一次调用，同样显示等待秒数，最后报告耗时。
-- `--llm-effort` / `UFG_LLM_EFFORT` 作为 `reasoning_effort` 发送（minimal、low、medium、high）。默认不发：一是不确定降低推理对方案质量的影响（应当用评测集比较，§12 第 7 条），二是有的自建服务不认这个字段。
+- An `LLMPlanner.Progress` callback reports each round's stage (`waiting` / `reply` / `failed` / `tools`), the model's time, this call's tokens, and the tools the model called (names and truncated arguments, with redaction placeholders restored; `submit_plan` shows only the plan's form). On a terminal the command line refreshes "[n] waiting for MODEL… Ns" every second and replaces it after the reply with a line `[n] MODEL 14.2s, 2310+812 tokens → search_recipes(…), …`; tools taking more than 0.5s in total are reported separately. Off a terminal there is no refreshing, only each round's result line. `ufg explain` makes a single call, shows the seconds waited as well, and reports the time at the end.
+- `--llm-effort` / `UFG_LLM_EFFORT` is sent as `reasoning_effort` (minimal, low, medium, high). It is not sent by default: for one, the effect of less reasoning on plan quality is unknown (it should be compared on the evaluation set, §12 item 7); for another, some self-hosted servers don't accept the field.
 
-**出方案之后：问是否采集**（`offerRecord`）。原先不带 `--run` 时只打印命令就退出，用户还得复制命令、补上 sudo 再运行；而规划的目的就是采集，出方案之后最自然的下一步是「现在就采吗」。现在的规则（内置图、配方、自定义探针，以及关键词匹配到的配方都一样）：
+**After the plan: ask whether to record** (`offerRecord`). Without `--run`, it used to print the command and exit, and the user had to copy it, add sudo and run it; yet the point of planning is to record, and the natural next step after a plan is "record now?". The rules now (the same for builtin graphs, recipes, custom probes and recipes matched by keywords):
 
-- 标准输入是终端且以 root 运行：显示 `Record now: ufg record …`，并用一句话说明范围（`recordScope`：哪个进程或线程，没写 `-p` / `-t` 就是整机；时长，默认 10s，`-d 0` 为直到 Ctrl-C；输出文件），问 `[y/N]`。默认是不采：挂探针有开销，整机采集尤其如此，需要明确同意。答 `y` 就用同一组参数调用 `runRecord`；其他回答不采，打印命令。
-- 终端但不是 root：不问（问了也采不了），提示用 sudo 运行。
-- 标准输入不是终端（脚本、管道）：不问，行为与原来相同。
-- 命令总是打印到标准输出（询问、提示走标准错误），脚本可以照旧取用。
-- `--run` 不变：配方直接采集，模型生成的方案先问 `[y/N]`，`--yes` 跳过。`-i` 中 `y` 是「采用方案」，之后同样问是否采集，两步分开：采用的方案总会保存，采不采是另一回事。
+- stdin is a terminal and running as root: show `Record now: ufg record …` with a one-sentence scope (`recordScope`: which process or thread, the whole machine when there is no `-p` / `-t`; the duration, 10s by default, until Ctrl-C with `-d 0`; the output file), and ask `[y/N]`. The default is not to record: attaching probes has a cost, system-wide recording especially, which needs explicit consent. `y` calls `runRecord` with the same arguments; any other answer skips recording and prints the command.
+- A terminal but not root: no question (it couldn't record anyway), a hint to run with sudo.
+- stdin is not a terminal (scripts, pipes): no question, as before.
+- The command always goes to stdout (questions and hints to stderr), so scripts can use it as before.
+- `--run` is unchanged: recipes record directly, model plans ask `[y/N]` first, `--yes` skips it. In `-i`, `y` means "accept the plan", and recording is asked separately afterwards: an accepted plan is always saved; recording is another matter.
 
-**解读火焰图**：`ufg explain [--type T] [--freq HZ] [-q 问题] [--lang L] [--dry-run] FILE.folded|FILE.svg`（`internal/explain`）。比生成探针风险更低：模型只输出文字，不挂任何东西。
+**Explaining flame graphs**: `ufg explain [--type T] [--freq HZ] [-q question] [--lang L] [--dry-run] FILE.folded|FILE.svg` (`internal/explain`). Lower risk than generating probes: the model only writes text and attaches nothing.
 
-- 发送的是摘要而不是原始栈：类型与含义（`Types[].Description`）、总量 / 频率 / 时长 / 丢失事件、按根部进程 / 线程帧拆分的占比、叶子的帧类型分布、self 与 total（一条栈里同一函数只算一次，避免递归重复计数）最高的各 20 个函数、最热的 12 条栈（合并相同的栈，占比 < 0.5% 不列，超过 19 帧时保留根部 4 帧、叶子一侧 14 帧，中间写 `…N…`），名字超过 160 字符截断。摘要大小有上限（几 KB），与 profile 的规模无关。
-- 数据质量：`TruncatedUserStacks` 判定不完整的权重超过 20% 时写进摘要，让模型说明根部的调用者可能缺失、建议 `--unwind dwarf`。
-- folded 不记录帧的类型，栈根部的进程 / 线程名读回来是普通帧，会被当成函数，也会让完整性判断全部误判（实测 oncpu_demo 的 folded 判为 100% 不完整）。`profile.InferProcessFrames` 推断：入口函数（`_start`、`start_thread`、`runtime.goexit` 等）之前的一两帧是进程 / 线程名，认出来的名字在不完整的栈根部出现时同样处理；profile 已有进程帧（来自 record）时不改动。
-- 提示词：说明各类型数值的读法（off-CPU 是等待不是工作、多线程时可超过墙钟时间等），要求按「结论 / 热点 / 可能原因（区分数据与推测，给出验证办法）/ 下一步（代码或 ufg 命令、配方）/ 注意事项」作答，不编造摘要中没有的函数和数字，400 字以内；附上内置配方的名字与说明。单轮对话，不提供工具（请求里也不带 `tool_choice`，OpenAI 不接受没有工具的 `tool_choice`）。
-- 输入也可以是 ufg 生成的 SVG（`render.ReadSVG`，按内容识别）。每个帧本来就带 `data-n/s/v/d`（名字、起始偏移、值、深度，供缩放用），按（深度, 起始偏移）排序后，每个帧的父节点是上一层中区间覆盖它的那个（二分查找），节点的 self = 值 − 子节点之和，self > 0 的节点生成一条样本。为此 SVG 补了数据属性：`<g id="frames">` 上的 `data-type`、`data-unit`、`data-freq`（差分图另有 `data-diff`），帧上的 `data-k`（非用户帧：k/j/p/s/u）与 `data-r="w"`（唤醒者）。往返测试：offwake（内核帧、JIT 帧、唤醒者、分隔符、进程帧）SVG → ReadSVG → folded 与原 folded 完全相同。限制：宽度不足 min-width 被裁掉的帧，其权重并入父帧的 self（总量不变）；较早的 SVG 没有这些属性时按标题认类型、从副标题读频率，内核 / JIT 帧无法区分（实测 VM 上旧版本生成的 offcpu SVG 能还原出 sleep_a:sleep_b ≈ 2:1）；差分图拒绝。
-- 脱敏用规划器的 `Redactor`，回答里的占位符换回真实值；`--dry-run` 打印要发送的消息后退出（不需要密钥），`--show-prompt` 打印后照常调用。输出被截断（finish_reason=length）时在末尾注明。
-- 实测（gpt-5，arm64 VM）：oncpu_demo 的 folded 带问题「path_a 为什么比 path_b 多一倍」，约 1.2k+1.9k token，回答给出 2:1 的样本数（264/132），区分了数据与推测（调用次数或单次工作量不同；也可能是 path_b 有阻塞，建议用 offcpu 确认）；offcpu_demo 的 SVG（不带任何参数）约 1.5k+2.1k token，认出全部时间是 nanosleep 的定时休眠（不是锁或 I/O），提到数据从 SVG 还原。建议的 8 个配方都存在。唯一的错误是第一次写了不存在的 `--duration 15s`，因此提示词加上了 `record` 的常用参数（-p、-d、-F、--set、--unwind、-o）和类型列表，重跑后建议的命令全部是合法参数。
+- What is sent is a summary, not raw stacks: the type and its meaning (`Types[].Description`), total / frequency / duration / lost events, shares split by the process / thread frames at the root, the distribution of leaf frame kinds, the top 20 functions by self and by total (a function counts once per stack, so recursion isn't double counted), the 12 hottest stacks (identical stacks merged, those under 0.5% left out, stacks over 19 frames keeping 4 root frames and 14 on the leaf side, with `…N…` in between), names over 160 characters truncated. The summary has a size limit (a few KB), independent of the profile's size.
+- Data quality: when `TruncatedUserStacks` judges more than 20% of the weight incomplete, the summary says so, so the model mentions that callers near the root may be missing and suggests `--unwind dwarf`.
+- Folded files don't record frame kinds, so the process / thread names at the root read back as ordinary frames, which would be taken for functions and would also throw off the completeness check entirely (in tests, oncpu_demo's folded file was judged 100% incomplete). `profile.InferProcessFrames` infers them: the one or two frames before an entry function (`_start`, `start_thread`, `runtime.goexit`, ...) are the process / thread names, and the names so recognized are treated the same when they appear at the root of incomplete stacks; profiles that already have process frames (from record) are left alone.
+- The prompt: explains how to read each type's values (off-CPU is waiting, not work; with several threads it can exceed wall time; ...), asks for "conclusion / hot spots / likely causes (data apart from guesses, with a way to check) / next steps (code, or ufg commands and recipes) / caveats", no made-up functions or numbers absent from the summary, within about 400 words; the builtin recipes' names and summaries are attached. A single round, with no tools (and no `tool_choice` in the request: OpenAI rejects `tool_choice` without tools). The answer is in English by default; `--lang` picks another language.
+- The input can also be an SVG made by ufg (`render.ReadSVG`, recognized by content). Every frame already carries `data-n/s/v/d` (name, start offset, value, depth, used for zooming); sorted by (depth, start offset), each frame's parent is the frame one level down whose interval covers it (binary search), a node's self = value − sum of children, and every node with self > 0 becomes a sample. For this the SVG got more data attributes: `data-type`, `data-unit` and `data-freq` on `<g id="frames">` (plus `data-diff` on differential graphs), and on frames `data-k` (non-user frames: k/j/p/s/u) and `data-r="w"` (wakers). Round-trip test: offwake (kernel frames, JIT frames, wakers, separator, process frames) SVG → ReadSVG → folded is identical to the original folded. Limits: the weight of frames pruned for being narrower than min-width goes into the parent's self (the total is unchanged); older SVGs without these attributes have their type recognized from the title and frequency read from the subtitle, but kernel / JIT frames can't be told apart (in a test on the VM, an offcpu SVG made by an older version restored sleep_a:sleep_b ≈ 2:1); differential graphs are refused.
+- Redaction uses the planner's `Redactor`, and placeholders in the answer are mapped back to real values; `--dry-run` prints the messages to be sent and exits (no key needed), `--show-prompt` prints them and then calls as usual. When the output is cut off (finish_reason=length), a note is added at the end.
+- Live runs (gpt-5, arm64 VM): oncpu_demo's folded file with the question "why does path_a take twice as much as path_b", about 1.2k+1.9k tokens; the answer gave the 2:1 sample counts (264/132) and kept data apart from guesses (different call counts or work per call; possibly path_b blocks, to be confirmed with offcpu); offcpu_demo's SVG (with no flags), about 1.5k+2.1k tokens, recognized that all the time is nanosleep's timed sleep (not locks or I/O) and mentioned that the data was restored from an SVG. All 8 recipes it suggested exist. The only mistake was a nonexistent `--duration 15s` the first time, so the prompt now includes `record`'s common flags (-p, -d, -F, --set, --unwind, -o) and the list of types; on rerun all suggested commands used valid flags.
 
-### 9.6 Validator 与预探测
+### 9.6 Validator and precheck
 
-| 检查 | 处理 |
+| Check | Handling |
 |---|---|
-| Schema / 模式与探针组合是否合法 | 拒绝，例如 latency 缺少 exit |
-| 符号是否存在 | kprobe 查 `available_filter_functions`；uprobe 查 ELF；tracepoint 查 events 目录 |
-| 是否禁止挂探针 | `/sys/kernel/debug/kprobes/blacklist`、`notrace` 函数 → 拒绝 |
-| 可能被内联 | 符号在 BTF 中但不在 `available_filter_functions` 中 → 警告，并建议改用调用方或 tracepoint |
-| 剥离了符号的二进制 | uprobe 找不到符号 → 提示安装调试符号，或改用地址 |
-| 参数类型 | `arg` 模式从 BTF/DWARF 检查第 N 个参数是否为整数 |
-| 内核版本 | 配方的 `requires` 与 cookie 等特性 |
-| **预探测** | 先用 count 模式、不抓栈挂 1 秒，测出事件频率 |
-| **开销预估** | 频率 × 单次成本（kprobe 约 0.1–1µs，抓栈另计；uprobe 约 1–5µs，因为要陷入内核）。超过阈值（默认占单核 5%）时，警告并自动建议 `sampling.every` |
+| Schema / valid combinations of mode and probes | reject, e.g. latency without exit |
+| Do the symbols exist | kprobes against `available_filter_functions`; uprobes against the ELF; tracepoints against the events directory |
+| Is probing forbidden | `/sys/kernel/debug/kprobes/blacklist`, `notrace` functions → reject |
+| Possibly inlined | the symbol is in BTF but not in `available_filter_functions` → warn, and suggest the caller or a tracepoint instead |
+| Stripped binaries | uprobe can't find the symbol → suggest installing debug symbols, or using an address |
+| Argument types | `arg` mode checks from BTF/DWARF that the Nth argument is an integer |
+| Kernel version | recipe `requires` and features such as cookies |
+| **Precheck** | attach for 1 second first in count mode without stacks, to measure the event rate |
+| **Overhead estimate** | rate × cost per event (kprobe about 0.1–1µs, stacks extra; uprobe about 1–5µs, since it traps into the kernel). Above a threshold (default 5% of one core), warn and suggest `sampling.every` automatically |
 
-实现状态（M5）：Schema 与组合规则（`ProbeSpec.Validate`，多条错误一次报出；未知字段视为错误）、符号是否存在（kprobe 查 `/proc/kallsyms`，tracepoint 查 events 目录，uprobe 查 ELF 的 `.symtab`/`.dynsym`；找不到时给出「did you mean」，内核函数的 `.isra.0` 等后缀排在最前）、kprobe 黑名单、不在 `available_filter_functions` 中的警告、tracepoint 字段类型（只接受 1/2/4/8 字节的整数）、预探测与开销估算都已实现（`spec.Env.Check`、`collector.Precheck`）。`ufg record` 先做检查，有错误时停止；再预探测 `--precheck`（默认 1 秒，0 跳过），打印每个探针的事件频率和估算开销，过高时 count 模式建议 `--every N`，其他模式建议缩小范围。M6 加上了 `match` 字段的检查（入口、出口两边都要有该字段，且是整数）与配方的 `requires.kernel`。尚未实现：从 BTF/DWARF 检查参数类型；硬件 perf 事件是否可用（挂载时报错，并提示虚拟机里通常没有硬件计数器）。
+Status (M5): schema and combination rules (`ProbeSpec.Validate`, all errors reported at once; unknown fields are errors), whether symbols exist (kprobes against `/proc/kallsyms`, tracepoints against the events directory, uprobes against the ELF's `.symtab`/`.dynsym`; when not found, "did you mean" suggestions, with suffixed kernel functions such as `.isra.0` first), the kprobe blacklist, the warning for functions missing from `available_filter_functions`, tracepoint field types (1/2/4/8-byte integers only), the precheck and overhead estimate are all implemented (`spec.Env.Check`, `collector.Precheck`). `ufg record` checks first and stops on errors; then the precheck `--precheck` (default 1 second, 0 skips) prints each probe's event rate and estimated overhead, and when too high suggests `--every N` for count mode or narrowing the scope otherwise. M6 added checks of `match` (the field must exist on both the entry and exit side, and be an integer) and recipe `requires.kernel`. Not implemented yet: checking argument types from BTF/DWARF; whether hardware perf events are available (attaching fails, with a hint that VMs usually lack hardware counters).
 
-### 9.7 CLI 扩展
+### 9.7 CLI additions
 
 ```
-ufg record -f spec.yaml [flags]                  # 执行 ProbeSpec
-ufg record <探针点> [--value count|latency|argN|retval|field:NAME] [--exit 探针点] [--name N]
-                                                 # 一行式，转换成同一个 ProbeSpec（latency 省略 --exit 时自动用对应的返回探针）
-    自定义探针共用：--min/--max（取值区间）--every N（count 采样）--unit U --precheck 1s
-    perf 探针另有 -F HZ（按频率采样）
-ufg record --recipe NAME [--set K=V[,K=V...]] [flags]   # 按配方采集；-p/-t/-d/-o 等与其他图相同
-ufg recipes                                       # 列出配方
-ufg recipes search <描述或关键词>                    # 按 RecipePlanner 的打分列出命中的配方
-ufg recipes show NAME [--set K=V]                 # 说明、参数、代入后的完整 spec（可另存后用 -f 修改）
-ufg plan [--run] "<描述>" [record 参数...]           # 描述 → 配方；打印命令，--run 时直接采集
-ufg probe ls kernel|tracepoint|perf [GLOB]        # 查探针（也是给大模型的工具），每行可直接用作探针点
+ufg record -f spec.yaml [flags]                  # run a ProbeSpec
+ufg record <probe point> [--value count|latency|argN|retval|field:NAME] [--exit <probe point>] [--name N]
+                                                 # one-liner, turned into the same ProbeSpec (latency without --exit uses the matching return probe)
+    shared by custom probes: --min/--max (value range) --every N (count sampling) --unit U --precheck 1s
+    perf probes also take -F HZ (sample by frequency)
+ufg record --recipe NAME [--set K=V[,K=V...]] [flags]   # record by recipe; -p/-t/-d/-o etc. as for other graphs
+ufg recipes                                       # list recipes
+ufg recipes search <description or keywords>      # list matching recipes by the RecipePlanner's scores
+ufg recipes show NAME [--set K=V]                 # description, params, the filled-in spec (save it and edit, then use with -f)
+ufg plan [--run] "<description>" [record flags...]   # description → recipe; prints the command, records with --run
+ufg probe ls kernel|tracepoint|perf [GLOB]        # list probes (also tools for the model); each line is usable as a probe point
 ufg probe ls user TARGET [GLOB] [-p PID]
-ufg probe ls usdt TARGET [GLOB] [-p PID]          # USDT 探针，按 PROVIDER:NAME 匹配；位置数与信号量写到 stderr
-ufg plan --llm cloud [--pid N] [--llm-model M] [--show-prompt] [-o plan.yaml] [--run [--yes]] "<描述>" [record 参数...]
-                                                 # M7：配方不命中时交给大模型（OpenAI）
-ufg explain [--type T] [-q 问题] out.folded|out.svg  # 让模型解读火焰图（摘要经脱敏）
+ufg probe ls usdt TARGET [GLOB] [-p PID]          # USDT probes, matched by PROVIDER:NAME; location counts and semaphores to stderr
+ufg plan --llm cloud [--pid N] [--llm-model M] [--show-prompt] [-o plan.yaml] [--run [--yes]] "<description>" [record flags...]
+                                                 # M7: hand to a model (OpenAI) when no recipe matches
+ufg explain [--type T] [-q question] out.folded|out.svg  # have a model explain a flame graph (summary redacted)
 ```
 
-示例：
+Examples:
 
 ```bash
-# 配方直接命中，不调用大模型
-sudo ufg plan --run "看看是谁在触发 TCP 重传" -d 30s -o retrans.svg
+# a recipe matches directly, no model call
+sudo ufg plan --run "who is triggering TCP retransmits" -d 30s -o retrans.svg
 
-# 开放式描述，交给大模型规划；确认后执行
-sudo ufg plan --llm cloud --pid $(pgrep mysqld) -o binlog.yaml "mysqld 写 binlog 偶尔卡几百毫秒"
+# an open-ended description, planned by a model; runs after confirmation
+sudo ufg plan --llm cloud --pid $(pgrep mysqld) -o binlog.yaml "mysqld sometimes stalls for hundreds of ms writing the binlog"
 sudo ufg record -f binlog.yaml -p $(pgrep mysqld) -d 60s -o binlog.svg
 ```
 
 ---
 
-## 10. 目录结构
+## 10. Directory layout
 
 ```
 universal-flame-graph/
 ├── DESIGN.md
-├── Makefile                 # vmlinux.h 生成、go generate、在 Docker 中构建
+├── Makefile                 # vmlinux.h generation, go generate, cross builds
 ├── go.mod
 ├── bpf/
-│   ├── common.h             # stack_key、过滤配置、stacks/errors map、辅助函数
+│   ├── common.h             # stack_key, filter config, stacks/errors maps, helpers
+│   ├── unwind.h             # .eh_frame unwinding in BPF (§7.3)
 │   ├── sampler.bpf.c        # oncpu + pagefault
 │   ├── offcpu.bpf.c
 │   ├── wakeup.bpf.c
 │   ├── offwake.bpf.c
-│   ├── probe.bpf.c          # 通用 kprobe/uprobe/tracepoint 程序（§9.3）
-│   └── vmlinux.h            # 生成，不入库
-├── scripts/fetch-sysroot.sh # 下载 Ubuntu 22.04 glibc sysroot（arm64 / amd64），供在 macOS 上交叉编译 C 演示程序
-├── scripts/vm/              # 在 Linux 机器上一键测试（make vm-test）；连接信息运行时读自 login.ex（或 UFG_VM_LOGIN 指定的文件）
-├── test/cdemo/              # C 演示程序 + run.sh（采集）+ verify.py（逐条核对栈）
-├── cmd/ufg/main.go          # CLI
+│   ├── probe.bpf.c          # generic kprobe/uprobe/tracepoint/perf programs (§9.3)
+│   └── vmlinux.h            # generated, not committed
+├── scripts/fetch-sysroot.sh # downloads an Ubuntu 22.04 glibc sysroot (arm64 / amd64) to cross-compile the C demos on macOS
+├── scripts/vm/              # one-step testing on a Linux machine (make vm-test); connection details read at run time from login.ex (or the file in UFG_VM_LOGIN)
+├── test/cdemo/              # C demos + run.sh (record) + verify.py (check stacks one by one)
+├── cmd/ufg/                 # CLI
 └── internal/
-    ├── profile/             # 数据模型、调用树、folded 读写（跨平台）
-    ├── collector/           # Collector 接口、注册表；*_linux.go 为 BPF 实现
-    ├── spec/                # ProbeSpec 定义、解析、校验、运行环境检查（预探测在 collector/probe_linux.go）
-    ├── recipe/              # 配方加载、参数代入、RecipePlanner；recipes/*.yaml 为内置配方（go:embed）
-    ├── planner/             # M7：LLMPlanner（OpenAI Chat Completions）、查询工具、脱敏、方案文件
-    ├── explain/             # ufg explain：火焰图摘要与解读提示词
-    ├── envprobe/            # 查询内核函数、tracepoint、ELF 符号（CLI 与大模型共用）
-    ├── symbolize/           # kallsyms、ELF、perf-map
-    └── render/              # svg、palettes（跨平台）
+    ├── profile/             # data model, call trees, folded I/O, pprof export (any platform)
+    ├── collector/           # Collector interface, registry; *_linux.go are the BPF implementations
+    ├── spec/                # ProbeSpec definition, parsing, validation, environment checks, probe listings (the precheck is in collector/probe_linux.go)
+    ├── recipe/              # recipe loading, parameter filling, RecipePlanner; recipes/*.yaml are the builtin recipes (go:embed)
+    ├── planner/             # M7: LLMPlanner (OpenAI Chat Completions), lookup tools, redaction, plan files
+    ├── explain/             # ufg explain: flame graph summary and prompt
+    ├── symbolize/           # kallsyms, ELF, debug files, perf-map, demangling
+    ├── unwind/              # .eh_frame parsing into unwind rules (--unwind dwarf)
+    └── render/              # svg, palettes, differential graphs, reading SVG back (any platform)
 ```
 
 ---
 
-## 11. 里程碑
+## 11. Milestones
 
-| 阶段 | 内容 | 验收 |
+| Stage | Content | Acceptance |
 |---|---|---|
-| **M1 骨架** | 数据模型、folded 读写、SVG 渲染、`ufg render`、内核符号化 | 能离线渲染 BCC/perf 的 folded 输出 |
-| **M2 on-cpu / off-cpu** | sampler、offcpu、用户态 ELF 符号化 | 与 `perf record -g` 和 BCC offcputime 的结果趋势一致 |
-| **M3 wakeup / offwake / pagefault** | 剩余三种类型、offwake 双色布局 | 用合成负载验证：管道读写、mutex 争用、mmap 大量触页 |
-| **M4 体验**（已完成） | C++/Rust demangle、JIT perf map | `cpp_demo`、`jit_demo` 栈完整且名字正确 |
-| **M5 ProbeSpec**（已完成） | `probe.bpf.c`、spec 解析与 Validator、预探测、`ufg probe ls`、`ufg record -f` | 手写 spec 能跑通 count / latency / arg 三种模式，覆盖 kprobe、uprobe、tracepoint |
-| **M6 配方库**（已完成） | `perf:` 探针、`match` 按值配对、15 个配方、`ufg recipes`、`ufg plan`、RecipePlanner；pagefault 和 oncpu 有等价配方 | 常见描述无需大模型即可命中 |
-| **M7 大模型规划器（可选）**（已完成，评测集待运行） | LLMPlanner（OpenAI）、工具集、脱敏、Plan 保存与确认流程 | 一组评测描述的规划成功率（符号真实且通过校验）达到目标 |
-| **路线图** | 交互式 HTML（超大图）、进程退出前快照（perf mmap 事件，见 §5.3）、chain graph（多层唤醒）、cgroup 过滤、USDT 参数、按字段等值过滤（如 `op == FUTEX_WAIT`） | — |
+| **M1 skeleton** | data model, folded I/O, SVG rendering, `ufg render`, kernel symbolization | renders folded output of BCC/perf offline |
+| **M2 on-cpu / off-cpu** | sampler, offcpu, user ELF symbolization | trends agree with `perf record -g` and BCC offcputime |
+| **M3 wakeup / offwake / pagefault** | the remaining three types, the two-color offwake layout | verified with synthetic loads: pipe reads/writes, mutex contention, touching many pages with mmap |
+| **M4 usability** (done) | C++/Rust demangling, JIT perf maps | `cpp_demo` and `jit_demo` stacks complete with correct names |
+| **M5 ProbeSpec** (done) | `probe.bpf.c`, spec parsing and Validator, precheck, `ufg probe ls`, `ufg record -f` | hand-written specs run in count / latency / arg modes, over kprobe, uprobe and tracepoint |
+| **M6 recipe library** (done) | `perf:` probes, pairing by value with `match`, 15 recipes, `ufg recipes`, `ufg plan`, RecipePlanner; the cpu and page-faults recipes point at the builtin oncpu and pagefault graphs | common descriptions hit without a model |
+| **M7 model planner (optional)** (done; evaluation set not run yet) | LLMPlanner (OpenAI), tools, redaction, saving and confirming Plans | planning success rate (real symbols, passing validation) on a set of evaluation descriptions reaches its target |
+| **Roadmap** | interactive HTML (huge graphs), snapshots before process exit (perf mmap events, see §5.3), chain graphs (multi-level wakeups), cgroup filtering, USDT arguments, filtering on field equality (such as `op == FUTEX_WAIT`) | — |
 
 ---
 
-## 12. 开放问题
+## 12. Open questions
 
-1. ~~**wakeup 图的方向**~~：已定（2026-12-07）。保持「被唤醒者 → 唤醒者 → 唤醒者栈（根 → 叶）」，不改数据顺序；上下翻转的 icicle 视图用已有的 `--inverted`；想按唤醒机制看用 offwake。理由见 §4.3。
-2. ~~**oncpu 的值是否换算成时间**~~：已定（2026-12-07）。数据仍存样本数，显示时附带估算的 CPU 时间，见 §5.4。（原先认为「时间在不同 freq 之间不能比较」是反的：不能直接比较的是样本数。）
-3. ~~**线程名还是进程名**~~：已定（2026-12-07）。默认「进程名 → 线程名」两层，相同时省略线程层；`--comm process|thread|both`，见 §3.3。
-4. **offwake 在无唤醒者时**：是否保留 `--` 分隔帧，让被抢占的那部分在图中可见？当前设计是保留。
-5. ~~**ProbeSpec 格式**~~：已定（2026-12-07）。两种都支持：YAML 用于多探针和可复用的 spec，一行式（`ufg record 'uprobe:libc:malloc' --value arg1`）用于临时排查；一行式在内部转换成同一个 ProbeSpec，走同一套校验。
-6. **大模型是否允许探针组合**：例如一次规划同时挂入口探针和「中间关键点」探针，生成多根火焰图。这样能力更强，但校验和开销预估更复杂。
-7. **大模型规划成功率的评测集**：需要准备一批真实排障描述和期望探针，作为 M7 的验收依据。
+1. ~~**Direction of the wakeup graph**~~: decided (2026-12-07). Keep "wakee → waker → waker stack (root → leaf)" without changing the data order; upside-down icicle views use the existing `--inverted`; to look by wakeup mechanism, use offwake. Reasons in §4.3.
+2. ~~**Should oncpu values be converted to time**~~: decided (2026-12-07). The data still stores sample counts, displayed with the estimated CPU time; see §5.4. (The earlier view that "time is not comparable across freq" was backwards: sample counts are what can't be compared directly.)
+3. ~~**Thread names or process names**~~: decided (2026-12-07). Two levels by default, "process name → thread name", omitting the thread level when they are equal; `--comm process|thread|both`; see §3.3.
+4. **offwake without a waker**: keep the `--` separator frame, so the preempted part is visible in the graph? The current design keeps it.
+5. ~~**ProbeSpec format**~~: decided (2026-12-07). Both are supported: YAML for multi-probe and reusable specs, one-liners (`ufg record 'uprobe:libc:malloc' --value arg1`) for ad hoc investigation; one-liners turn into the same ProbeSpec internally and go through the same checks.
+6. **Should the model be allowed to combine probes**: e.g. one plan with an entry probe and "intermediate key point" probes, giving multi-rooted flame graphs. More powerful, but validation and overhead estimation get more complex.
+7. **An evaluation set for the model planner's success rate**: a batch of real troubleshooting descriptions with expected probes, as M7's acceptance criterion.

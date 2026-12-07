@@ -1,9 +1,10 @@
 #!/bin/bash
-# 运行 C 演示程序，用 ufg 采集四种火焰图，并用 verify.py 校验栈的正确性。
-# on-cpu 同时用 perf record -g 采集一份作为对照。
+# 运行 C 演示程序，用 ufg 采集各类火焰图，并用 verify.py 校验栈的正确性。
+# on-cpu 同时用 perf record -g、pagefault 同时用 perf stat 采集一份作为对照。
 #
-# 用法（Linux，root）：./run.sh <ufg 二进制> [每项采集秒数，默认 5]
+# 用法（Linux，root）：run.sh <ufg 二进制> [每项采集秒数，默认 5]
 set -euo pipefail
+UFG=$(realpath "$1") # 在切换目录之前解析，相对路径才按调用者的当前目录计算
 cd "$(dirname "$0")"
 cleanup() {
 	for d in oncpu_demo offcpu_demo wake_demo wakepair_demo pagefault_demo mutex_demo leaf_demo cpp_demo jit_demo oncpu_demo_stri; do
@@ -12,7 +13,6 @@ cleanup() {
 	if [ -d .debug.off ]; then mv .debug.off .debug; fi
 }
 trap cleanup EXIT
-UFG=$(realpath "$1")
 D=${2:-5}
 OUT=out
 rm -rf "$OUT" && mkdir -p "$OUT"

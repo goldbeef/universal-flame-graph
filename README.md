@@ -1,0 +1,140 @@
+# ufg — 通用火焰图生成器
+
+`ufg` 基于 eBPF 采集调用栈，一个命令生成五种火焰图：
+
+| 类型 | 回答的问题 | 数值 |
+|---|---|---|
+| `oncpu` | CPU 时间花在哪 | 样本数（附估算的 CPU 时间） |
+| `offcpu` | 线程在等什么（I/O、锁、睡眠……） | 阻塞时长 |
+| `wakeup` | 谁、从哪条代码路径唤醒了它 | 被唤醒者的阻塞时长 |
+| `offwake` | 在等什么 + 被谁解除等待（两段栈拼在一起） | 阻塞时长 |
+| `pagefault` | 哪条代码路径在触碰新内存 / 导致内存增长 | 缺页次数 |
+
+输出是可交互的 SVG（点击缩放、`Ctrl-F` 搜索），也可以输出 folded 文本，与 `flamegraph.pl`、BCC、perf 的格式互通。
+
+![On-CPU 火焰图](docs/images/oncpu.svg)
+
+![Off-Wake 火焰图：下半截是阻塞在 pthread_mutex_lock 的栈，-- 之上是倒置的唤醒者栈（pthread_mutex_unlock → futex_wake）](docs/images/offwake.svg)
+
+上图由 `test/cdemo/` 中的演示程序生成：off-wake 图下半截（蓝色）是 `mx-waiter` 阻塞在 `pthread_mutex_lock → futex_wait` 的栈，灰色 `--` 之上（青色）是倒置的唤醒者栈：`mx-holder` 在 `holder_unlock_a → __pthread_mutex_unlock_usercnt → futex_wake` 中唤醒了它。
+
+## 环境要求
+
+| 项 | 要求 |
+|---|---|
+| 内核 | Linux 5.5+，开启 BTF（存在 `/sys/kernel/btf/vmlinux`）；推荐 5.8+。5.15+ 时还能补回无帧记录叶子函数的调用者 |
+| 权限 | root，或 `CAP_BPF` + `CAP_PERFMON`（5.8+） |
+| 架构 | arm64 已完整验证（Ubuntu 22.04，内核 6.8）；amd64 可以构建，**尚未实测** |
+| 构建 | Go 1.27+。BPF 程序已预编译入库，普通构建不需要 clang |
+
+`ufg render` 不依赖 eBPF，可以在 macOS 等任意平台上渲染 folded 文件。
+
+## 构建
+
+```bash
+go build -o ufg ./cmd/ufg            # 本机
+make build-linux                      # 交叉编译 Linux arm64：bin/ufg-linux-arm64
+make build-linux GOARCH_LINUX=amd64   # Linux amd64
+```
+
+## 快速开始
+
+```bash
+sudo ufg record oncpu -p $(pgrep -o nginx) -d 30s -o cpu.svg   # 某进程的 CPU 热点
+sudo ufg record offcpu --state D -d 10s -o io.svg              # 全系统的不可中断等待（多为磁盘 I/O）
+sudo ufg record offwake -p 1234 --min-block 1ms -o lock.svg    # 锁 / 条件变量：在等什么、被谁唤醒
+sudo ufg record wakeup -p 1234 -o wakeup.svg                   # 只看唤醒者
+sudo ufg record pagefault -p 1234 --fault major -o pf.svg      # 触发磁盘读入的缺页
+```
+
+`-o` 的扩展名决定格式（`.svg` / `.folded`），也可以用 `--format` 指定；`-d 0` 表示一直采集到 Ctrl-C。
+
+渲染已有的 folded 文件（包括 BCC、perf 生成的）：
+
+```bash
+ufg render --type offwake -o ow.svg offwaketime.folded
+ufg render --type oncpu --freq 99 -o cpu.svg cpu.folded   # --freq：同时显示估算的 CPU 时间
+ufg list                                                  # 列出内置类型
+```
+
+## 常用参数
+
+| 参数 | 说明 |
+|---|---|
+| `-p PID` / `-t TID` | 只采集某个进程 / 线程（默认全系统） |
+| `-d 10s` | 采集时长 |
+| `-F 99` | oncpu 采样频率 |
+| `--state R,S,D` | offcpu / wakeup / offwake 统计哪些阻塞状态：R 被抢占、S 可中断睡眠、D 不可中断睡眠 |
+| `--min-block 1us` / `--max-block` | 忽略过短 / 过长的阻塞 |
+| `--fault all\|major\|minor`、`--period N` | pagefault 的缺页类型与采样间隔 |
+| `--comm both\|process\|thread` | 栈根部的名字：默认先进程名、再线程名（相同时只保留一个） |
+| `--demangle short\|full\|none` | C++ / Rust 符号：默认去掉参数列表 |
+| `--user-only` / `--kernel-only` | 只要用户栈 / 内核栈 |
+| `--debug-dir DIR` | 调试文件根目录（默认 `/usr/lib/debug`） |
+| `--stack-storage N` | 栈表容量；提示丢失事件时调大 |
+| `--inverted`、`--width`、`--title`、`--palette` | 渲染选项（`--inverted` 为根在上方的 icicle 图） |
+
+完整列表见 `ufg record -h` / `ufg render -h`。
+
+## 怎么读图
+
+- 每个方块是一个函数，宽度代表权重（时间或次数），自下而上是调用方向；顶端是叶子。
+- 栈根部是进程名，多线程程序其上是线程名。
+- 颜色区分帧的来源：用户态、内核（`_[k]`）、JIT（`_[j]`）；off-wake 图中唤醒者一侧（`_[w]`）用另一色系，与阻塞侧以灰色 `--` 分隔。
+- on-cpu 图的悬停提示形如 `path_a_leaf (331 samples ≈ 3.34s CPU, 67.41%)`；CPU 时间由样本数 ÷ 采样频率估算，多核上可以超过墙钟时间。
+
+各种图的样子和容易误解之处，见 [DESIGN.md §4.7](DESIGN.md)。
+
+## 让栈更完整
+
+eBPF 沿帧指针回溯用户栈，栈的质量取决于被观测的程序：
+
+| 情况 | 做法 |
+|---|---|
+| C / C++ / Rust 程序栈很浅 | 用 `-fno-omit-frame-pointer` 编译（Ubuntu 24.04、Fedora 38 起发行版默认开启）。Go 默认保留帧指针 |
+| 系统库显示为 `[libc.so.6]` | 安装调试符号包，例如 `apt install libc6-dbg`；ufg 按 build-id / `.gnu_debuglink` 自动查找 |
+| Java | 启动参数加 `-XX:+PreserveFramePointer`；JDK 17+ 用 `jcmd <pid> Compiler.perfmap` 导出 `/tmp/perf-<pid>.map`，ufg 会读取 JIT 方法名 |
+| Node.js | `--perf-basic-prof` |
+| 提示 `Lost events` | 加大 `--stack-storage` |
+
+已知限制：
+- 没有帧指针的程序，用户栈只有一两层（`.eh_frame` 展开在路线图中）。
+- 活不到 200ms 的短命进程可能无法符号化，显示为 `[unknown]`；长期运行的服务不受影响。
+- 叶子函数没有帧记录时，arm64 上靠 LR 补回其调用者；amd64 上暂未处理，这一层会缺失。
+
+## 开发
+
+```bash
+make check      # gofmt + vet + 单元测试（任意平台）
+make generate   # 重新编译 BPF 程序：需要支持 BPF 目标的 clang（macOS 用 Homebrew llvm）和 bpf/vmlinux.h
+make vmlinux    # 在 Linux 上用 bpftool 生成 bpf/vmlinux.h
+```
+
+Linux 集成测试与栈正确性验证（需要 root）：
+
+```bash
+make test-linux-bin              # 交叉编译测试二进制到 bin/linux/
+sudo ./collector.test -test.v    # 在 Linux 上运行；symbolize.test 需要同目录下的 testdata/
+
+make cdemo build-linux           # 交叉编译 arm64 C 演示程序：需要 Homebrew 的 llvm 与 lld，首次会下载 Ubuntu 22.04 arm64 sysroot
+sudo bin/cdemo/run.sh bin/ufg-linux-arm64 5   # 在 Linux 上：采集全部演示并逐条核对栈
+```
+
+`test/cdemo/` 的每个演示程序都有固定的调用链和已知的比例（如 2:1），`verify.py` 检查每条栈是否完整、有序、归属正确，并与 perf 交叉核对。
+
+## 目录
+
+```
+cmd/ufg/              命令行
+bpf/                  BPF 程序（CO-RE），生成物位于 internal/collector/*_bpfel.*
+internal/collector/   加载 BPF、读取 map、组装栈
+internal/symbolize/   内核 / ELF / 调试文件 / JIT 符号化，demangle
+internal/profile/     统一数据模型与 folded 读写
+internal/render/      SVG 渲染与配色
+test/cdemo/           C 演示程序与栈正确性校验
+DESIGN.md             设计文档：架构、数据模型、验证结果、路线图
+```
+
+## 状态
+
+M1–M4 已完成：五种火焰图、用户态符号化（含调试文件、JIT、demangle）、栈正确性验证。下一步是自定义探针（ProbeSpec）与配方库，见 [DESIGN.md §11](DESIGN.md)。

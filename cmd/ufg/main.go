@@ -33,7 +33,8 @@ Usage:
   ufg record <probe> [--value V] [flags]  一行式自定义探针，例如 'uprobe:libc:malloc' --value arg1
   ufg record --recipe NAME [--set K=V,...] [flags]  按配方采集（常见排查场景）
   ufg recipes [search WORDS... | show NAME]       列出 / 搜索 / 查看配方
-  ufg plan [--run] "描述" [record flags]           把一句描述匹配到配方，例如 "谁在触发 TCP 重传"
+  ufg plan [--run] [--llm cloud] "描述" [record flags]  把一句描述变成采集方案：先匹配配方，
+                                                  --llm cloud 时配方不命中就交给 OpenAI 模型规划
   ufg probe ls kernel|tracepoint [GLOB]   列出可用的内核函数 / tracepoint
   ufg probe ls perf [GLOB]                  列出 perf 事件（perf:sw:* / perf:hw:*）
   ufg probe ls user TARGET [GLOB] [-p PID]  列出可执行文件或库中的函数

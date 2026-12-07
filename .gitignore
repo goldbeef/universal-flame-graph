@@ -7,4 +7,5 @@ bpf/vmlinux.h
 # 本地登录信息，含明文密码
 login.ex
 x86.txt
+key.txt
 __pycache__/

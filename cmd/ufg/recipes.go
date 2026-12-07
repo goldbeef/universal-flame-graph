@@ -1,14 +1,19 @@
 package main
 
 import (
+	"bufio"
+	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 	"text/tabwriter"
+	"time"
 
+	"ufg/internal/planner"
 	"ufg/internal/recipe"
 	"ufg/internal/spec"
 )
@@ -132,39 +137,123 @@ func indent(s, prefix string) string {
 	return strings.Join(lines, "\n") + "\n"
 }
 
-// runPlan 实现 ufg plan [--run] DESCRIPTION [record flags...]：把一句描述匹配到配方，
-// 打印方案；--run 时直接按该配方采集，其余参数交给 record。
+// runPlan 实现 ufg plan [flags] DESCRIPTION [record flags...]：把一句描述变成采集方案。
+// 先按关键词匹配配方（不需要大模型）；没有明确命中、并且给了 --llm cloud 时，交给大模型规划
+// （internal/planner，OpenAI API），方案保存成 plan-<时间>.yaml 后再按确认执行。
 func runPlan(args []string) error {
-	run := false
-	if len(args) > 0 && (args[0] == "--run" || args[0] == "-run") {
-		run, args = true, args[1:]
+	fs := flag.NewFlagSet("plan", flag.ContinueOnError)
+	run := fs.Bool("run", false, "record right away with the plan (asks for confirmation unless --yes)")
+	yes := fs.Bool("yes", false, "with --run: do not ask before attaching an LLM-made plan")
+	llm := fs.String("llm", "off", "off: recipes only; cloud: let the OpenAI model plan when no recipe matches (needs OPENAI_API_KEY)")
+	model := fs.String("llm-model", "", "OpenAI model (default: $UFG_LLM_MODEL, else "+planner.DefaultModel+")")
+	showPrompt := fs.Bool("show-prompt", false, "print every message sent to the model (after redaction)")
+	pid := fs.Uint("pid", 0, "the process the problem is about (the model can list its libraries; --run records only it)")
+	out := fs.String("o", "", "where to save an LLM-made plan (default plan-<time>.yaml)")
+	fs.Usage = func() {
+		fmt.Fprintln(fs.Output(), `Usage: ufg plan [flags] "DESCRIPTION" [record flags...]`)
+		fmt.Fprintln(fs.Output(), `  e.g. ufg plan "谁在触发 TCP 重传"`)
+		fmt.Fprintln(fs.Output(), `       ufg plan --llm cloud --pid 1234 "写日志偶尔卡几百毫秒"`)
+		fs.PrintDefaults()
 	}
-	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
-		return errors.New(`usage: ufg plan [--run] "DESCRIPTION" [record flags...], e.g. ufg plan "谁在触发 TCP 重传"`)
+	if err := fs.Parse(args); err != nil {
+		return err
 	}
-	text, rest := args[0], args[1:]
+	if fs.NArg() == 0 {
+		fs.Usage()
+		return errors.New("missing description")
+	}
+	text, rest := fs.Arg(0), fs.Args()[1:]
+	// plan 自己的参数要写在描述前面；描述之后的参数原样交给 record。
+	for _, a := range rest {
+		name := strings.TrimLeft(strings.SplitN(a, "=", 2)[0], "-")
+		if strings.HasPrefix(a, "-") && fs.Lookup(name) != nil && name != "o" {
+			return fmt.Errorf("put plan flags such as %s before the description (arguments after it go to ufg record)", a)
+		}
+	}
+	switch *llm {
+	case "off", "cloud":
+	case "local":
+		return errors.New("--llm local is not supported yet (the planner talks to the OpenAI API; OPENAI_BASE_URL can point it at a compatible server)")
+	default:
+		return fmt.Errorf("--llm %q: want off or cloud", *llm)
+	}
+	if *pid != 0 {
+		rest = append([]string{"-p", strconv.FormatUint(uint64(*pid), 10)}, rest...)
+	}
+
 	p := recipe.PlanFor(text)
-	if p.Chosen == nil {
+	if p.Chosen != nil {
+		r := p.Chosen.Recipe
+		cmd := append([]string{"--recipe", r.Name}, rest...)
+		fmt.Fprintf(os.Stderr, "Plan: %s — %s  [matched: %s]\n", r.Name, r.Summary, strings.Join(p.Chosen.Matched, ", "))
+		if len(r.Params) > 0 {
+			fmt.Fprintf(os.Stderr, "  params: %s (ufg recipes show %s)\n", strings.Join(r.ParamNames(), ", "), r.Name)
+		}
+		if !*run {
+			fmt.Fprintf(os.Stderr, "Run it with --run, or:\n")
+			fmt.Println("ufg record " + shellJoin(cmd))
+			return nil
+		}
+		return runRecord(cmd)
+	}
+	if *llm == "off" {
 		if len(p.Candidates) == 0 {
-			fmt.Fprintf(os.Stderr, "No recipe matches %q. See 'ufg recipes' for all recipes, or write a probe spec (ufg probe ls ...).\n", text)
+			fmt.Fprintf(os.Stderr, "No recipe matches %q. Add --llm cloud to let the OpenAI model plan it, see 'ufg recipes', or write a probe spec (ufg probe ls ...).\n", text)
 			return errors.New("no plan")
 		}
-		fmt.Fprintf(os.Stderr, "%q could mean several things; pick one:\n", text)
+		fmt.Fprintf(os.Stderr, "%q could mean several things; pick one (or add --llm cloud to let the model decide):\n", text)
 		for _, c := range p.Candidates {
 			fmt.Fprintf(os.Stderr, "  ufg record --recipe %-18s # %s  [%s]\n", c.Recipe.Name, c.Recipe.Summary, strings.Join(c.Matched, ", "))
 		}
 		return errors.New("ambiguous description")
 	}
-	r := p.Chosen.Recipe
-	cmd := append([]string{"--recipe", r.Name}, rest...)
-	fmt.Fprintf(os.Stderr, "Plan: %s — %s  [matched: %s]\n", r.Name, r.Summary, strings.Join(p.Chosen.Matched, ", "))
-	if len(r.Params) > 0 {
-		fmt.Fprintf(os.Stderr, "  params: %s (ufg recipes show %s)\n", strings.Join(r.ParamNames(), ", "), r.Name)
+	return planWithLLM(text, rest, uint32(*pid), *model, *out, *showPrompt, *run, *yes)
+}
+
+func planWithLLM(text string, rest []string, pid uint32, model, out string, showPrompt, run, yes bool) error {
+	client, err := planner.NewClientFromEnv(model)
+	if err != nil {
+		return err
 	}
+	pl := &planner.LLMPlanner{Chat: client, Model: client.Model, Tools: &planner.Tools{Env: spec.DefaultEnv(), PID: pid}}
+	if showPrompt {
+		pl.Trace = func(m planner.Message) {
+			label := m.Role
+			if m.ToolCallID != "" {
+				label += " " + m.ToolCallID
+			}
+			fmt.Fprintf(os.Stderr, "--- sent (%s) ---\n%s\n", label, m.Content)
+		}
+	}
+	fmt.Fprintf(os.Stderr, "No recipe fits; planning with %s (OpenAI API)...\n", client.Model)
+	plan, err := pl.Plan(context.Background(), planner.NewRequest(text, pid))
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+	if out == "" {
+		out = planner.FileName(now)
+	}
+	if err := os.WriteFile(out, []byte(plan.FileContent(text, now)), 0o644); err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "\nPlan (%s, %d model calls, %d+%d tokens):\n%s\n\n%s\n", plan.Source, plan.Rounds, plan.Usage.Prompt, plan.Usage.Completion,
+		indent(plan.Rationale, "  "), strings.TrimSpace(plan.SpecYAML))
+	for _, f := range plan.Warnings {
+		fmt.Fprintln(os.Stderr, "ufg:", f)
+	}
+	cmd := append([]string{"-f", out}, rest...)
+	fmt.Fprintf(os.Stderr, "\nSaved to %s (rerun without the model: ufg record %s)\n", out, shellJoin(cmd))
 	if !run {
-		fmt.Fprintf(os.Stderr, "Run it with --run, or:\n")
 		fmt.Println("ufg record " + shellJoin(cmd))
 		return nil
+	}
+	if !yes {
+		fmt.Fprint(os.Stderr, "Attach these probes and record? [y/N] ")
+		answer, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+		if a := strings.ToLower(strings.TrimSpace(answer)); a != "y" && a != "yes" {
+			return errors.New("not recording (the plan is saved)")
+		}
 	}
 	return runRecord(cmd)
 }

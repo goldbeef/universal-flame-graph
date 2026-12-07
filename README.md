@@ -97,7 +97,18 @@ ufg plan "谁在触发 TCP 重传"                             # 打印方案和
 sudo ufg plan --run "数据库刷盘慢" -p 1234 -d 30s -o fsync.svg   # 直接采集；描述之后的参数交给 record
 ```
 
-描述有多种可能时（例如「内存一直在涨」），`ufg plan` 列出候选让你选；完全没命中时会明说。
+描述有多种可能时（例如「内存一直在涨」），`ufg plan` 列出候选让你选；完全没命中时会明说。只命中「卡顿」「慢」「延迟」这类泛泛的词时不会替你选配方。
+
+配方覆盖不到的描述，可以交给 OpenAI 的模型规划（需要 `OPENAI_API_KEY`；默认关闭）：
+
+```bash
+export OPENAI_API_KEY=...            # 可选：OPENAI_BASE_URL、UFG_LLM_MODEL（默认 gpt-5）
+ufg plan --llm cloud --pid 1234 "交易接口偶尔要等很久才返回"          # 规划并保存成 plan-<时间>.yaml
+sudo ufg plan --llm cloud --pid 1234 --run "进程频繁打开文件，是哪段代码在打开" -d 30s -o open.svg
+ufg plan --llm cloud --show-prompt "..."                             # 同时打印发给模型的全部内容
+```
+
+模型只能输出 ProbeSpec，不能生成 BPF 代码。它用只读工具查询本机的真实环境（内核函数、tracepoint 格式、BTF 中的函数签名、程序符号、USDT、配方库），不凭记忆猜符号。提交的 spec 与手写的一样要通过校验和环境检查，不通过时把错误回传给模型重试（最多 3 次）。发出去的内容中，主机名和路径里的用户名会换成占位符。`--run` 时先展示方案、问你是否挂载（`--yes` 跳过）；方案总会保存下来，之后用 `ufg record -f plan-….yaml` 复用，不再调用模型。plan 自己的参数要写在描述前面，描述之后的参数交给 record。
 
 | 配方 | 回答的问题 | 数值 |
 |---|---|---|
@@ -283,4 +294,4 @@ DESIGN.md             设计文档：架构、数据模型、验证结果、路�
 
 ## 状态
 
-M1–M6 已完成：五种火焰图、用户态符号化（含调试文件、JIT、demangle）、栈正确性验证、自定义探针（ProbeSpec、USDT、perf 事件、按值配对）、配方库与按描述匹配配方。下一步（可选）是大模型规划器：配方覆盖不到的描述交给大模型生成 spec，见 [DESIGN.md §11](DESIGN.md)。
+M1–M7 已完成：五种火焰图、用户态符号化（含调试文件、JIT、demangle）、栈正确性验证、自定义探针（ProbeSpec、USDT、perf 事件、按值配对）、配方库与按描述匹配配方，以及可选的大模型规划器（OpenAI）。arm64 与 x86_64 都已验证。下一步考虑 `.eh_frame` 展开，让没有帧指针的程序也能得到完整的栈，见 [DESIGN.md §11](DESIGN.md)。

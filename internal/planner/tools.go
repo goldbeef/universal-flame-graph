@@ -1,0 +1,338 @@
+package planner
+
+import (
+	"bufio"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/cilium/ebpf/btf"
+
+	"ufg/internal/recipe"
+	"ufg/internal/spec"
+)
+
+// 模型可用的查询工具（DESIGN §9.5）：都只读本机的真实环境，让模型不凭记忆猜符号。
+// 每个列表工具都有条数上限，避免把几万个符号塞进上下文。
+
+const (
+	defaultLimit = 50
+	maxLimit     = 200
+	submitTool   = "submit_plan"
+)
+
+// Tools 执行查询工具。
+type Tools struct {
+	Env spec.Env
+	PID uint32 // 目标进程（--pid），用于按库名解析 uprobe 目标、列出进程的库；0 表示未指定
+	// KernelBTF 读取内核 BTF；测试中可替换。nil 时用 btf.LoadKernelSpec。
+	KernelBTF func() (*btf.Spec, error)
+}
+
+func object(props map[string]any, required ...string) map[string]any {
+	if required == nil {
+		required = []string{}
+	}
+	return map[string]any{"type": "object", "properties": props, "required": required, "additionalProperties": false}
+}
+
+func str(desc string) map[string]any { return map[string]any{"type": "string", "description": desc} }
+
+var (
+	patternParam = str("Glob such as 'vfs_*' or '*fsync*'; without '*' it matches as a substring. Empty lists everything (up to the limit).")
+	limitParam   = map[string]any{"type": "integer", "description": fmt.Sprintf("Max results (default %d, at most %d).", defaultLimit, maxLimit)}
+	targetParam  = str("Executable or library: an absolute path, a library name such as 'libc' (resolved in the target process when --pid is given), or 'pid:N' (that process's main binary).")
+)
+
+// Defs 返回提供给模型的函数定义（含提交方案的 submit_plan）。
+func (t *Tools) Defs() []ToolDef {
+	fn := func(name, desc string, params map[string]any) ToolDef {
+		return ToolDef{Type: "function", Function: FunctionDef{Name: name, Description: desc, Parameters: params}}
+	}
+	return []ToolDef{
+		fn("search_recipes", "Search ufg's built-in recipes (ready-made probe specs for common problems) by keywords. Prefer an existing recipe when one fits.",
+			object(map[string]any{"query": str("Words describing the problem, in any language.")}, "query")),
+		fn("get_recipe", "Show a recipe: its description, limitations, params and the full ProbeSpec it expands to.",
+			object(map[string]any{"name": str("Recipe name from search_recipes.")}, "name")),
+		fn("list_kernel_functions", "List kernel functions that can be probed with kprobe/kretprobe on this machine (from /proc/kallsyms). Functions can be inlined on some kernels; prefer tracepoints when one exists.",
+			object(map[string]any{"pattern": patternParam, "limit": limitParam})),
+		fn("list_tracepoints", "List kernel tracepoints on this machine as CATEGORY:NAME. Tracepoints are the most stable probe points across kernel versions.",
+			object(map[string]any{"pattern": patternParam, "limit": limitParam})),
+		fn("get_tracepoint_format", "Show the fields of a tracepoint (name, type, size). Only integer fields of 1/2/4/8 bytes can be used as values or match keys.",
+			object(map[string]any{"category": str("e.g. block"), "name": str("e.g. block_rq_issue")}, "category", "name")),
+		fn("get_function_signature", "Show a kernel function's parameters and return type from the kernel's BTF, to choose argN for mode arg or match keys.",
+			object(map[string]any{"function": str("Kernel function name.")}, "function")),
+		fn("list_binary_symbols", "List functions in an executable or library that can be probed with uprobe/uretprobe. Stripped files only list exported symbols.",
+			object(map[string]any{"target": targetParam, "pattern": patternParam, "limit": limitParam}, "target")),
+		fn("list_usdt_probes", "List USDT static probes (PROVIDER:NAME) in an executable or library.",
+			object(map[string]any{"target": targetParam, "pattern": patternParam, "limit": limitParam}, "target")),
+		fn("list_process_libs", "List the executable and shared libraries mapped by the target process (--pid).",
+			object(map[string]any{})),
+		fn(submitTool, "Submit the final plan: a complete ProbeSpec in YAML plus why these probes answer the user's question. It is validated against this machine; on errors you get them back and should fix the spec and submit again.",
+			object(map[string]any{
+				"spec_yaml": str("The complete ProbeSpec YAML, starting with 'apiVersion: ufg/v1'."),
+				"rationale": str("Two to four sentences: what the graph will show and why these probe points, value mode and filters answer the question."),
+			}, "spec_yaml", "rationale")),
+	}
+}
+
+// Run 执行一个查询工具，返回给模型的文本。错误也作为文本返回（第二个返回值为 true），由模型决定下一步。
+func (t *Tools) Run(name, argsJSON string) (string, bool) {
+	var a struct {
+		Pattern, Query, Name, Category, Function, Target string
+		Limit                                            int
+	}
+	if strings.TrimSpace(argsJSON) != "" {
+		if err := json.Unmarshal([]byte(argsJSON), &a); err != nil {
+			return "invalid JSON arguments: " + err.Error(), true
+		}
+	}
+	out, err := t.run(name, a.Pattern, a.Query, a.Name, a.Category, a.Function, a.Target, a.Limit)
+	if err != nil {
+		return "error: " + err.Error(), true
+	}
+	return out, false
+}
+
+func (t *Tools) run(name, pattern, query, rname, category, function, target string, limit int) (string, error) {
+	switch name {
+	case "search_recipes":
+		var items []map[string]any
+		for _, c := range recipe.Search(query) {
+			items = append(items, map[string]any{"name": c.Recipe.Name, "summary": c.Recipe.Summary, "matched": c.Matched})
+		}
+		if len(items) == 0 {
+			return "no recipe matches; build a spec from probe points instead", nil
+		}
+		return jsonText(items), nil
+	case "get_recipe":
+		r, err := recipe.Get(rname)
+		if err != nil {
+			return "", err
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "%s — %s\n%s", r.Name, r.Summary, r.Description)
+		if r.Builtin != "" {
+			fmt.Fprintf(&b, "\nThis recipe is the builtin graph %q; it has no ProbeSpec. Suggest `ufg record %s` in the rationale instead of submitting a spec for it.\n", r.Builtin, r.Builtin)
+			return b.String(), nil
+		}
+		y, err := r.SpecYAML(nil)
+		if err != nil {
+			return "", err
+		}
+		fmt.Fprintf(&b, "\nParams: %s\nSpec with default params:\n%s", strings.Join(r.ParamNames(), ", "), y)
+		return b.String(), nil
+	case "list_kernel_functions":
+		names, err := t.Env.KernelFunctions()
+		if err != nil {
+			return "", err
+		}
+		return listResult(names, pattern, limit, "kprobe:"), nil
+	case "list_tracepoints":
+		names, err := t.Env.Tracepoints()
+		if err != nil {
+			return "", err
+		}
+		return listResult(names, pattern, limit, "tracepoint:"), nil
+	case "get_tracepoint_format":
+		return t.tracepointFormat(category, rname)
+	case "get_function_signature":
+		return t.signature(function)
+	case "list_binary_symbols", "list_usdt_probes":
+		file, err := t.Env.ResolveUprobeTarget(target, t.PID)
+		if err != nil {
+			return "", err
+		}
+		if name == "list_usdt_probes" {
+			probes, err := spec.USDTProbes(file)
+			if err != nil {
+				return "", err
+			}
+			seen := map[string]bool{}
+			var ids []string
+			for _, p := range probes {
+				if !seen[p.ID()] {
+					seen[p.ID()] = true
+					ids = append(ids, p.ID())
+				}
+			}
+			if len(ids) == 0 {
+				return file + " has no USDT probes", nil
+			}
+			return listResult(ids, pattern, limit, "usdt:"+file+":"), nil
+		}
+		syms, stripped, err := spec.UserFunctions(file)
+		if err != nil {
+			return "", err
+		}
+		res := listResult(syms, pattern, limit, "uprobe:"+file+":")
+		if stripped {
+			res += "\nnote: the file is stripped; only exported functions are listed"
+		}
+		return res, nil
+	case "list_process_libs":
+		return t.processLibs()
+	}
+	return "", fmt.Errorf("unknown tool %q", name)
+}
+
+func jsonText(v any) string {
+	b, _ := json.Marshal(v)
+	return string(b)
+}
+
+// listResult 按模式过滤、截断，返回「总数、显示数、条目（带探针点前缀）」。
+func listResult(names []string, pattern string, limit int, prefix string) string {
+	if limit <= 0 {
+		limit = defaultLimit
+	}
+	if limit > maxLimit {
+		limit = maxLimit
+	}
+	var hit []string
+	for _, n := range names {
+		if matches(pattern, n) {
+			hit = append(hit, n)
+		}
+	}
+	sort.Strings(hit)
+	res := map[string]any{"total": len(hit)}
+	if len(hit) > limit {
+		res["note"] = fmt.Sprintf("showing the first %d of %d; narrow the pattern", limit, len(hit))
+		hit = hit[:limit]
+	}
+	items := make([]string, len(hit))
+	for i, n := range hit {
+		items[i] = prefix + n
+	}
+	res["items"] = items
+	return jsonText(res)
+}
+
+func matches(pattern, name string) bool {
+	if pattern == "" {
+		return true
+	}
+	if strings.ContainsAny(pattern, "*?[") {
+		ok, _ := path.Match(pattern, name)
+		return ok
+	}
+	return strings.Contains(name, pattern)
+}
+
+func (t *Tools) tracepointFormat(category, name string) (string, error) {
+	p, err := t.Env.TracepointFormat(category, name)
+	if err != nil {
+		return "", err
+	}
+	data, err := os.ReadFile(p)
+	if err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	for _, line := range strings.Split(string(data), "\n") {
+		l := strings.TrimSpace(line)
+		if strings.HasPrefix(l, "field:") && !strings.Contains(l, " common_") {
+			b.WriteString(l + "\n")
+		}
+	}
+	if b.Len() == 0 {
+		return "no fields", nil
+	}
+	return b.String(), nil
+}
+
+func (t *Tools) signature(function string) (string, error) {
+	load := t.KernelBTF
+	if load == nil {
+		load = btf.LoadKernelSpec
+	}
+	s, err := load()
+	if err != nil {
+		return "", fmt.Errorf("kernel BTF unavailable: %w", err)
+	}
+	var fn *btf.Func
+	if err := s.TypeByName(function, &fn); err != nil {
+		return "", fmt.Errorf("no function %q in kernel BTF (it may be inlined, static with a suffix such as .isra.0, or not exist)", function)
+	}
+	proto, ok := fn.Type.(*btf.FuncProto)
+	if !ok {
+		return "", errors.New("function has no prototype in BTF")
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s %s(", typeName(proto.Return), fn.Name)
+	for i, p := range proto.Params {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		fmt.Fprintf(&b, "%s %s", typeName(p.Type), p.Name)
+	}
+	b.WriteString(")\n")
+	for i, p := range proto.Params {
+		fmt.Fprintf(&b, "arg%d = %s\n", i+1, p.Name)
+	}
+	return b.String(), nil
+}
+
+// typeName 把 BTF 类型写成 C 风格的名字（只到指针与命名类型，足够判断参数含义）。
+func typeName(t btf.Type) string {
+	switch v := t.(type) {
+	case nil:
+		return "void"
+	case *btf.Void:
+		return "void"
+	case *btf.Pointer:
+		return typeName(v.Target) + " *"
+	case *btf.Const:
+		return "const " + typeName(v.Type)
+	case *btf.Volatile:
+		return typeName(v.Type)
+	case *btf.Typedef:
+		return v.Name
+	case *btf.Int:
+		return v.Name
+	case *btf.Struct:
+		return "struct " + v.Name
+	case *btf.Union:
+		return "union " + v.Name
+	case *btf.Enum:
+		return "enum " + v.Name
+	case *btf.FuncProto:
+		return "func"
+	}
+	return t.TypeName()
+}
+
+func (t *Tools) processLibs() (string, error) {
+	if t.PID == 0 {
+		return "", errors.New("no target process: the user did not give --pid")
+	}
+	f, err := os.Open(filepath.Join(t.Env.ProcRoot, strconv.Itoa(int(t.PID)), "maps"))
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	seen := map[string]bool{}
+	var files []string
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) < 6 || !strings.HasPrefix(fields[5], "/") || !strings.Contains(fields[1], "x") {
+			continue
+		}
+		if p := fields[5]; !seen[p] {
+			seen[p] = true
+			files = append(files, p)
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return "", err
+	}
+	return jsonText(map[string]any{"pid": t.PID, "executable_mappings": files}), nil
+}

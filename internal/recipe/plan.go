@@ -9,9 +9,19 @@ import (
 
 // Candidate 是规划结果中的一个配方。
 type Candidate struct {
-	Recipe  *Recipe
-	Score   float64
-	Matched []string // 命中的关键词
+	Recipe   *Recipe
+	Score    float64
+	Matched  []string // 命中的关键词
+	specific bool     // 至少命中一个具体（非泛泛）的关键词
+}
+
+// genericWords 是几乎对每个性能问题都成立的词：它们只说明「有问题」，不说明是哪类问题。
+// 命中时只算一半分，并且单凭它们不会直接选中配方（例如「数据库提交时偶尔卡顿」不应因为
+// 「卡顿」就选中内存回收）。
+var genericWords = map[string]bool{
+	"慢": true, "卡": true, "卡顿": true, "卡住": true, "停顿": true, "延迟": true, "耗时": true, "等待": true,
+	"高": true, "性能": true, "热点": true, "负载": true, "占用": true, "增长": true,
+	"slow": true, "latency": true, "stall": true, "wait": true, "hot": true, "perf": true, "growth": true,
 }
 
 // Plan 是 RecipePlanner 的结果：把一句描述匹配到配方（不依赖大模型，DESIGN §9.4）。
@@ -36,6 +46,7 @@ const (
 //
 // 中文关键词按子串匹配，分数是字数（越长越具体）；英文关键词按单词匹配（不少于 4 个字母的
 // 词允许词尾变化，如 retransmits 匹配 retransmit），每个词 2 分。配方名中的单词也算关键词。
+// 泛泛的词（genericWords）只算一半，并且最高分的配方至少命中一个具体的关键词才直接选中。
 func PlanFor(text string) Plan {
 	text = strings.ToLower(text)
 	words := asciiWords(text)
@@ -52,6 +63,11 @@ func PlanFor(text string) Plan {
 			}
 			seen[kw] = true
 			if s := keywordScore(kw, text, words); s > 0 {
+				if genericWords[kw] {
+					s /= 2
+				} else {
+					c.specific = true
+				}
 				c.Score += s
 				c.Matched = append(c.Matched, kw)
 			}
@@ -71,7 +87,7 @@ func PlanFor(text string) Plan {
 		cands = cands[:maxCandidates]
 	}
 	p := Plan{Candidates: cands, all: all}
-	if len(cands) == 1 || (len(cands) > 1 && cands[0].Score >= leadRatio*cands[1].Score) {
+	if len(cands) > 0 && cands[0].specific && (len(cands) == 1 || cands[0].Score >= leadRatio*cands[1].Score) {
 		p.Chosen = &cands[0]
 	}
 	return p

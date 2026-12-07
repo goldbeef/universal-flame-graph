@@ -74,7 +74,7 @@
 | `internal/collector` | Collector 接口与注册表：五种内置图 + 通用探针 |
 | `internal/spec` | ProbeSpec 解析（YAML / 一行式）、静态校验、运行环境检查与探针列表、开销估算（预探测本身挂 BPF，在 `internal/collector`） |
 | `internal/recipe` | 内置配方（`internal/recipe/recipes/*.yaml`，go:embed）、参数代入、RecipePlanner（关键词匹配） |
-| `internal/planner` | LLMPlanner（可选，M7，只输出 ProbeSpec） |
+| `internal/planner` | LLMPlanner（可选，M7，OpenAI；只输出 ProbeSpec）、查询工具、脱敏 |
 | `internal/envprobe` | 查内核函数、tracepoint、ELF 符号（CLI 和大模型共用） |
 | `internal/symbolize` | 内核与用户态符号化 |
 | `internal/render` | folded、可交互 SVG，按类型配色（HTML 在路线图中） |
@@ -125,7 +125,12 @@
   - **`vfs_fsync_range` 被内联**：内核 7.0 中 `vfs_fsync` 内联了 `vfs_fsync_range`，fsync 不再经过它的入口（kprobe 计数 0，`do_fsync` 与 `sys_enter_fsync` 都是 37）。fsync-latency 配方改用 `sys_enter/exit_fsync` 与 `sys_enter/exit_fdatasync` 两个 tracepoint 探针；不再覆盖 msync、sync_file_range。
   - **内核 6.16 起匿名管道函数改名**：`pipe_write` / `pipe_read` 成为 `anon_pipe_write` / `anon_pipe_read`，verify.py 用后缀匹配两者。
   - **多探针 spec 的耗时可以略超过 `-d`**：探针按顺序加载，第一个挂好后、其余还在加载时它已在记录（慢机器上约 0.5 秒），verify.py 的上限放宽到 1.15 倍。
-- **未写**：大模型规划器（M7）；USDT 参数。
+- **M7 已完成**（大模型规划器，§9.5）：`internal/planner`，OpenAI 的 Chat Completions 接口（工具调用），`ufg plan --llm cloud`。验证：
+  - 单元测试用假的 OpenAI 服务（`httptest`）按剧本回复：正常流程（查配方、查 tracepoint 与字段格式、提交）、spec 两次被退回后修正（字段不是整数；函数不存在并附「did you mean」）、连续 3 次不通过时放弃、模型不调用工具时提醒一次后把它的说明交给用户、调用次数上限、HTTP 401；脱敏：发出的进程库列表中 `/home/alice/` 变成 `/home/$USER/`、`[heap]` 等非文件映射不发送，模型用占位符写的 uprobe 路径在校验前换回真实路径，退回的错误里也不含真实用户名；保存的方案文件可以直接被 `spec.Parse` 读回。
+  - 端到端（arm64 VM，假的 OpenAI 服务）：`ufg plan --llm cloud --pid N --run --yes` 走完「没有配方 → 模型三轮调用 → 校验通过 → 保存方案 → 挂载采集」，工具返回的是 VM 上的真实数据（`syscalls:sys_*_fsync`、`sys_enter_fsync` 的字段），采到 Python 进程 fsync 的栈。
+  - 真实调用（arm64 VM，`gpt-5`）：「进程频繁打开文件，想知道是哪段代码在打开、各打开了多少次」，3 次调用、5505 + 2936 个 token。模型选了 `sys_exit_openat` 而不是会漏事件的 `sys_enter_openat`（系统提示中的提醒起了作用），另外挂了三个 0 次的 open 类 tracepoint；3 秒记到 852 次打开，与负载（约 290 次/秒）吻合。评测集（DESIGN §12 第 7 条）尚未运行。
+  - 同时修正了 M6 的配方匹配：只命中「卡顿」「慢」「延迟」这类泛泛的词时不再直接选中配方（此前「数据库提交时偶尔卡顿」会因「卡顿」选中内存回收配方），这类词只算一半分。
+- **未写**：USDT 参数；`--llm local`（OPENAI_BASE_URL 已可指向兼容的服务，但未验证）；评测集。
 
 ---
 
@@ -718,9 +723,10 @@ type Plan struct {
 
 **提供方与隐私**
 
-- 提供方可插拔：Claude API（工具调用），或任意 OpenAI 兼容接口（可指向本地模型）。
-- `--llm=off|local|cloud`，默认 `off`，需显式开启。
-- 发送给模型的内容（描述、符号名、进程名、内核版本）先经过脱敏：默认去掉主机名、路径中的用户名和命令行参数。`--show-prompt` 可以查看实际发送了什么。
+- 实现（M7）：OpenAI 的 Chat Completions 接口（工具调用），直接用 `net/http`，不引入新依赖。`OPENAI_API_KEY` 必需，`OPENAI_BASE_URL` 可指向兼容的服务，模型由 `--llm-model` / `UFG_LLM_MODEL` 指定，默认 `gpt-5`；遵循 `https_proxy`。
+- `--llm=off|cloud`，默认 `off`，需显式开启；`local` 尚未实现。
+- 实际提供的工具：`search_recipes`、`get_recipe`、`list_kernel_functions`、`list_tracepoints`、`get_tracepoint_format`、`get_function_signature`（内核 BTF）、`list_binary_symbols`、`list_usdt_probes`、`list_process_libs`，以及提交方案的 `submit_plan`（spec 的 YAML + 理由）。列表工具默认返回 50 条、最多 200 条，并给出总数。模型调用最多 25 次，提交未通过校验最多 3 次；模型直接回答而不提交时提醒一次。
+- 发送给模型的内容（描述、符号名、进程名、内核版本）先经过脱敏：主机名换成 `<host>`，`/home/<用户>/`、`/Users/<用户>/` 换成 `$USER`，模型提交的 spec 再换回真实值；进程的命令行参数从不发送（`list_process_libs` 只发可执行映射的文件路径）。`--show-prompt` 打印实际发送的每条消息。
 
 **可复现**：每次规划都把 Plan 保存成 `plan-<时间>.yaml`。之后用 `ufg record -f` 直接复用，不再经过模型。
 
@@ -758,7 +764,8 @@ ufg plan [--run] "<描述>" [record 参数...]           # 描述 → 配方；�
 ufg probe ls kernel|tracepoint|perf [GLOB]        # 查探针（也是给大模型的工具），每行可直接用作探针点
 ufg probe ls user TARGET [GLOB] [-p PID]
 ufg probe ls usdt TARGET [GLOB] [-p PID]          # USDT 探针，按 PROVIDER:NAME 匹配；位置数与信号量写到 stderr
-ufg plan "<描述>" --llm cloud|local [-o spec.yaml]   # M7：配方不命中时交给大模型
+ufg plan --llm cloud [--pid N] [--llm-model M] [--show-prompt] [-o plan.yaml] [--run [--yes]] "<描述>" [record 参数...]
+                                                 # M7：配方不命中时交给大模型（OpenAI）
 ufg explain out.folded                           # 路线图
 ```
 
@@ -769,8 +776,8 @@ ufg explain out.folded                           # 路线图
 sudo ufg plan --run "看看是谁在触发 TCP 重传" -d 30s -o retrans.svg
 
 # 开放式描述，交给大模型规划；确认后执行
-sudo ufg plan "mysqld 写 binlog 偶尔卡几百毫秒" --pid $(pgrep mysqld) --llm cloud -o spec.yaml
-sudo ufg record -f spec.yaml -d 60s -o binlog.svg
+sudo ufg plan --llm cloud --pid $(pgrep mysqld) -o binlog.yaml "mysqld 写 binlog 偶尔卡几百毫秒"
+sudo ufg record -f binlog.yaml -p $(pgrep mysqld) -d 60s -o binlog.svg
 ```
 
 ---
@@ -799,7 +806,7 @@ universal-flame-graph/
     ├── collector/           # Collector 接口、注册表；*_linux.go 为 BPF 实现
     ├── spec/                # ProbeSpec 定义、解析、校验、运行环境检查（预探测在 collector/probe_linux.go）
     ├── recipe/              # 配方加载、参数代入、RecipePlanner；recipes/*.yaml 为内置配方（go:embed）
-    ├── planner/             # M7：LLMPlanner 与工具定义
+    ├── planner/             # M7：LLMPlanner（OpenAI Chat Completions）、查询工具、脱敏、方案文件
     ├── envprobe/            # 查询内核函数、tracepoint、ELF 符号（CLI 与大模型共用）
     ├── symbolize/           # kallsyms、ELF、perf-map
     └── render/              # svg、palettes（跨平台）
@@ -817,7 +824,7 @@ universal-flame-graph/
 | **M4 体验**（已完成） | C++/Rust demangle、JIT perf map | `cpp_demo`、`jit_demo` 栈完整且名字正确 |
 | **M5 ProbeSpec**（已完成） | `probe.bpf.c`、spec 解析与 Validator、预探测、`ufg probe ls`、`ufg record -f` | 手写 spec 能跑通 count / latency / arg 三种模式，覆盖 kprobe、uprobe、tracepoint |
 | **M6 配方库**（已完成） | `perf:` 探针、`match` 按值配对、15 个配方、`ufg recipes`、`ufg plan`、RecipePlanner；pagefault 和 oncpu 有等价配方 | 常见描述无需大模型即可命中 |
-| **M7 大模型规划器（可选）** | LLMPlanner、工具集、脱敏、Plan 保存与确认流程 | 一组评测描述的规划成功率（符号真实且通过校验）达到目标 |
+| **M7 大模型规划器（可选）**（已完成，评测集待运行） | LLMPlanner（OpenAI）、工具集、脱敏、Plan 保存与确认流程 | 一组评测描述的规划成功率（符号真实且通过校验）达到目标 |
 | **路线图** | 交互式 HTML（超大图）、进程退出前快照（perf mmap 事件，见 §5.3）、差分火焰图、chain graph（多层唤醒）、`.eh_frame` 展开、cgroup 过滤、pprof 导出、USDT 参数、按字段等值过滤（如 `op == FUTEX_WAIT`）、`ufg explain` | — |
 
 ---

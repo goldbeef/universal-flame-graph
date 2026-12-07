@@ -35,7 +35,11 @@ func TestPlan(t *testing.T) {
 		"等锁的时候谁持有锁":                       "offwake",
 		"内存一直在涨":                          "?",
 		"hello world":                     "",
-		"今天天气不错":                          "",
+		// 只有泛泛的词（卡顿、慢、延迟）时不选配方：交给大模型或让用户换个说法。
+		"数据库提交时偶尔卡顿": "",
+		"it is slow": "",
+		"接口延迟高":      "",
+		"今天天气不错":     "",
 	} {
 		p := PlanFor(text)
 		var got string

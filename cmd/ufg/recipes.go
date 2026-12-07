@@ -233,9 +233,7 @@ func runPlan(args []string) error {
 			fmt.Fprintf(os.Stderr, "  params: %s (ufg recipes show %s)\n", strings.Join(r.ParamNames(), ", "), r.Name)
 		}
 		if !*run {
-			fmt.Fprintf(os.Stderr, "Run it with --run, or:\n")
-			fmt.Println("ufg record " + shellJoin(cmd))
-			return nil
+			return offerRecord(cmd)
 		}
 		return runRecord(cmd)
 	}
@@ -326,8 +324,7 @@ func planWithLLM(text string, rest []string, pid uint32, model, out string, show
 	cmd := append(plan.RecordArgs(out), rest...)
 	fmt.Fprintf(os.Stderr, "\nSaved to %s (rerun without the model: ufg record %s)\n", out, shellJoin(cmd))
 	if !run {
-		fmt.Println("ufg record " + shellJoin(cmd))
-		return nil
+		return offerRecord(cmd)
 	}
 	if !yes {
 		fmt.Fprint(os.Stderr, "Record with this plan? [y/N] ")
@@ -410,4 +407,61 @@ func readDescription(in io.Reader, terminal bool, prompt io.Writer) (string, err
 		return "", errors.New("empty description: say what is wrong, e.g. ufg plan \"写日志偶尔卡几百毫秒\"")
 	}
 	return text, nil
+}
+
+// offerRecord 在没有 --run 时收尾：终端上（root）问是否现在就用这个方案采集；否则（脚本、管道、
+// 非 root）打印命令，方案照样保存。命令总是打印到标准输出，便于脚本取用。
+func offerRecord(cmd []string) error {
+	line := "ufg record " + shellJoin(cmd)
+	if !isTerminal(os.Stdin) {
+		fmt.Println(line)
+		return nil
+	}
+	if os.Geteuid() != 0 {
+		fmt.Fprintf(os.Stderr, "\nRecording needs root; run:\n  sudo %s\n", line)
+		fmt.Println(line)
+		return nil
+	}
+	fmt.Fprintf(os.Stderr, "\nRecord now: %s\n  (%s)\n[y/N] ", line, recordScope(cmd))
+	answer, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+	if a := strings.ToLower(strings.TrimSpace(answer)); a != "y" && a != "yes" {
+		fmt.Fprintln(os.Stderr, "Not recording. Run it later with:")
+		fmt.Println(line)
+		return nil
+	}
+	return runRecord(cmd)
+}
+
+// recordScope 用一句话说明这条 record 命令会采什么：哪个进程、多久、写到哪里（没写的按 record 的默认值）。
+func recordScope(cmd []string) string {
+	val := func(names ...string) string {
+		for i, a := range cmd {
+			for _, n := range names {
+				if a == n && i+1 < len(cmd) {
+					return cmd[i+1]
+				}
+				if v, ok := strings.CutPrefix(a, n+"="); ok {
+					return v
+				}
+			}
+		}
+		return ""
+	}
+	who := "the whole system"
+	if p := val("-p", "--p", "-pid", "--pid"); p != "" {
+		who = "process " + p
+	} else if t := val("-t", "--t"); t != "" {
+		who = "thread " + t
+	}
+	how := "10s"
+	if d := val("-d", "--d"); d == "0" || d == "0s" {
+		how = "until Ctrl-C"
+	} else if d != "" {
+		how = d
+	}
+	out := val("-o", "--o")
+	if out == "" {
+		out = "the default file name (TYPE.svg)"
+	}
+	return fmt.Sprintf("%s, %s, output %s", who, how, out)
 }

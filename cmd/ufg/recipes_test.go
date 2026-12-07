@@ -42,3 +42,18 @@ func TestReadDescription(t *testing.T) {
 		t.Errorf("an over-long description should be rejected: %v", err)
 	}
 }
+
+func TestRecordScope(t *testing.T) {
+	for _, c := range []struct {
+		cmd  []string
+		want string
+	}{
+		{[]string{"oncpu"}, "the whole system, 10s, output the default file name (TYPE.svg)"},
+		{[]string{"-f", "plan.yaml", "-p", "1234", "-d", "30s", "-o", "x.svg"}, "process 1234, 30s, output x.svg"},
+		{[]string{"--recipe", "cpu", "-t=77", "-d", "0"}, "thread 77, until Ctrl-C, output the default file name (TYPE.svg)"},
+	} {
+		if got := recordScope(c.cmd); got != c.want {
+			t.Errorf("recordScope(%q) = %q, want %q", c.cmd, got, c.want)
+		}
+	}
+}

@@ -30,10 +30,12 @@ type Plan struct {
 	Chosen     *Candidate
 	Candidates []Candidate // 按分数从高到低，最多 3 个
 	Ignored    []string    // 因为否定（如「CPU 不高」）没有参与匹配的小句
-	all        []Candidate
+	all        []Candidate // 命中任何关键词的配方（不设分数线），按分数排序
 }
 
-// Search 返回描述命中的全部配方（不截断），按分数排序。
+// Search 返回命中任何关键词的全部配方，按分数排序。与 PlanFor 不同，没有分数线：
+// 搜索是用户（或模型）主动查找，「锁」这样的单字也应当找到 futex-wait；分数线只用来
+// 决定 ufg plan 是否替用户选配方。
 func Search(text string) []Candidate { return PlanFor(text).all }
 
 const (
@@ -74,7 +76,7 @@ func PlanFor(text string) Plan {
 				c.Matched = append(c.Matched, kw)
 			}
 		}
-		if c.Score >= minScore {
+		if c.Score > 0 {
 			cands = append(cands, c)
 		}
 	}
@@ -85,6 +87,12 @@ func PlanFor(text string) Plan {
 		return cands[i].Recipe.Name < cands[j].Recipe.Name
 	})
 	all := cands
+	cands = nil
+	for _, c := range all {
+		if c.Score >= minScore {
+			cands = append(cands, c)
+		}
+	}
 	if len(cands) > maxCandidates {
 		cands = cands[:maxCandidates]
 	}
@@ -122,8 +130,9 @@ func keywordScore(kw, text string, words []string) float64 {
 	return 0
 }
 
-// wordMatches：完全相同，或关键词不少于 4 个字母且是该词的前缀、多出的部分不超过 3 个字母
-// （retransmits / retransmission ≈ retransmit，faults ≈ fault）。
+// wordMatches：完全相同，或关键词不少于 4 个字母且是该词的前缀、多出的部分不超过 4 个字母
+// （retransmits ≈ retransmit，faults ≈ fault，contended ≈ contend）。拼写变了的不算：
+// retransmission 不以 retransmit 开头。
 func wordMatches(word, kw string) bool {
 	if word == kw {
 		return true

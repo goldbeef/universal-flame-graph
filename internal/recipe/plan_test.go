@@ -85,3 +85,28 @@ func TestNegatedClause(t *testing.T) {
 		t.Errorf("ignored %q", ignored)
 	}
 }
+
+// 搜索没有分数线：单字、泛泛的词也能找到配方（分数线只决定 ufg plan 是否替用户选）。
+func TestSearchNoThreshold(t *testing.T) {
+	for q, want := range map[string]string{"锁": "futex-wait", "慢": "", "缺页": "page-faults", "cpu 不高": ""} {
+		var names []string
+		for _, c := range Search(q) {
+			names = append(names, c.Recipe.Name)
+		}
+		if want == "" {
+			continue
+		}
+		if len(names) == 0 || names[0] != want {
+			t.Errorf("Search(%q) = %v, want %s first", q, names, want)
+		}
+	}
+	if got := Search("慢"); len(got) == 0 {
+		t.Error("a generic word should still list recipes in search")
+	}
+	if got := Search("cpu 不高"); len(got) != 0 {
+		t.Errorf("negated clauses do not match in search either: %v", got)
+	}
+	if p := PlanFor("锁"); p.Chosen != nil || len(p.Candidates) != 0 {
+		t.Errorf("ufg plan keeps its threshold: %+v", p)
+	}
+}

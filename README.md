@@ -102,6 +102,7 @@ ufg recipes                                     # 列出全部配方
 ufg recipes search 刷盘 慢                       # 按关键词搜索
 ufg recipes show fsync-latency                  # 说明、参数、展开后的 spec
 ufg recipes show fsync-latency --set min=10ms   # 看代入参数后的 spec
+ufg recipes -h                                  # 用法
 sudo ufg record --recipe fsync-latency --set min=10ms -p 1234 -d 30s -o fsync.svg
 ```
 
@@ -134,7 +135,7 @@ sudo ufg record --recipe fsync-latency --set min=10ms -p 1234 -d 30s -o fsync.sv
 3. 参数：名字、类型（`duration` / `int` / `string`）、默认值、含义；
 4. 展开后的 ProbeSpec。带 `--set` 时是代入参数后的结果，可以先用它检查参数写得对不对。
 
-指向内置火焰图的配方（`offcpu`、`wakeup`、`offwake`）没有 spec，`show` 只提示对应的命令 `ufg record offcpu [flags]`。
+指向内置火焰图的配方（`offcpu`、`wakeup`、`offwake`）没有 spec，`show` 只提示对应的命令 `ufg record offcpu [flags]`；对它们加 `--set` 会报错（与 `record` 一致）。
 
 ### 运行：`ufg record --recipe NAME`
 
@@ -169,13 +170,13 @@ sudo ufg record -f my-fsync.yaml -p 1234 -d 30s -o fsync.svg
 
 ### 搜索：`ufg recipes search WORDS...`
 
-按关键词给每个配方打分，列出达到分数线的全部配方，分数高的在前，行末方括号里是命中的关键词。规则（与 `ufg plan` 选配方相同）：
+按关键词给每个配方打分，列出命中任何关键词的全部配方，分数高的在前，行末方括号里是命中的关键词。打分规则与 `ufg plan` 选配方相同：
 
 - 每个配方的关键词是它的 `keywords`，加上配方名按 `-` 拆开的各段（`tcp-retransmit` → `tcp`、`retransmit`）。
 - 中文关键词按子串匹配，得分是字数：越长越具体（「锁竞争」3 分，「锁」1 分）。
 - 英文关键词按单词匹配，每个词 2 分；多词关键词（`page fault`）要求连续出现；4 个字母以上的关键词允许词尾多出不超过 4 个字母（`retransmits`、`faults` 都能命中）。
 - 「慢」「卡顿」「延迟」「高」「等待」「slow」「wait」这类泛泛的词只算一半分。
-- 总分不到 2 分的不列出。所以只输入一个单字（`锁`）或一个泛泛的词（`慢`）会搜不到，多写一个词（`锁 等待`、`锁竞争`、`futex`）即可。
+- 搜索没有分数线：单字（`锁`）、泛泛的词（`慢`）也能列出配方，只是排序靠分数，泛泛的词会列出一长串。`ufg plan` 则要求至少 2 分、并且明显领先才替你选，见下一节。
 - 否定的小句不参与匹配：`search cpu 不高` 搜不到 cpu 配方。
 
 ### 按描述选配方：`ufg plan`

@@ -24,6 +24,15 @@ type setFlag []string
 func (s *setFlag) String() string     { return strings.Join(*s, ",") }
 func (s *setFlag) Set(v string) error { *s = append(*s, v); return nil }
 
+const recipesUsage = `Usage:
+  ufg recipes                                  list all recipes
+  ufg recipes search WORDS...                  find recipes by keywords (best match first)
+  ufg recipes show NAME [--set NAME=VALUE,...] description, params and the expanded spec
+
+Run a recipe with: sudo ufg record --recipe NAME [--set NAME=VALUE,...] [-p PID] [-d 30s] [-o out.svg]
+Builtin recipes (offcpu, wakeup, offwake) take their graph's flags instead of --set.
+`
+
 // runRecipes 实现 ufg recipes [search WORDS... | show NAME [--set ...]]。
 func runRecipes(args []string, w io.Writer) error {
 	if len(args) == 0 {
@@ -31,8 +40,15 @@ func runRecipes(args []string, w io.Writer) error {
 		return nil
 	}
 	switch args[0] {
+	case "-h", "-help", "--help", "help":
+		fmt.Fprint(w, recipesUsage)
+		return nil
 	case "search":
 		text := strings.Join(args[1:], " ")
+		if text == "-h" || text == "--help" {
+			fmt.Fprint(w, recipesUsage)
+			return nil
+		}
 		if strings.TrimSpace(text) == "" {
 			return errors.New("usage: ufg recipes search WORDS...")
 		}
@@ -52,6 +68,10 @@ func runRecipes(args []string, w io.Writer) error {
 		fs := flag.NewFlagSet("recipes show", flag.ContinueOnError)
 		var sets setFlag
 		fs.Var(&sets, "set", "recipe parameters NAME=VALUE[,NAME=VALUE...] (repeatable)")
+		if len(args) >= 2 && (args[1] == "-h" || args[1] == "--help") {
+			fmt.Fprint(w, recipesUsage)
+			return nil
+		}
 		if len(args) < 2 || strings.HasPrefix(args[1], "-") {
 			return errors.New("usage: ufg recipes show NAME [--set NAME=VALUE,...]")
 		}
@@ -65,13 +85,16 @@ func runRecipes(args []string, w io.Writer) error {
 		if err != nil {
 			return err
 		}
+		if r.Builtin != "" && len(sets) > 0 { // 与 record 一致：内置图配方没有参数
+			return fmt.Errorf("recipe %s is the builtin graph %s; it takes no --set (use its flags, see ufg record -h)", r.Name, r.Builtin)
+		}
 		set, err := recipe.ParseSet(sets)
 		if err != nil {
 			return err
 		}
 		return showRecipe(w, r, set)
 	}
-	return fmt.Errorf("unknown recipes command %q: want search or show (or nothing, to list)", args[0])
+	return fmt.Errorf("unknown recipes command %q: want search or show (or nothing, to list; -h for help)", args[0])
 }
 
 func listRecipes(w io.Writer, rs []*recipe.Recipe, matched map[string][]string) {

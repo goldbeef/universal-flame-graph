@@ -399,9 +399,11 @@ type Symbolizer interface {
 | `folded` | 见 §3.4 |
 | `svg` | 自己实现 flamegraph.pl 的布局：子节点按字母序排列，宽度与 Total 成比例，宽度小于 0.1px 的节点裁掉；每个矩形带 `<title>` tooltip（名称、值、百分比）；内嵌少量 JS 实现点击缩放和搜索 |
 | `html`（路线图） | 嵌入 JSON 树和一个 JS 视图，支持缩放、搜索、icicle/倒置切换、按 Role 和 Kind 高亮；面向 SVG 渲染吃力的超大图 |
-| `pprof`（路线图） | 可以导入 Go 生态和 Grafana 等工具 |
+| `pprof` | gzip 压缩的 profile.proto，`-o` 以 `.pb.gz` / `.pprof` / `.pb` 结尾时自动选用，见下文 |
 
 **on-cpu 的数值**：数据始终是样本数（folded 输出因此与 flamegraph.pl / BCC / perf 兼容）；已知采样频率时，标题和 tooltip 同时显示估算的 CPU 时间（样本数 ÷ 频率），例如 `Total: 491 samples ≈ 4.96s CPU @ 99Hz`、`path_a_leaf (331 samples ≈ 3.34s CPU, 67.41%)`。时间比样本数直观，并且不同采样频率下可以直接比较（样本数不能）；它是估算值，样本少时误差大，多核上可超过墙钟时间。`ufg record` 自动带上频率；`ufg render` 渲染 folded 文件时用 `--freq 99` 提供，否则只显示样本数。
+
+**pprof 导出**（`profile.WritePprof`）。protobuf 编码手写（varint、长度前缀、packed repeated 三种就够用），不为此引入 `github.com/google/pprof/profile` 及其依赖。映射规则：每个不同的帧（名字、类型、角色都相同）对应一个 Function 和一个 Location（各一行 Line，不带地址和 Mapping，因为符号已经解析好）；函数名与 folded 中的写法相同（`_[k]` / `_[j]` / `_[w]` 后缀），所以两种格式之间名字一一对应，栈根部的进程 / 线程名也作为帧保留，在 pprof 里可以 `-focus` 某个进程。相同的栈先合并，location_id 从叶子到根。样本类型：on-cpu 为 `samples/count`，已知采样频率时再加一列 `cpu/nanoseconds`（值 = 样本数 × 1e9 / 频率）并写 period_type / period，与 Go 自己的 CPU profile 一致，`-sample_index=cpu` 即按估算的 CPU 时间排序；耗时类为 `<类型>/nanoseconds`；其他为 `<类型>/<单位>`。`duration` 元数据写入 duration_nanos，类型标题写入 comment。验证：单元测试用 `go tool pprof -raw` 读回，逐项核对样本类型、period、duration、每个样本的值和 location 顺序；真实 arm64 采集（oncpu_demo，264:132 样本 @99Hz）转换后 `pprof -top -sample_index=cpu` 显示 path_a_leaf 2.67s、path_b_leaf 1.33s，与火焰图一致。
 
 配色确定性：同一函数名在多次运行中保持同一颜色，颜色由「名称哈希 → 色系内偏移」得到，便于多张图对比。
 
@@ -847,7 +849,7 @@ universal-flame-graph/
 | **M5 ProbeSpec**（已完成） | `probe.bpf.c`、spec 解析与 Validator、预探测、`ufg probe ls`、`ufg record -f` | 手写 spec 能跑通 count / latency / arg 三种模式，覆盖 kprobe、uprobe、tracepoint |
 | **M6 配方库**（已完成） | `perf:` 探针、`match` 按值配对、15 个配方、`ufg recipes`、`ufg plan`、RecipePlanner；pagefault 和 oncpu 有等价配方 | 常见描述无需大模型即可命中 |
 | **M7 大模型规划器（可选）**（已完成，评测集待运行） | LLMPlanner（OpenAI）、工具集、脱敏、Plan 保存与确认流程 | 一组评测描述的规划成功率（符号真实且通过校验）达到目标 |
-| **路线图** | 交互式 HTML（超大图）、进程退出前快照（perf mmap 事件，见 §5.3）、chain graph（多层唤醒）、cgroup 过滤、pprof 导出、USDT 参数、按字段等值过滤（如 `op == FUTEX_WAIT`）、`ufg explain` | — |
+| **路线图** | 交互式 HTML（超大图）、进程退出前快照（perf mmap 事件，见 §5.3）、chain graph（多层唤醒）、cgroup 过滤、USDT 参数、按字段等值过滤（如 `op == FUTEX_WAIT`）、`ufg explain` | — |
 
 ---
 

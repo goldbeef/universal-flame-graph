@@ -49,7 +49,7 @@ sudo ufg record wakeup -p 1234 -o wakeup.svg                   # 只看唤醒者
 sudo ufg record pagefault -p 1234 --fault major -o pf.svg      # 触发磁盘读入的缺页
 ```
 
-`-o` 的扩展名决定格式（`.svg` / `.folded`），也可以用 `--format` 指定；`-d 0` 表示一直采集到 Ctrl-C。
+`-o` 的扩展名决定格式（`.svg` / `.folded` / `.pb.gz` 或 `.pprof`），也可以用 `--format` 指定；`-d 0` 表示一直采集到 Ctrl-C。
 
 渲染已有的 folded 文件（包括 BCC、perf 生成的）：
 
@@ -58,6 +58,21 @@ ufg render --type offwake -o ow.svg offwaketime.folded
 ufg render --type oncpu --freq 99 -o cpu.svg cpu.folded   # --freq：同时显示估算的 CPU 时间
 ufg list                                                  # 列出内置类型
 ```
+
+### 导出 pprof
+
+`-o` 以 `.pb.gz` 或 `.pprof` 结尾时写出 pprof 格式（`record` 和 `render` 都可以），可以用 `go tool pprof`、Pyroscope、Grafana 等工具打开：
+
+```bash
+sudo ufg record oncpu -p 1234 -d 30s -o cpu.pb.gz
+go tool pprof -top -sample_index=cpu cpu.pb.gz       # 按估算的 CPU 时间排序
+go tool pprof -http=:8080 cpu.pb.gz                  # 浏览器里看火焰图、调用图、源码……
+ufg render --type oncpu --freq 99 -o cpu.pb.gz cpu.folded   # 已有的 folded 文件也可以转换
+```
+
+- 帧名与 folded 相同（内核帧带 `_[k]`，唤醒者一侧带 `_[w]`），栈根部的进程 / 线程名也是帧，pprof 里可以按进程筛选（`-focus`）。
+- 样本类型：on-cpu 是 `samples/count`，已知采样频率时再加一列 `cpu/nanoseconds`；耗时类（offcpu、offwake 等）是 `<类型>/nanoseconds`；其他按各自的单位，例如 `pagefault/faults`。
+- 符号已经解析好，pprof 打开时提示「Main binary filename not available」是正常的。
 
 ## 常用参数
 
@@ -395,4 +410,4 @@ DESIGN.md             设计文档：架构、数据模型、验证结果、路�
 
 ## 状态
 
-M1–M7 已完成：五种火焰图、用户态符号化（含调试文件、JIT、demangle）、栈正确性验证、自定义探针（ProbeSpec、USDT、perf 事件、按值配对）、配方库与按描述匹配配方，以及可选的大模型规划器（OpenAI）。之后加入了 `.eh_frame` 展开（`--unwind dwarf`）、栈很浅时的提示和差分火焰图（`ufg diff`）。arm64 与 x86_64 都已验证。其余计划见 [DESIGN.md §11](DESIGN.md)。
+M1–M7 已完成：五种火焰图、用户态符号化（含调试文件、JIT、demangle）、栈正确性验证、自定义探针（ProbeSpec、USDT、perf 事件、按值配对）、配方库与按描述匹配配方，以及可选的大模型规划器（OpenAI）。之后加入了 `.eh_frame` 展开（`--unwind dwarf`）、栈很浅时的提示、差分火焰图（`ufg diff`）和 pprof 导出。arm64 与 x86_64 都已验证。其余计划见 [DESIGN.md §11](DESIGN.md)。

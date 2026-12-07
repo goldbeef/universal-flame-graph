@@ -214,6 +214,9 @@ func TestWriteFormats(t *testing.T) {
 	if err := Write(&buf, p, "png", Options{}); err == nil {
 		t.Error("unknown format should fail")
 	}
+	if FormatFromPath("x.pb.gz") != "pprof" || FormatFromPath("x.pprof") != "pprof" {
+		t.Error("FormatFromPath pprof")
+	}
 	if FormatFromPath("x.folded") != "folded" || FormatFromPath("x.SVG") != "svg" {
 		t.Error("FormatFromPath")
 	}

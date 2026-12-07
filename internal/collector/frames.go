@@ -31,6 +31,19 @@ func isTracingFrame(name string) bool {
 	return false
 }
 
+// dropRepeatedLeaf 去掉内核栈叶子端重复的一个地址。kern 的顺序为叶 → 根。
+//
+// tracepoint 上的栈来自 perf_fetch_caller_regs：pc 取的是 perf_trace_* 的返回地址，回溯又从
+// perf_trace_* 自己的帧开始，帧记录里的返回地址还是它，于是叶子端出现两个完全相同的地址
+// （例如 try_to_free_pages 出现两次）。真实的栈里，叶子的 pc 不会等于它调用者帧里的返回地址，
+// 所以只比较最靠叶子的两个地址，相等时去掉一个；递归调用在更深处的重复地址不受影响。
+func dropRepeatedLeaf(kern []uint64) []uint64 {
+	if len(kern) >= 2 && kern[0] == kern[1] {
+		return kern[1:]
+	}
+	return kern
+}
+
 // tracingWindow 是叶子端检查跟踪框架帧的范围。
 const tracingWindow = 8
 

@@ -41,6 +41,21 @@ func TestNewUnknownType(t *testing.T) {
 	}
 }
 
+func TestDropRepeatedLeaf(t *testing.T) {
+	cases := []struct{ in, want []uint64 }{
+		{[]uint64{0x10, 0x10, 0x20}, []uint64{0x10, 0x20}},       // tracepoint：pc 与第一个返回地址相同
+		{[]uint64{0x10, 0x20, 0x20}, []uint64{0x10, 0x20, 0x20}}, // 更深处的重复（递归）保留
+		{[]uint64{0x10, 0x20}, []uint64{0x10, 0x20}},
+		{[]uint64{0x10}, []uint64{0x10}},
+		{nil, nil},
+	}
+	for _, c := range cases {
+		if got := dropRepeatedLeaf(c.in); !slices.Equal(got, c.want) {
+			t.Errorf("dropRepeatedLeaf(%x) = %x, want %x", c.in, got, c.want)
+		}
+	}
+}
+
 func TestTrimTracingLeaf(t *testing.T) {
 	names := []string{"worker_thread", "schedule", "__schedule", "__bpf_trace_sched_switch", "bpf_trace_run4", "bpf_prog_6deef7357e7b4530", "bpf_prog_6deef7357e7b4530"}
 	var in []profile.Frame

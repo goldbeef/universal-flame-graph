@@ -303,7 +303,7 @@ func (s *bpfSession) lost(meta map[string]string) uint64 {
 // 进程名 ; 线程名 ; user[n-1] … user[0] ; kern[m-1] … kern[0]（根部按 --comm，见 commFrames）
 func (s *bpfSession) frames(sym symbolize.Symbolizer, k *stackKey) []profile.Frame {
 	user := insertLeafCaller(s.stack(k.UserStackID), k.UserLR, func(ip uint64) profile.Frame { return sym.User(k.TGID, ip) })
-	kern := s.stack(k.KernStackID)
+	kern := dropRepeatedLeaf(s.stack(k.KernStackID))
 	out := make([]profile.Frame, 0, 2+len(user)+len(kern))
 	out = append(out, commFrames(s.comm, k.pcomm(), k.comm())...)
 	for i := len(user) - 1; i >= 0; i-- {

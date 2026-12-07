@@ -210,17 +210,37 @@ func TestRecipePageFaults(t *testing.T) {
 	}
 }
 
+var spinSink uint64
+
+// spin 在 CPU 上忙 d 这么久。时钟每 65536 次迭代才读一次：time.Now 走 vDSO，Go 为它切到
+// 系统栈，vDSO 又没有帧指针，采到 vDSO 里的样本栈会断在 runtime.walltime，不经过 spin。
+// 每次迭代都读时钟时，这部分样本可能占到大半（取决于机器上 vDSO 时钟的开销）。
+//
 //go:noinline
 func spin(d time.Duration) {
+	x := spinSink
 	for end := time.Now().Add(d); time.Now().Before(end); {
+		for i := 0; i < 1<<16; i++ {
+			x = x*6364136223846793005 + 1442695040888963407
+		}
 	}
+	spinSink = x
 }
 
 func TestRecipeCPU(t *testing.T) {
 	requireRoot(t)
 	p, _ := runRecipe(t, "cpu", map[string]string{"freq": "199"}, func() { spin(600 * time.Millisecond) })
 	got := under(p, "recipe.spin")
-	t.Logf("cpu: %d samples under spin, meta %v", got, p.Meta)
+	t.Logf("cpu: %d of %d samples under spin, meta %v", got, p.Total(), p.Meta)
+	if testing.Verbose() {
+		for _, s := range p.Samples {
+			names := make([]string, len(s.Stack))
+			for i, f := range s.Stack {
+				names[i] = f.Name
+			}
+			t.Logf("  %d %s", s.Value, strings.Join(names, ";"))
+		}
+	}
 	between(t, "samples at 199 Hz over 600ms", got, 100, 140)
 	if p.Meta[profile.MetaFrequency] == "" {
 		t.Error("cpu recipe should record the frequency (to show CPU time)")

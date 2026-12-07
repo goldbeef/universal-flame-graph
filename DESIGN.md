@@ -134,7 +134,7 @@
   - 端到端（arm64 VM，假的 OpenAI 服务）：`ufg plan --llm cloud --pid N --run --yes` 走完「没有配方 → 模型三轮调用 → 校验通过 → 保存方案 → 挂载采集」，工具返回的是 VM 上的真实数据（`syscalls:sys_*_fsync`、`sys_enter_fsync` 的字段），采到 Python 进程 fsync 的栈。
   - 真实调用（arm64 VM，`gpt-5`）：「进程频繁打开文件，想知道是哪段代码在打开、各打开了多少次」，3 次调用、5505 + 2936 个 token。模型选了 `sys_exit_openat` 而不是会漏事件的 `sys_enter_openat`（系统提示中的提醒起了作用），另外挂了三个 0 次的 open 类 tracepoint；3 秒记到 852 次打开，与负载（约 290 次/秒）吻合。评测集（DESIGN §12 第 7 条）尚未运行。
   - 同时修正了 M6 的配方匹配：只命中「卡顿」「慢」「延迟」这类泛泛的词时不再直接选中配方（此前「数据库提交时偶尔卡顿」会因「卡顿」选中内存回收配方），这类词只算一半分。
-- **未写**：USDT 参数；`--llm local`（OPENAI_BASE_URL 已可指向兼容的服务，但未验证）；评测集。
+- **未写**：USDT 参数；评测集。本地模型：`--llm cloud` 加 `OPENAI_BASE_URL` 指向本地的兼容服务（Ollama、vLLM 等），不需要密钥，模型可自动选；不另设 `local` 取值。
 
 ---
 
@@ -747,8 +747,11 @@ type Plan struct {
 
 **提供方与隐私**
 
-- 实现（M7）：OpenAI 的 Chat Completions 接口（工具调用），直接用 `net/http`，不引入新依赖。`OPENAI_API_KEY` 必需，`OPENAI_BASE_URL` 可指向兼容的服务，模型由 `--llm-model` / `UFG_LLM_MODEL` 指定，默认 `gpt-5`；遵循 `https_proxy`。
-- `--llm=off|cloud`，默认 `off`，需显式开启；`local` 尚未实现。
+- 实现（M7）：OpenAI 的 Chat Completions 接口（工具调用），直接用 `net/http`，不引入新依赖；遵循 `https_proxy`。
+- `--llm=off|cloud`，默认 `off`，需显式开启。本地模型服务（Ollama、vLLM、llama.cpp、LM Studio）提供同一套接口，所以不另设 `local` 模式：`cloud` 连到 `OPENAI_BASE_URL`（默认 api.openai.com），指向本地服务就是用本地模型，与 OpenAI 官方 SDK 的约定一致（`planner.NewClientFromEnv`）：
+  - 地址是 api.openai.com 时，`OPENAI_API_KEY` 必需，模型默认 `gpt-5`。
+  - 其他地址：`OPENAI_API_KEY` 可选，设了就原样发送（用户自己把地址指向了这个服务；本地服务不需要时应 unset，README 有提示），没设就不带 Authorization 头（Ollama、本地 vLLM 默认不校验）。没有通用的默认模型：`--llm-model` 与 `UFG_LLM_MODEL` 都没给时 `GET /models`，恰好一个就用它，多个则报错并列出，零个或连不上也报错。
+  - 本地模型的工具调用能力参差不齐，交出的方案同样要过校验（§9.6），所以小模型最多是多重试几次或失败，不会挂上非法的探针。
 - 实际提供的工具：`search_recipes`、`get_recipe`、`list_kernel_functions`、`list_tracepoints`、`get_tracepoint_format`、`get_function_signature`（内核 BTF）、`list_binary_symbols`、`list_usdt_probes`、`list_process_libs`，以及提交方案的 `submit_plan`（spec 的 YAML + 理由）。列表工具默认返回 50 条、最多 200 条，并给出总数。模型调用最多 25 次，提交未通过校验最多 3 次；模型直接回答而不提交时提醒一次。
 - 发送给模型的内容（描述、符号名、进程名、内核版本）先经过脱敏：主机名换成 `<host>`，`/home/<用户>/`、`/Users/<用户>/` 换成 `$USER`，模型提交的 spec 再换回真实值；进程的命令行参数从不发送（`list_process_libs` 只发可执行映射的文件路径）。`--show-prompt` 打印实际发送的每条消息。
 

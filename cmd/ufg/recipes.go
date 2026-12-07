@@ -138,14 +138,15 @@ func indent(s, prefix string) string {
 }
 
 // runPlan 实现 ufg plan [flags] DESCRIPTION [record flags...]：把一句描述变成采集方案。
-// 先按关键词匹配配方（不需要大模型）；没有明确命中、并且给了 --llm cloud 时，交给大模型规划
-// （internal/planner，OpenAI API），方案保存成 plan-<时间>.yaml 后再按确认执行。
+// 先按关键词匹配配方（不需要大模型）；没有明确命中、并且给了 --llm 时，交给大模型规划
+// （internal/planner，OpenAI 兼容的接口；OPENAI_BASE_URL 可指向本地或自建的模型服务），方案保存成
+// plan-<时间>.yaml 后再按确认执行。
 func runPlan(args []string) error {
 	fs := flag.NewFlagSet("plan", flag.ContinueOnError)
 	run := fs.Bool("run", false, "record right away with the plan (asks for confirmation unless --yes)")
 	yes := fs.Bool("yes", false, "with --run: do not ask before attaching an LLM-made plan")
-	llm := fs.String("llm", "off", "off: recipes only; cloud: let the OpenAI model plan when no recipe matches (needs OPENAI_API_KEY)")
-	model := fs.String("llm-model", "", "OpenAI model (default: $UFG_LLM_MODEL, else "+planner.DefaultModel+")")
+	llm := fs.String("llm", "off", "off: recipes only; cloud: let a model plan when no recipe matches (OpenAI by default; set OPENAI_BASE_URL for a local or self-hosted OpenAI-compatible server, e.g. http://127.0.0.1:11434/v1)")
+	model := fs.String("llm-model", "", "model name (default: $UFG_LLM_MODEL; else "+planner.DefaultModel+" on OpenAI, or the only model of a self-hosted server)")
 	showPrompt := fs.Bool("show-prompt", false, "print every message sent to the model (after redaction)")
 	pid := fs.Uint("pid", 0, "the process the problem is about (the model can list its libraries; --run records only it)")
 	out := fs.String("o", "", "where to save an LLM-made plan (default plan-<time>.yaml)")
@@ -153,6 +154,7 @@ func runPlan(args []string) error {
 		fmt.Fprintln(fs.Output(), `Usage: ufg plan [flags] "DESCRIPTION" [record flags...]`)
 		fmt.Fprintln(fs.Output(), `  e.g. ufg plan "谁在触发 TCP 重传"`)
 		fmt.Fprintln(fs.Output(), `       ufg plan --llm cloud --pid 1234 "写日志偶尔卡几百毫秒"`)
+		fmt.Fprintln(fs.Output(), `       OPENAI_BASE_URL=http://127.0.0.1:11434/v1 ufg plan --llm cloud "谁在频繁打开文件"   # 本地模型`)
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
@@ -172,10 +174,8 @@ func runPlan(args []string) error {
 	}
 	switch *llm {
 	case "off", "cloud":
-	case "local":
-		return errors.New("--llm local is not supported yet (the planner talks to the OpenAI API; OPENAI_BASE_URL can point it at a compatible server)")
 	default:
-		return fmt.Errorf("--llm %q: want off or cloud", *llm)
+		return fmt.Errorf("--llm %q: want off or cloud (for a local model, use cloud with OPENAI_BASE_URL pointing at it)", *llm)
 	}
 	if *pid != 0 {
 		rest = append([]string{"-p", strconv.FormatUint(uint64(*pid), 10)}, rest...)
@@ -198,10 +198,10 @@ func runPlan(args []string) error {
 	}
 	if *llm == "off" {
 		if len(p.Candidates) == 0 {
-			fmt.Fprintf(os.Stderr, "No recipe matches %q. Add --llm cloud to let the OpenAI model plan it, see 'ufg recipes', or write a probe spec (ufg probe ls ...).\n", text)
+			fmt.Fprintf(os.Stderr, "No recipe matches %q. Add --llm cloud to let a model plan it, see 'ufg recipes', or write a probe spec (ufg probe ls ...).\n", text)
 			return errors.New("no plan")
 		}
-		fmt.Fprintf(os.Stderr, "%q could mean several things; pick one (or add --llm cloud to let the model decide):\n", text)
+		fmt.Fprintf(os.Stderr, "%q could mean several things; pick one (or add --llm cloud to let a model decide):\n", text)
 		for _, c := range p.Candidates {
 			fmt.Fprintf(os.Stderr, "  ufg record --recipe %-18s # %s  [%s]\n", c.Recipe.Name, c.Recipe.Summary, strings.Join(c.Matched, ", "))
 		}
@@ -211,7 +211,7 @@ func runPlan(args []string) error {
 }
 
 func planWithLLM(text string, rest []string, pid uint32, model, out string, showPrompt, run, yes bool) error {
-	client, err := planner.NewClientFromEnv(model)
+	client, err := planner.NewClientFromEnv(context.Background(), model)
 	if err != nil {
 		return err
 	}
@@ -225,7 +225,7 @@ func planWithLLM(text string, rest []string, pid uint32, model, out string, show
 			fmt.Fprintf(os.Stderr, "--- sent (%s) ---\n%s\n", label, m.Content)
 		}
 	}
-	fmt.Fprintf(os.Stderr, "No recipe fits; planning with %s (OpenAI API)...\n", client.Model)
+	fmt.Fprintf(os.Stderr, "No recipe fits; planning with %s (%s)...\n", client.Model, client.Server())
 	plan, err := pl.Plan(context.Background(), planner.NewRequest(text, pid))
 	if err != nil {
 		return err

@@ -136,14 +136,29 @@ sudo ufg plan --run "数据库刷盘慢" -p 1234 -d 30s -o fsync.svg   # 直接�
 
 ## 用大模型规划
 
-配方库匹配不上时，`ufg plan --llm cloud` 把描述交给 OpenAI 的模型，由它决定挂哪些探针。默认关闭（`--llm off`），只有显式打开才会联网。
+配方库匹配不上时，`ufg plan --llm cloud` 把描述交给大模型，由它决定挂哪些探针。默认关闭（`--llm off`），只有显式打开才会调用模型。
+
+模型服务用 OpenAI 的 Chat Completions 接口。本地或自建的模型服务（Ollama、vLLM、llama.cpp 的 `llama-server`、LM Studio 等）提供的是同一套接口，所以把 `OPENAI_BASE_URL` 指过去，就能用本地模型，和 OpenAI 官方 SDK 的用法一样：
+
+| 环境变量 | OpenAI（默认） | 本地 / 自建服务 |
+|---|---|---|
+| `OPENAI_BASE_URL` | 不设，即 `https://api.openai.com/v1` | 服务地址，写到 `/v1`，例如 `http://127.0.0.1:11434/v1`（Ollama）、`http://gpu-box:8000/v1`（vLLM） |
+| `OPENAI_API_KEY` | 必需 | 服务不校验就不用设（会原样发给这个服务） |
+| `UFG_LLM_MODEL` 或 `--llm-model` | 可选，默认 `gpt-5` | 可选；不设时 ufg 向服务查询模型列表，只有一个就用它，有多个就报错并列出来 |
+
+规划依赖工具调用（function calling），本地模型要选支持工具调用的，例如 Qwen3、Llama 3.1+；模型越小，越容易交出通不过校验的方案（会被拒绝并重试，最多 3 次）。
 
 ### 准备
 
 ```bash
+# OpenAI
 export OPENAI_API_KEY=sk-...
-export OPENAI_BASE_URL=https://...   # 可选：代理或 OpenAI 兼容服务，默认 https://api.openai.com/v1
-export UFG_LLM_MODEL=gpt-5           # 可选：默认 gpt-5，也可用 --llm-model 临时指定
+export UFG_LLM_MODEL=gpt-5           # 可选
+
+# 或者本地 / 自建的模型服务（这里以 Ollama 为例）：数据不出内网，也不按 token 计费
+ollama pull qwen3:8b && ollama serve
+export OPENAI_BASE_URL=http://127.0.0.1:11434/v1
+unset OPENAI_API_KEY                 # 本地服务不需要；设着的话会发给这个服务
 ```
 
 ### 只生成方案
@@ -169,7 +184,7 @@ sudo -E ufg plan --llm cloud --pid 1234 --run "进程频繁打开文件，是哪
 
 - 挂载前会展示方案并询问 `[y/N]`；`--yes` 跳过询问。
 - **plan 自己的参数写在描述前面**，描述之后的参数（`-d`、`-o`、`-F` 等）原样交给 `record`。描述之后出现 plan 的参数会报错。
-- 用 `sudo -E` 保留环境变量，否则 root 下看不到 `OPENAI_API_KEY`。
+- 用 `sudo -E` 保留环境变量，否则 root 下看不到 `OPENAI_API_KEY`、`UFG_LLM_MODEL` 等。
 
 ### 复用方案
 
@@ -183,8 +198,8 @@ sudo ufg record -f plan-20261207-150405.yaml -p 1234 -d 30s -o out.svg
 
 | 参数 | 作用 |
 |---|---|
-| `--llm off\|cloud` | `off`（默认）只用配方；`cloud` 没命中配方时调用 OpenAI。`local` 尚未实现 |
-| `--llm-model NAME` | 指定模型，默认 `$UFG_LLM_MODEL`，再默认 `gpt-5` |
+| `--llm off\|cloud` | `off`（默认）只用配方；`cloud` 没命中配方时调用模型（OpenAI，或 `OPENAI_BASE_URL` 指向的服务） |
+| `--llm-model NAME` | 指定模型，默认 `$UFG_LLM_MODEL`；再没有时 OpenAI 用 `gpt-5`，自建服务用它唯一的模型 |
 | `--pid N` | 问题所在的进程 |
 | `--run` | 规划后直接采集 |
 | `--yes` | 与 `--run` 一起用，不询问直接挂载 |

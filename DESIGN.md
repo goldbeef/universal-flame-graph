@@ -116,7 +116,8 @@
   - `perf:` 探针（`TestProbePerf`）：`perf:sw:page-faults` 在 `touchPages` 下精确为 5000（与内置 pagefault 图相同，`sampling.every 10` 换算后仍为 5000），major 为 0；`perf:sw:cpu-clock` 199 Hz × 600ms 采到 119 个样本。在 C demo 上与内置图对比：`pagefault_demo` 两条 minor 路径与 major 路径的比例一致，`oncpu_demo` 为 196 / 97（内置 oncpu 为 195 / 98）。
   - `match`（`TestProbeMatch`）：线程 A `write(fd, K)`、线程 B 等 20ms 后 `read(fd, K)`，入口与出口按 `[fd, count]` 或 `count` 配对，10 轮计入 215.9ms（理论 200ms 加调度延迟）；同一 spec 按线程配对时为 0。真实块设备上 `dd oflag=direct` 的请求按 `[dev, sector]` 配对，延迟记在 `dd` 的提交栈下，部分由 kworker 下发（见配方说明的局限）。
   - 配方（`internal/recipe`）：15 个配方全部能用默认参数代入并通过校验；字符串参数不能借引号、换行、花括号改动 spec；规划器的 27 条「描述 → 配方」用例全部命中（含应当给出多个候选、应当不命中的描述）。集成测试（`recipe_linux_test.go`）在已知负载上核对数值：syscall-latency（10 × 20ms nanosleep，209–216ms）、futex-wait（10 × 20ms 超时等待，214ms）、context-switches（50 次睡眠，精确 50）、mmap-growth（20 × 3MB，精确 62914560 字节）、page-faults（5000，every 10 时仍为 5000）、cpu（116 个样本）；fsync-latency、block-io-latency 只核对「非零且不超过运行时间」与 `min` 过滤；cache-misses 在没有硬件计数器的虚拟机里给出明确的错误。C demo 中 `--recipe malloc-bytes` 代替一行式的 `--value arg1`，比例仍精确为 4 : 1。
-  - 未实测：tcp-retransmit（需要在虚拟机上用 `tc netem` 制造丢包）、direct-reclaim（需要内存压力）。
+  - tcp-retransmit：在虚拟机的 `lo` 上临时加 `tc qdisc … netem loss 5%`，用 Python 在回环上做 4 秒 TCP 传输，全系统按配方采集，计数与同一时段 `/proc/net/snmp` 的 RetransSegs 增量完全相同（两次分别为 131 / 131、320 / 320）；第二次中 308 次的内核栈经过 `tcp_ack`（快速重传 / RACK），12 次经过 `tcp_retransmit_timer`（超时重传）。约一半事件发生在软中断里，当前任务是 swapper，与配方说明一致。测完删除 netem。这个测试会改动网络配置，没有放进自动化测试。
+  - direct-reclaim：不制造整机内存压力（可能触发 OOM、杀掉 sshd），而是在临时 cgroup（`memory.max=64M`）里用 dd 写 256MB 缓冲文件，压力只落在这个 cgroup 上。回收停顿（22.4ms）全部记在 `memcg` 探针、`dd → write → ext4_buffered_write_iter → generic_perform_write → …` 下，整机直接回收为 0；用一行式 count 数 `mm_vmscan_memcg_reclaim_begin` 得到 1806 次，与该 cgroup `memory.events` 的 `max` 计数（1806）完全相同。测完删除 cgroup 与文件。整机直接回收（`direct` 探针）没有实测。
 - **未写**：大模型规划器（M7）；USDT 参数。
 
 ---
@@ -652,7 +653,7 @@ spec: |
 | malloc-bytes | `uprobe:{{lib}}:malloc` | arg 1（字节） | lib（默认 libc） |
 | mmap-growth | `syscalls:sys_enter_mmap` | field len（字节） | — |
 | futex-wait | `kprobe:futex_wait` → kretprobe（5.16+） | latency | min |
-| direct-reclaim | `vmscan:mm_vmscan_direct_reclaim_begin` → `end` | latency | — |
+| direct-reclaim | `vmscan:mm_vmscan_direct_reclaim_begin` → `end`（direct）、`mm_vmscan_memcg_reclaim_begin` → `end`（memcg，cgroup 达到内存上限） | latency | — |
 | page-faults | `perf:sw:page-faults` | count | every |
 | cpu | `perf:sw:cpu-clock` | 按频率采样 | freq（默认 99） |
 | cache-misses | `perf:hw:cache-misses`（需要硬件计数器） | count | period |

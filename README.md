@@ -108,7 +108,7 @@ sudo ufg plan --run "数据库刷盘慢" -p 1234 -d 30s -o fsync.svg   # 直接�
 | `malloc-bytes` | 谁在申请内存 | 字节数 |
 | `mmap-growth` | 谁在映射新内存（虚拟内存增长） | 字节数 |
 | `futex-wait` | 在锁（futex）上等了多久（5.16+） | 耗时 |
-| `direct-reclaim` | 内存直接回收造成的停顿 | 耗时 |
+| `direct-reclaim` | 内存回收造成的停顿：整机直接回收，以及 cgroup 达到内存上限（容器里常见） | 耗时 |
 | `page-faults` | 缺页（实际内存增长），同 `pagefault` 图 | 次数 |
 | `cpu` | CPU 时间花在哪，同 `oncpu` 图 | 样本数 |
 | `cache-misses` | 缓存未命中（需要硬件计数器，虚拟机里通常没有） | 次数 |

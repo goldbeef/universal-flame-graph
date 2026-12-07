@@ -29,6 +29,7 @@ type Plan struct {
 	// Chosen 非空表示有一个配方明显胜出；否则看 Candidates（可能为空：完全没命中）。
 	Chosen     *Candidate
 	Candidates []Candidate // 按分数从高到低，最多 3 个
+	Ignored    []string    // 因为否定（如「CPU 不高」）没有参与匹配的小句
 	all        []Candidate
 }
 
@@ -47,8 +48,9 @@ const (
 // 中文关键词按子串匹配，分数是字数（越长越具体）；英文关键词按单词匹配（不少于 4 个字母的
 // 词允许词尾变化，如 retransmits 匹配 retransmit），每个词 2 分。配方名中的单词也算关键词。
 // 泛泛的词（genericWords）只算一半，并且最高分的配方至少命中一个具体的关键词才直接选中。
+// 否定的小句（「CPU 不高」「不是锁的问题」，见 negation.go）先去掉，不参与匹配。
 func PlanFor(text string) Plan {
-	text = strings.ToLower(text)
+	text, ignored := dropNegated(strings.ToLower(text))
 	words := asciiWords(text)
 	var cands []Candidate
 	for _, r := range all {
@@ -86,7 +88,7 @@ func PlanFor(text string) Plan {
 	if len(cands) > maxCandidates {
 		cands = cands[:maxCandidates]
 	}
-	p := Plan{Candidates: cands, all: all}
+	p := Plan{Candidates: cands, Ignored: ignored, all: all}
 	if len(cands) > 0 && cands[0].specific && (len(cands) == 1 || cands[0].Score >= leadRatio*cands[1].Score) {
 		p.Chosen = &cands[0]
 	}

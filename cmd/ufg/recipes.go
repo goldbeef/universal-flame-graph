@@ -186,6 +186,9 @@ func runPlan(args []string) error {
 	}
 
 	p := recipe.PlanFor(text)
+	if len(p.Ignored) > 0 {
+		fmt.Fprintf(os.Stderr, "(not matching recipes against the negated %s)\n", quoteAll(p.Ignored))
+	}
 	if p.Chosen != nil {
 		r := p.Chosen.Recipe
 		cmd := append([]string{"--recipe", r.Name}, rest...)
@@ -333,4 +336,12 @@ func loadRecipe(name string, sets []string) (typ string, ps *spec.ProbeSpec, err
 	}
 	ps, err = r.Instantiate(set)
 	return "", ps, err
+}
+
+func quoteAll(ss []string) string {
+	q := make([]string, len(ss))
+	for i, s := range ss {
+		q[i] = strconv.Quote(s)
+	}
+	return strings.Join(q, ", ")
 }

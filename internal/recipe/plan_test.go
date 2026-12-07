@@ -40,6 +40,17 @@ func TestPlan(t *testing.T) {
 		"it is slow": "",
 		"接口延迟高":      "",
 		"今天天气不错":     "",
+		// 否定的小句不参与匹配（「CPU 不高」说的是 CPU 不是问题）
+		"服务偶尔很慢，CPU 不高，怀疑在等磁盘":                                "?",
+		"进程 CPU 不高但吞吐上不去":                                     "",
+		"不是 CPU 的问题，是磁盘慢":                                     "?",
+		"CPU 占用不高，但是锁竞争严重":                                    "futex-wait",
+		"cpu usage is not high, but there is lock contention": "futex-wait",
+		"cpu 不太高，缺页太多":                                        "page-faults",
+		// 不是否定：否定词后面不是评价词，或者是正反问句
+		"进程经常处于不可中断状态，磁盘 IO 延迟高": "block-io-latency",
+		"是不是锁竞争的问题":              "futex-wait",
+		"cpu 高不高":                "cpu",
 	} {
 		p := PlanFor(text)
 		var got string
@@ -56,5 +67,21 @@ func TestPlan(t *testing.T) {
 			}
 			t.Errorf("%q → %q, want %q (candidates %v)", text, got, want, cs)
 		}
+	}
+}
+
+func TestNegatedClause(t *testing.T) {
+	for c, want := range map[string]bool{
+		"cpu 不高": true, "cpu 占用不太高": true, "没那么多": true, "不是很严重": true, "不是 cpu 的问题": true,
+		"磁盘没有瓶颈": true, "cpu is not high": true, "cpu isn't the bottleneck": true,
+		"线程停在磁盘读写上不动": false, "不可中断": false, "吞吐上不去": false, "是不是锁的问题": false,
+		"慢不慢": false, "有没有瓶颈": false, "no frame pointers": false, "cpu 很高": false,
+	} {
+		if got := negatedClause(c); got != want {
+			t.Errorf("negatedClause(%q) = %v, want %v", c, got, want)
+		}
+	}
+	if _, ignored := dropNegated("服务很慢，cpu 不高，怀疑在等磁盘"); len(ignored) != 1 || ignored[0] != "cpu 不高" {
+		t.Errorf("ignored %q", ignored)
 	}
 }

@@ -22,6 +22,7 @@ type offcpuStackKey struct {
 	Comm        [16]int8
 	Pcomm       [16]int8
 	UserLr      uint64
+	UserHash    uint64
 }
 
 type offcpuStartVal struct {
@@ -30,23 +31,73 @@ type offcpuStartVal struct {
 	Key offcpuStackKey
 }
 
+type offcpuUfgUnwindEntry struct {
+	_       structs.HostLayout
+	Pc      uint32
+	CfaOff  int32
+	FpOff   int16
+	RaOff   int16
+	CfaType uint8
+	Plt     uint8
+	Pad     uint16
+}
+
+type offcpuUfgUnwindProc struct {
+	_   structs.HostLayout
+	N   uint32
+	Pad uint32
+	M   [256]struct {
+		_        structs.HostLayout
+		Start    uint64
+		End      uint64
+		Bias     uint64
+		TabStart uint32
+		TabLen   uint32
+	}
+}
+
+type offcpuUfgUnwindState struct {
+	_      structs.HostLayout
+	Pc     uint64
+	Sp     uint64
+	Fp     uint64
+	Lr     uint64
+	Hash   uint64
+	Tgid   uint32
+	N      uint32
+	LeafFp uint32
+	Pad    uint32
+	St     offcpuUfgUstack
+}
+
+type offcpuUfgUstack struct {
+	_   structs.HostLayout
+	Pcs [127]uint64
+}
+
 // Names of all BPF objects in the ELF.
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
-	offcpuMapCounts       = "counts"
-	offcpuMapErrors       = "errors"
-	offcpuMapStacks       = "stacks"
-	offcpuMapStart        = "start"
-	offcpuProgSchedSwitch = "sched_switch"
-	offcpuVarIncludeIdle  = "include_idle"
-	offcpuVarKernelStacks = "kernel_stacks"
-	offcpuVarMaxBlockNs   = "max_block_ns"
-	offcpuVarMinBlockNs   = "min_block_ns"
-	offcpuVarStateMask    = "state_mask"
-	offcpuVarTargTgid     = "targ_tgid"
-	offcpuVarTargTid      = "targ_tid"
-	offcpuVarUserStacks   = "user_stacks"
+	offcpuMapCounts        = "counts"
+	offcpuMapErrors        = "errors"
+	offcpuMapStacks        = "stacks"
+	offcpuMapStart         = "start"
+	offcpuMapUnwindEntries = "unwind_entries"
+	offcpuMapUnwindProcs   = "unwind_procs"
+	offcpuMapUnwindScratch = "unwind_scratch"
+	offcpuMapUnwindStats   = "unwind_stats"
+	offcpuMapUstacks       = "ustacks"
+	offcpuProgSchedSwitch  = "sched_switch"
+	offcpuVarDwarfUnwind   = "dwarf_unwind"
+	offcpuVarIncludeIdle   = "include_idle"
+	offcpuVarKernelStacks  = "kernel_stacks"
+	offcpuVarMaxBlockNs    = "max_block_ns"
+	offcpuVarMinBlockNs    = "min_block_ns"
+	offcpuVarStateMask     = "state_mask"
+	offcpuVarTargTgid      = "targ_tgid"
+	offcpuVarTargTid       = "targ_tid"
+	offcpuVarUserStacks    = "user_stacks"
 )
 
 // loadOffcpu returns the embedded CollectionSpec for offcpu.
@@ -98,16 +149,22 @@ type offcpuProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type offcpuMapSpecs struct {
-	Counts *ebpf.MapSpec `ebpf:"counts"`
-	Errors *ebpf.MapSpec `ebpf:"errors"`
-	Stacks *ebpf.MapSpec `ebpf:"stacks"`
-	Start  *ebpf.MapSpec `ebpf:"start"`
+	Counts        *ebpf.MapSpec `ebpf:"counts"`
+	Errors        *ebpf.MapSpec `ebpf:"errors"`
+	Stacks        *ebpf.MapSpec `ebpf:"stacks"`
+	Start         *ebpf.MapSpec `ebpf:"start"`
+	UnwindEntries *ebpf.MapSpec `ebpf:"unwind_entries"`
+	UnwindProcs   *ebpf.MapSpec `ebpf:"unwind_procs"`
+	UnwindScratch *ebpf.MapSpec `ebpf:"unwind_scratch"`
+	UnwindStats   *ebpf.MapSpec `ebpf:"unwind_stats"`
+	Ustacks       *ebpf.MapSpec `ebpf:"ustacks"`
 }
 
 // offcpuVariableSpecs contains global variables before they are loaded into the kernel.
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type offcpuVariableSpecs struct {
+	DwarfUnwind  *ebpf.VariableSpec `ebpf:"dwarf_unwind"`
 	IncludeIdle  *ebpf.VariableSpec `ebpf:"include_idle"`
 	KernelStacks *ebpf.VariableSpec `ebpf:"kernel_stacks"`
 	MaxBlockNs   *ebpf.VariableSpec `ebpf:"max_block_ns"`
@@ -138,10 +195,15 @@ func (o *offcpuObjects) Close() error {
 //
 // It can be passed to loadOffcpuObjects or ebpf.CollectionSpec.LoadAndAssign.
 type offcpuMaps struct {
-	Counts *ebpf.Map `ebpf:"counts"`
-	Errors *ebpf.Map `ebpf:"errors"`
-	Stacks *ebpf.Map `ebpf:"stacks"`
-	Start  *ebpf.Map `ebpf:"start"`
+	Counts        *ebpf.Map `ebpf:"counts"`
+	Errors        *ebpf.Map `ebpf:"errors"`
+	Stacks        *ebpf.Map `ebpf:"stacks"`
+	Start         *ebpf.Map `ebpf:"start"`
+	UnwindEntries *ebpf.Map `ebpf:"unwind_entries"`
+	UnwindProcs   *ebpf.Map `ebpf:"unwind_procs"`
+	UnwindScratch *ebpf.Map `ebpf:"unwind_scratch"`
+	UnwindStats   *ebpf.Map `ebpf:"unwind_stats"`
+	Ustacks       *ebpf.Map `ebpf:"ustacks"`
 }
 
 func (m *offcpuMaps) Close() error {
@@ -150,6 +212,11 @@ func (m *offcpuMaps) Close() error {
 		m.Errors,
 		m.Stacks,
 		m.Start,
+		m.UnwindEntries,
+		m.UnwindProcs,
+		m.UnwindScratch,
+		m.UnwindStats,
+		m.Ustacks,
 	)
 }
 
@@ -157,6 +224,7 @@ func (m *offcpuMaps) Close() error {
 //
 // It can be passed to loadOffcpuObjects or ebpf.CollectionSpec.LoadAndAssign.
 type offcpuVariables struct {
+	DwarfUnwind  *ebpf.Variable `ebpf:"dwarf_unwind"`
 	IncludeIdle  *ebpf.Variable `ebpf:"include_idle"`
 	KernelStacks *ebpf.Variable `ebpf:"kernel_stacks"`
 	MaxBlockNs   *ebpf.Variable `ebpf:"max_block_ns"`

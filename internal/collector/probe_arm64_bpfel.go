@@ -24,6 +24,7 @@ type probeProbeKey struct {
 		Comm        [16]int8
 		Pcomm       [16]int8
 		UserLr      uint64
+		UserHash    uint64
 	}
 	ProbeId uint32
 	Pad     uint32
@@ -42,6 +43,50 @@ type probeStartVal struct {
 	Key probeProbeKey
 }
 
+type probeUfgUnwindEntry struct {
+	_       structs.HostLayout
+	Pc      uint32
+	CfaOff  int32
+	FpOff   int16
+	RaOff   int16
+	CfaType uint8
+	Plt     uint8
+	Pad     uint16
+}
+
+type probeUfgUnwindProc struct {
+	_   structs.HostLayout
+	N   uint32
+	Pad uint32
+	M   [256]struct {
+		_        structs.HostLayout
+		Start    uint64
+		End      uint64
+		Bias     uint64
+		TabStart uint32
+		TabLen   uint32
+	}
+}
+
+type probeUfgUnwindState struct {
+	_      structs.HostLayout
+	Pc     uint64
+	Sp     uint64
+	Fp     uint64
+	Lr     uint64
+	Hash   uint64
+	Tgid   uint32
+	N      uint32
+	LeafFp uint32
+	Pad    uint32
+	St     probeUfgUstack
+}
+
+type probeUfgUstack struct {
+	_   structs.HostLayout
+	Pcs [127]uint64
+}
+
 // Names of all BPF objects in the ELF.
 //
 // Used for safe lookups in a Collection or CollectionSpec.
@@ -51,6 +96,11 @@ const (
 	probeMapSampleCtr      = "sample_ctr"
 	probeMapStacks         = "stacks"
 	probeMapStart          = "start"
+	probeMapUnwindEntries  = "unwind_entries"
+	probeMapUnwindProcs    = "unwind_procs"
+	probeMapUnwindScratch  = "unwind_scratch"
+	probeMapUnwindStats    = "unwind_stats"
+	probeMapUstacks        = "ustacks"
 	probeProgKpEntry       = "kp_entry"
 	probeProgKpEvent       = "kp_event"
 	probeProgKpExit        = "kp_exit"
@@ -59,6 +109,7 @@ const (
 	probeProgTpEvent       = "tp_event"
 	probeProgTpExit        = "tp_exit"
 	probeVarArgIndex       = "arg_index"
+	probeVarDwarfUnwind    = "dwarf_unwind"
 	probeVarEntryMatchOff  = "entry_match_off"
 	probeVarEntryMatchSize = "entry_match_size"
 	probeVarEntryMatchSrc  = "entry_match_src"
@@ -143,11 +194,16 @@ type probeProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type probeMapSpecs struct {
-	Counts    *ebpf.MapSpec `ebpf:"counts"`
-	Errors    *ebpf.MapSpec `ebpf:"errors"`
-	SampleCtr *ebpf.MapSpec `ebpf:"sample_ctr"`
-	Stacks    *ebpf.MapSpec `ebpf:"stacks"`
-	Start     *ebpf.MapSpec `ebpf:"start"`
+	Counts        *ebpf.MapSpec `ebpf:"counts"`
+	Errors        *ebpf.MapSpec `ebpf:"errors"`
+	SampleCtr     *ebpf.MapSpec `ebpf:"sample_ctr"`
+	Stacks        *ebpf.MapSpec `ebpf:"stacks"`
+	Start         *ebpf.MapSpec `ebpf:"start"`
+	UnwindEntries *ebpf.MapSpec `ebpf:"unwind_entries"`
+	UnwindProcs   *ebpf.MapSpec `ebpf:"unwind_procs"`
+	UnwindScratch *ebpf.MapSpec `ebpf:"unwind_scratch"`
+	UnwindStats   *ebpf.MapSpec `ebpf:"unwind_stats"`
+	Ustacks       *ebpf.MapSpec `ebpf:"ustacks"`
 }
 
 // probeVariableSpecs contains global variables before they are loaded into the kernel.
@@ -155,6 +211,7 @@ type probeMapSpecs struct {
 // It can be passed ebpf.CollectionSpec.Assign.
 type probeVariableSpecs struct {
 	ArgIndex       *ebpf.VariableSpec `ebpf:"arg_index"`
+	DwarfUnwind    *ebpf.VariableSpec `ebpf:"dwarf_unwind"`
 	EntryMatchOff  *ebpf.VariableSpec `ebpf:"entry_match_off"`
 	EntryMatchSize *ebpf.VariableSpec `ebpf:"entry_match_size"`
 	EntryMatchSrc  *ebpf.VariableSpec `ebpf:"entry_match_src"`
@@ -204,11 +261,16 @@ func (o *probeObjects) Close() error {
 //
 // It can be passed to loadProbeObjects or ebpf.CollectionSpec.LoadAndAssign.
 type probeMaps struct {
-	Counts    *ebpf.Map `ebpf:"counts"`
-	Errors    *ebpf.Map `ebpf:"errors"`
-	SampleCtr *ebpf.Map `ebpf:"sample_ctr"`
-	Stacks    *ebpf.Map `ebpf:"stacks"`
-	Start     *ebpf.Map `ebpf:"start"`
+	Counts        *ebpf.Map `ebpf:"counts"`
+	Errors        *ebpf.Map `ebpf:"errors"`
+	SampleCtr     *ebpf.Map `ebpf:"sample_ctr"`
+	Stacks        *ebpf.Map `ebpf:"stacks"`
+	Start         *ebpf.Map `ebpf:"start"`
+	UnwindEntries *ebpf.Map `ebpf:"unwind_entries"`
+	UnwindProcs   *ebpf.Map `ebpf:"unwind_procs"`
+	UnwindScratch *ebpf.Map `ebpf:"unwind_scratch"`
+	UnwindStats   *ebpf.Map `ebpf:"unwind_stats"`
+	Ustacks       *ebpf.Map `ebpf:"ustacks"`
 }
 
 func (m *probeMaps) Close() error {
@@ -218,6 +280,11 @@ func (m *probeMaps) Close() error {
 		m.SampleCtr,
 		m.Stacks,
 		m.Start,
+		m.UnwindEntries,
+		m.UnwindProcs,
+		m.UnwindScratch,
+		m.UnwindStats,
+		m.Ustacks,
 	)
 }
 
@@ -226,6 +293,7 @@ func (m *probeMaps) Close() error {
 // It can be passed to loadProbeObjects or ebpf.CollectionSpec.LoadAndAssign.
 type probeVariables struct {
 	ArgIndex       *ebpf.Variable `ebpf:"arg_index"`
+	DwarfUnwind    *ebpf.Variable `ebpf:"dwarf_unwind"`
 	EntryMatchOff  *ebpf.Variable `ebpf:"entry_match_off"`
 	EntryMatchSize *ebpf.Variable `ebpf:"entry_match_size"`
 	EntryMatchSrc  *ebpf.Variable `ebpf:"entry_match_src"`

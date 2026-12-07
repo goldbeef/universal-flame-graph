@@ -269,14 +269,22 @@ eBPF 沿帧指针回溯用户栈，栈的质量取决于被观测的程序：
 
 | 情况 | 做法 |
 |---|---|
-| C / C++ / Rust 程序栈很浅 | 用 `-fno-omit-frame-pointer` 编译（Ubuntu 24.04、Fedora 38 起发行版默认开启）。Go 默认保留帧指针 |
+| C / C++ / Rust 程序栈很浅 | 加 `--unwind dwarf`（见下）；或用 `-fno-omit-frame-pointer` 重新编译（Ubuntu 24.04、Fedora 38 起发行版默认开启）。Go 默认保留帧指针 |
 | 系统库显示为 `[libc.so.6]` | 安装调试符号包，例如 `apt install libc6-dbg`；ufg 按 build-id / `.gnu_debuglink` 自动查找 |
 | Java | 启动参数加 `-XX:+PreserveFramePointer`；JDK 17+ 用 `jcmd <pid> Compiler.perfmap` 导出 `/tmp/perf-<pid>.map`，ufg 会读取 JIT 方法名 |
 | Node.js | `--perf-basic-prof` |
 | 提示 `Lost events` | 加大 `--stack-storage` |
 
+没有帧指针的程序（发行版的旧库、`-O2` 默认编译的 C/C++），加 `--unwind dwarf` 按 `.eh_frame` 展开：
+
+```bash
+sudo ufg record oncpu -p 1234 --unwind dwarf -o cpu.svg
+```
+
+ufg 读取目标进程映射的每个 ELF 的 `.eh_frame`（异常处理用的调用帧信息，几乎所有程序都带着），生成规则表交给 BPF，在内核里逐帧展开；之后 `dlopen` 的库每秒补一次。需要 `-p` 或 `-t`、Linux 5.17+（`bpf_loop`）。没有规则的代码（JIT、没有 `.eh_frame` 的文件）按帧指针走。目标进程之外的栈（如 offwake 中别的进程的唤醒者）仍按帧指针回溯。
+
 已知限制：
-- 没有帧指针的程序，用户栈只有一两层（`.eh_frame` 展开在路线图中）。
+- 不加 `--unwind dwarf` 时，没有帧指针的程序用户栈只有一两层。
 - 活不到 200ms 的短命进程可能无法符号化，显示为 `[unknown]`；长期运行的服务不受影响。
 - 叶子函数没有帧记录时，靠返回地址补回其调用者（arm64 取 LR，amd64 取栈顶，且要求它前面紧挨一条 call 指令）；不满足条件时这一层会缺失。
 - 较新的内核（实测 7.0）上，`syscalls:sys_enter_write` 这类带用户缓冲区的系统调用入口事件，BPF 只能看到一小部分；ufg 检查时会警告，改用 `sys_exit_*`、`raw_syscalls:sys_enter` 或 kprobe。

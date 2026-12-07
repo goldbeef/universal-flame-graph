@@ -20,7 +20,7 @@
 
 - 不支持 macOS/Windows 上的采集，但 `ufg render` 离线渲染跨平台可用。
 - 不做持续 profiling 服务（Parca/Pyroscope 那类），只做一次性采集。
-- 不做基于 DWARF 的用户栈展开，v1 依赖帧指针，见 §7.3。
+- 默认沿帧指针回溯用户栈；`--unwind dwarf` 按 `.eh_frame` 展开指定进程的栈（§7.3），系统范围的 DWARF 展开不在范围内。
 
 ---
 
@@ -464,6 +464,7 @@ ufg render -i offwaketime.folded --type offwake -o ow.svg     # 渲染 BCC 的�
 | `sched_waking` tracepoint | 4.3 |
 | CAP_BPF / CAP_PERFMON 拆分 | 5.8 |
 | `bpf_task_pt_regs`（补回无帧记录叶子函数的调用者，可选） | 5.15 |
+| `bpf_loop`（`--unwind dwarf`，可选） | 5.17 |
 
 **结论**：最低 5.5，推荐 5.8 及以上。主流发行版（Ubuntu 20.10+、RHEL 8.2+、Debian 11+）都满足。
 
@@ -481,7 +482,18 @@ ufg render -i offwaketime.folded --type offwake -o ow.svg     # 渲染 BCC 的�
 - Go 默认保留帧指针。
 - Java 需要 `-XX:+PreserveFramePointer`；Node 需要 `--perf-basic-prof` 生成 JIT map。
 - 叶子函数没有帧记录时，它的直接调用者只在 LR（arm64）或栈顶 `[sp]`（x86_64）中。ufg 记下它并在需要时补帧（§2.5）：x86_64 上只有当 `[sp]` 前面紧挨一条 call 指令时才采用；uprobe 入口那一刻 `[sp]` 一定是返回地址，不做这项检查（§9.3）。
-- v2 考虑基于 `.eh_frame` 的 BPF 栈展开，参考 opentelemetry-ebpf-profiler 和 parca-agent。
+- 没有帧指针的程序用 `--unwind dwarf`，见下。
+
+**`.eh_frame` 展开（`--unwind dwarf`）**。思路与 opentelemetry-ebpf-profiler、parca-agent 相同：用户态把调用帧信息解释成紧凑规则，BPF 在内核里逐帧展开，聚合仍在内核中完成。
+
+- **规则生成**（`internal/unwind`）：解析 `.eh_frame` 的 CIE/FDE，执行 CFA 指令得到完整的行表（与 `llvm-dwarfdump --eh-frame` 逐行一致：arm64 与 x86_64 的 Ubuntu 22.04 libc 共约 5.4 万行），再按架构压缩成每行 16 字节的规则：CFA 以 SP 或 FP 为基准加偏移、返回地址与保存的 FP 相对 CFA 的位置，另有 x86_64 PLT 桩（CFA 表达式 `RSP+8+((RIP&15)>=11?8:0)`）与栈底（返回地址 undefined）两种特殊规则。表达不了的行（DWARF 表达式、以其他寄存器为基准，libc 中约 0.03%）记为「无规则」。
+- **BPF 侧**（`bpf/unwind.h`）：`unwind_entries` 是所有文件规则首尾相接的数组；`unwind_procs` 按进程记可执行映射的地址范围、装载偏移和规则段位置。每一步先二分查找映射、再二分查找规则（帧 0 用 PC，之后用返回地址减 1，避免以 call 结尾的函数查到下一个函数），算出 CFA，读出返回地址和 FP；arm64 上返回地址仍在 x30 时只在最内层帧可用，并去掉指针认证位。没有规则时按帧指针走一步。调用者的 CFA 必须高于当前 SP（还没建立栈帧的 arm64 叶子例外），否则停止。步进用 `bpf_loop`（5.17+）。结果按整条栈的 64 位哈希存入 `ustacks`，`stack_key.user_stack_id` 记为 -2、`user_hash` 记哈希；最内层帧没有规则时同样记下 LR / 栈顶，交给 `insertLeafCaller`（JIT 叶子）。
+- **用户态**：按 `/proc/<pid>/maps` 为每个可执行文件（按设备号与 inode 去重）生成规则，经 `/proc/<pid>/root` 打开（容器内的进程也适用）；装载偏移由与映射文件范围相交的可执行 PT_LOAD 段算出（lld 的代码段文件偏移不按页对齐）。规则数组预留与初始规则同样多（至少 256K 条）的空间，每秒检查映射变化，为新 `dlopen` 的库补规则。
+- **验证**（arm64 VM，6.8）：`-fomit-frame-pointer` 编译的 oncpu_demo，帧指针回溯只得到 `__libc_start_main → path_a_middle → path_a_leaf`（中间一层靠 LR 补回），`--unwind dwarf` 得到完整的 `__libc_start_call_main → main → path_a_outer → path_a_middle → path_a_leaf`，比例 262:134。C demo 全套校验（oncpu、offcpu、wakeup、offwake、pagefault、mutex、无帧记录叶子、C++、JIT、uprobe、USDT）在 `UFG_FLAGS="--unwind dwarf"` 下全部通过。帧指针构建的程序经 libc `qsort` 回调时两种方式一致（Ubuntu 的 arm64 libc 保留帧记录）；BPF 平均每次运行约 165ns，与帧指针回溯相当。
+  x86_64（AWS t3.nano，内核 7.0，Ubuntu 24.04）：同一 demo 帧指针回溯只得到 `path_a_middle → path_a_leaf`，`--unwind dwarf` 得到 `_start → __libc_start_main → [libc] → main → path_a_outer → path_a_middle → path_a_leaf`（260:134）；C demo 全套在 dwarf 下除计时比例（这台 2 核小机器上 perf 自己的比例也只有 1.67）外全部通过。Ubuntu 24.04 的 libc 已开启帧指针，经 `qsort` 回调的栈两种方式一致。
+- **校验器开销**：最初的二分查找写成 if/else，每一步校验器都要分别探索两条路径，嵌在 `bpf_loop` 回调里的 24 步查找使 oncpu 程序的校验指令数达到 379,420 条（帧指针版本 218 条）；在 412MB 内存的 x86 机器上，校验器本身耗尽了内核内存（不可回收的 slab 约 270MB），ufg 被 OOM 杀掉。改成不带分支的算术更新（`search_step`，空 asm 防止编译器变回条件跳转）后降到 2,385 条。
+- **停止原因**：`--unwind dwarf` 结束时打印每种停止原因的次数（`Unwind (dwarf): end=…`）：`end` 是正常到达栈底；`read_ra` / `read_fp` 是栈内容读不出来（例如内存紧张时栈页被换出，BPF 只能做不缺页的读取，帧指针回溯同样会截断）；`no_rule` 是按帧指针走的步数；`bad_cfa`、`fp_step`、`lr_not_leaf` 说明规则或栈内容不可信。x86 小机器上同时运行 perf stat 时，major 缺页的栈偶尔在 `read_ra` 处截断，帧指针回溯在同样条件下也有少量截断。
+- **限制**：只展开 `-p` / `-t` 指定的进程；每进程至多 256 个可执行映射；没有 `.debug_frame`（只在调试文件里有的帧信息）与 vdso 的规则，这些代码按帧指针走。
 
 ---
 

@@ -218,6 +218,7 @@ func runRecord(args []string) error {
 		maxBlock    = fs.Duration("max-block", 0, "offcpu/wakeup/offwake: ignore blocks longer than this (0: no limit)")
 		userOnly    = fs.Bool("user-only", false, "user-space stacks only")
 		kernelOnly  = fs.Bool("kernel-only", false, "kernel stacks only")
+		unwindMode  = fs.String("unwind", def.Unwind, "user stacks: fp (frame pointers) or dwarf (.eh_frame rules, for programs built without frame pointers; needs -p or -t and Linux 5.17+)")
 		includeIdle = fs.Bool("include-idle", false, "include the idle task (tid 0)")
 		fault       = fs.String("fault", def.Fault, "pagefault: all|major|minor")
 		period      = fs.Uint64("period", def.Period, "pagefault: record one stack every N faults")
@@ -349,6 +350,13 @@ func runRecord(args []string) error {
 	opts.Fault, opts.Period = *fault, *period
 	opts.MinBlock, opts.MaxBlock = *minBlock, *maxBlock
 	opts.UserStacks, opts.KernelStacks = !*kernelOnly, !*userOnly
+	opts.Unwind = *unwindMode
+	if opts.Unwind != collector.UnwindFP && opts.Unwind != collector.UnwindDWARF {
+		return fmt.Errorf("--unwind must be %s or %s", collector.UnwindFP, collector.UnwindDWARF)
+	}
+	if opts.Unwind == collector.UnwindDWARF && opts.PID == 0 && opts.TID == 0 {
+		return errors.New("--unwind dwarf needs a target process (-p or -t)")
+	}
 	opts.IncludeIdle = *includeIdle
 	opts.StackStorage = uint32(*stackStore)
 	if err := collector.ValidComm(*comm); err != nil {
@@ -412,6 +420,19 @@ func runRecord(args []string) error {
 		dest = "stdout"
 	}
 	fmt.Fprintf(os.Stderr, "Recorded %d stacks, total %s in %s → %s\n", len(p.Samples), p.FormatValue(p.Total()), p.Meta["duration"], dest)
+	if opts.Unwind == collector.UnwindDWARF {
+		// 展开在哪里停下：end 是正常到达栈底，其余说明规则缺失或栈读不出来（见 bpf/unwind.h）
+		var stops []string
+		for k, v := range p.Meta {
+			if r, ok := strings.CutPrefix(k, "unwind."); ok {
+				stops = append(stops, r+"="+v)
+			}
+		}
+		sort.Strings(stops)
+		if len(stops) > 0 {
+			fmt.Fprintf(os.Stderr, "Unwind (dwarf): %s\n", strings.Join(stops, ", "))
+		}
+	}
 	if p.Lost > 0 {
 		var reasons []string
 		for k, v := range p.Meta {

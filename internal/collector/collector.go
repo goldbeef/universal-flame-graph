@@ -44,7 +44,17 @@ type Options struct {
 	MaxBlock  time.Duration // offcpu 等：长于此的阻塞不计，0 表示不限
 
 	Comm string // 栈根部的名字：CommBoth | CommProcess | CommThread，见 commFrames
+
+	// Unwind 是用户栈的回溯方式：UnwindFP（帧指针，默认）或 UnwindDWARF（按 .eh_frame，
+	// 需要 PID 或 TID，内核 5.17+），见 DESIGN §7.3。
+	Unwind string
 }
+
+// 用户栈回溯方式
+const (
+	UnwindFP    = "fp"
+	UnwindDWARF = "dwarf"
+)
 
 // DefaultOptions 返回默认参数。
 func DefaultOptions() Options {
@@ -52,6 +62,7 @@ func DefaultOptions() Options {
 		UserStacks:   true,
 		KernelStacks: true,
 		StackStorage: 16384,
+		Unwind:       UnwindFP,
 		Frequency:    99,
 		Fault:        "all",
 		Period:       1,

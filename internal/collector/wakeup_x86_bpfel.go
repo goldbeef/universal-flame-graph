@@ -13,6 +13,50 @@ import (
 	"github.com/cilium/ebpf"
 )
 
+type wakeupUfgUnwindEntry struct {
+	_       structs.HostLayout
+	Pc      uint32
+	CfaOff  int32
+	FpOff   int16
+	RaOff   int16
+	CfaType uint8
+	Plt     uint8
+	Pad     uint16
+}
+
+type wakeupUfgUnwindProc struct {
+	_   structs.HostLayout
+	N   uint32
+	Pad uint32
+	M   [256]struct {
+		_        structs.HostLayout
+		Start    uint64
+		End      uint64
+		Bias     uint64
+		TabStart uint32
+		TabLen   uint32
+	}
+}
+
+type wakeupUfgUnwindState struct {
+	_      structs.HostLayout
+	Pc     uint64
+	Sp     uint64
+	Fp     uint64
+	Lr     uint64
+	Hash   uint64
+	Tgid   uint32
+	N      uint32
+	LeafFp uint32
+	Pad    uint32
+	St     wakeupUfgUstack
+}
+
+type wakeupUfgUstack struct {
+	_   structs.HostLayout
+	Pcs [127]uint64
+}
+
 type wakeupWakeupKey struct {
 	_     structs.HostLayout
 	Waker struct {
@@ -24,6 +68,7 @@ type wakeupWakeupKey struct {
 		Comm        [16]int8
 		Pcomm       [16]int8
 		UserLr      uint64
+		UserHash    uint64
 	}
 	TargetComm  [16]int8
 	TargetPcomm [16]int8
@@ -33,20 +78,26 @@ type wakeupWakeupKey struct {
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
-	wakeupMapCounts       = "counts"
-	wakeupMapErrors       = "errors"
-	wakeupMapStacks       = "stacks"
-	wakeupMapStart        = "start"
-	wakeupProgSchedSwitch = "sched_switch"
-	wakeupProgSchedWaking = "sched_waking"
-	wakeupVarIncludeIdle  = "include_idle"
-	wakeupVarKernelStacks = "kernel_stacks"
-	wakeupVarMaxBlockNs   = "max_block_ns"
-	wakeupVarMinBlockNs   = "min_block_ns"
-	wakeupVarStateMask    = "state_mask"
-	wakeupVarTargTgid     = "targ_tgid"
-	wakeupVarTargTid      = "targ_tid"
-	wakeupVarUserStacks   = "user_stacks"
+	wakeupMapCounts        = "counts"
+	wakeupMapErrors        = "errors"
+	wakeupMapStacks        = "stacks"
+	wakeupMapStart         = "start"
+	wakeupMapUnwindEntries = "unwind_entries"
+	wakeupMapUnwindProcs   = "unwind_procs"
+	wakeupMapUnwindScratch = "unwind_scratch"
+	wakeupMapUnwindStats   = "unwind_stats"
+	wakeupMapUstacks       = "ustacks"
+	wakeupProgSchedSwitch  = "sched_switch"
+	wakeupProgSchedWaking  = "sched_waking"
+	wakeupVarDwarfUnwind   = "dwarf_unwind"
+	wakeupVarIncludeIdle   = "include_idle"
+	wakeupVarKernelStacks  = "kernel_stacks"
+	wakeupVarMaxBlockNs    = "max_block_ns"
+	wakeupVarMinBlockNs    = "min_block_ns"
+	wakeupVarStateMask     = "state_mask"
+	wakeupVarTargTgid      = "targ_tgid"
+	wakeupVarTargTid       = "targ_tid"
+	wakeupVarUserStacks    = "user_stacks"
 )
 
 // loadWakeup returns the embedded CollectionSpec for wakeup.
@@ -99,16 +150,22 @@ type wakeupProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type wakeupMapSpecs struct {
-	Counts *ebpf.MapSpec `ebpf:"counts"`
-	Errors *ebpf.MapSpec `ebpf:"errors"`
-	Stacks *ebpf.MapSpec `ebpf:"stacks"`
-	Start  *ebpf.MapSpec `ebpf:"start"`
+	Counts        *ebpf.MapSpec `ebpf:"counts"`
+	Errors        *ebpf.MapSpec `ebpf:"errors"`
+	Stacks        *ebpf.MapSpec `ebpf:"stacks"`
+	Start         *ebpf.MapSpec `ebpf:"start"`
+	UnwindEntries *ebpf.MapSpec `ebpf:"unwind_entries"`
+	UnwindProcs   *ebpf.MapSpec `ebpf:"unwind_procs"`
+	UnwindScratch *ebpf.MapSpec `ebpf:"unwind_scratch"`
+	UnwindStats   *ebpf.MapSpec `ebpf:"unwind_stats"`
+	Ustacks       *ebpf.MapSpec `ebpf:"ustacks"`
 }
 
 // wakeupVariableSpecs contains global variables before they are loaded into the kernel.
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type wakeupVariableSpecs struct {
+	DwarfUnwind  *ebpf.VariableSpec `ebpf:"dwarf_unwind"`
 	IncludeIdle  *ebpf.VariableSpec `ebpf:"include_idle"`
 	KernelStacks *ebpf.VariableSpec `ebpf:"kernel_stacks"`
 	MaxBlockNs   *ebpf.VariableSpec `ebpf:"max_block_ns"`
@@ -139,10 +196,15 @@ func (o *wakeupObjects) Close() error {
 //
 // It can be passed to loadWakeupObjects or ebpf.CollectionSpec.LoadAndAssign.
 type wakeupMaps struct {
-	Counts *ebpf.Map `ebpf:"counts"`
-	Errors *ebpf.Map `ebpf:"errors"`
-	Stacks *ebpf.Map `ebpf:"stacks"`
-	Start  *ebpf.Map `ebpf:"start"`
+	Counts        *ebpf.Map `ebpf:"counts"`
+	Errors        *ebpf.Map `ebpf:"errors"`
+	Stacks        *ebpf.Map `ebpf:"stacks"`
+	Start         *ebpf.Map `ebpf:"start"`
+	UnwindEntries *ebpf.Map `ebpf:"unwind_entries"`
+	UnwindProcs   *ebpf.Map `ebpf:"unwind_procs"`
+	UnwindScratch *ebpf.Map `ebpf:"unwind_scratch"`
+	UnwindStats   *ebpf.Map `ebpf:"unwind_stats"`
+	Ustacks       *ebpf.Map `ebpf:"ustacks"`
 }
 
 func (m *wakeupMaps) Close() error {
@@ -151,6 +213,11 @@ func (m *wakeupMaps) Close() error {
 		m.Errors,
 		m.Stacks,
 		m.Start,
+		m.UnwindEntries,
+		m.UnwindProcs,
+		m.UnwindScratch,
+		m.UnwindStats,
+		m.Ustacks,
 	)
 }
 
@@ -158,6 +225,7 @@ func (m *wakeupMaps) Close() error {
 //
 // It can be passed to loadWakeupObjects or ebpf.CollectionSpec.LoadAndAssign.
 type wakeupVariables struct {
+	DwarfUnwind  *ebpf.Variable `ebpf:"dwarf_unwind"`
 	IncludeIdle  *ebpf.Variable `ebpf:"include_idle"`
 	KernelStacks *ebpf.Variable `ebpf:"kernel_stacks"`
 	MaxBlockNs   *ebpf.Variable `ebpf:"max_block_ns"`

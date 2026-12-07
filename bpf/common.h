@@ -29,6 +29,7 @@ struct stack_key {
 	char comm[TASK_COMM_LEN];	/* 线程名 */
 	char pcomm[TASK_COMM_LEN];	/* 进程名：线程组 leader 的 comm */
 	__u64 user_lr;		/* 用户态链接寄存器（arm64 x30）；0 表示未取得。见 current_user_lr */
+	__u64 user_hash;	/* user_stack_id 为 USTACK_DWARF 时：栈在 ustacks 中的键（见 unwind.h） */
 };
 
 /* ---- 由用户态在加载前写入 .rodata，校验器会据此做死代码消除 ---- */
@@ -165,6 +166,8 @@ static __always_inline __u64 current_user_lr(void)
 #endif
 }
 
+#include "unwind.h"
+
 /* 采集「当前任务」的栈：只能在当前任务上下文中调用。 */
 static __always_inline void fill_current_key(void *ctx, struct stack_key *key)
 {
@@ -179,7 +182,8 @@ static __always_inline void fill_current_key(void *ctx, struct stack_key *key)
 	BPF_CORE_READ_STR_INTO(&key->pcomm, task, group_leader, comm);
 
 	key->user_stack_id = -1;
-	if (user_stacks) {
+	key->user_hash = 0;
+	if (user_stacks && !dwarf_user_stack(key)) {
 		ret = bpf_get_stackid(ctx, &stacks, BPF_F_USER_STACK);
 		key->user_stack_id = ret;
 		/* -EFAULT 表示没有用户栈（内核线程），属正常情况 */

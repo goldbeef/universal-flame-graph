@@ -22,24 +22,75 @@ type samplerStackKey struct {
 	Comm        [16]int8
 	Pcomm       [16]int8
 	UserLr      uint64
+	UserHash    uint64
+}
+
+type samplerUfgUnwindEntry struct {
+	_       structs.HostLayout
+	Pc      uint32
+	CfaOff  int32
+	FpOff   int16
+	RaOff   int16
+	CfaType uint8
+	Plt     uint8
+	Pad     uint16
+}
+
+type samplerUfgUnwindProc struct {
+	_   structs.HostLayout
+	N   uint32
+	Pad uint32
+	M   [256]struct {
+		_        structs.HostLayout
+		Start    uint64
+		End      uint64
+		Bias     uint64
+		TabStart uint32
+		TabLen   uint32
+	}
+}
+
+type samplerUfgUnwindState struct {
+	_      structs.HostLayout
+	Pc     uint64
+	Sp     uint64
+	Fp     uint64
+	Lr     uint64
+	Hash   uint64
+	Tgid   uint32
+	N      uint32
+	LeafFp uint32
+	Pad    uint32
+	St     samplerUfgUstack
+}
+
+type samplerUfgUstack struct {
+	_   structs.HostLayout
+	Pcs [127]uint64
 }
 
 // Names of all BPF objects in the ELF.
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
-	samplerMapCounts       = "counts"
-	samplerMapErrors       = "errors"
-	samplerMapStacks       = "stacks"
-	samplerProgSample      = "sample"
-	samplerVarIncludeIdle  = "include_idle"
-	samplerVarKernelStacks = "kernel_stacks"
-	samplerVarMaxBlockNs   = "max_block_ns"
-	samplerVarMinBlockNs   = "min_block_ns"
-	samplerVarStateMask    = "state_mask"
-	samplerVarTargTgid     = "targ_tgid"
-	samplerVarTargTid      = "targ_tid"
-	samplerVarUserStacks   = "user_stacks"
+	samplerMapCounts        = "counts"
+	samplerMapErrors        = "errors"
+	samplerMapStacks        = "stacks"
+	samplerMapUnwindEntries = "unwind_entries"
+	samplerMapUnwindProcs   = "unwind_procs"
+	samplerMapUnwindScratch = "unwind_scratch"
+	samplerMapUnwindStats   = "unwind_stats"
+	samplerMapUstacks       = "ustacks"
+	samplerProgSample       = "sample"
+	samplerVarDwarfUnwind   = "dwarf_unwind"
+	samplerVarIncludeIdle   = "include_idle"
+	samplerVarKernelStacks  = "kernel_stacks"
+	samplerVarMaxBlockNs    = "max_block_ns"
+	samplerVarMinBlockNs    = "min_block_ns"
+	samplerVarStateMask     = "state_mask"
+	samplerVarTargTgid      = "targ_tgid"
+	samplerVarTargTid       = "targ_tid"
+	samplerVarUserStacks    = "user_stacks"
 )
 
 // loadSampler returns the embedded CollectionSpec for sampler.
@@ -91,15 +142,21 @@ type samplerProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type samplerMapSpecs struct {
-	Counts *ebpf.MapSpec `ebpf:"counts"`
-	Errors *ebpf.MapSpec `ebpf:"errors"`
-	Stacks *ebpf.MapSpec `ebpf:"stacks"`
+	Counts        *ebpf.MapSpec `ebpf:"counts"`
+	Errors        *ebpf.MapSpec `ebpf:"errors"`
+	Stacks        *ebpf.MapSpec `ebpf:"stacks"`
+	UnwindEntries *ebpf.MapSpec `ebpf:"unwind_entries"`
+	UnwindProcs   *ebpf.MapSpec `ebpf:"unwind_procs"`
+	UnwindScratch *ebpf.MapSpec `ebpf:"unwind_scratch"`
+	UnwindStats   *ebpf.MapSpec `ebpf:"unwind_stats"`
+	Ustacks       *ebpf.MapSpec `ebpf:"ustacks"`
 }
 
 // samplerVariableSpecs contains global variables before they are loaded into the kernel.
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type samplerVariableSpecs struct {
+	DwarfUnwind  *ebpf.VariableSpec `ebpf:"dwarf_unwind"`
 	IncludeIdle  *ebpf.VariableSpec `ebpf:"include_idle"`
 	KernelStacks *ebpf.VariableSpec `ebpf:"kernel_stacks"`
 	MaxBlockNs   *ebpf.VariableSpec `ebpf:"max_block_ns"`
@@ -130,9 +187,14 @@ func (o *samplerObjects) Close() error {
 //
 // It can be passed to loadSamplerObjects or ebpf.CollectionSpec.LoadAndAssign.
 type samplerMaps struct {
-	Counts *ebpf.Map `ebpf:"counts"`
-	Errors *ebpf.Map `ebpf:"errors"`
-	Stacks *ebpf.Map `ebpf:"stacks"`
+	Counts        *ebpf.Map `ebpf:"counts"`
+	Errors        *ebpf.Map `ebpf:"errors"`
+	Stacks        *ebpf.Map `ebpf:"stacks"`
+	UnwindEntries *ebpf.Map `ebpf:"unwind_entries"`
+	UnwindProcs   *ebpf.Map `ebpf:"unwind_procs"`
+	UnwindScratch *ebpf.Map `ebpf:"unwind_scratch"`
+	UnwindStats   *ebpf.Map `ebpf:"unwind_stats"`
+	Ustacks       *ebpf.Map `ebpf:"ustacks"`
 }
 
 func (m *samplerMaps) Close() error {
@@ -140,6 +202,11 @@ func (m *samplerMaps) Close() error {
 		m.Counts,
 		m.Errors,
 		m.Stacks,
+		m.UnwindEntries,
+		m.UnwindProcs,
+		m.UnwindScratch,
+		m.UnwindStats,
+		m.Ustacks,
 	)
 }
 
@@ -147,6 +214,7 @@ func (m *samplerMaps) Close() error {
 //
 // It can be passed to loadSamplerObjects or ebpf.CollectionSpec.LoadAndAssign.
 type samplerVariables struct {
+	DwarfUnwind  *ebpf.Variable `ebpf:"dwarf_unwind"`
 	IncludeIdle  *ebpf.Variable `ebpf:"include_idle"`
 	KernelStacks *ebpf.Variable `ebpf:"kernel_stacks"`
 	MaxBlockNs   *ebpf.Variable `ebpf:"max_block_ns"`

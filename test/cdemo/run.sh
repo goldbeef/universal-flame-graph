@@ -3,6 +3,7 @@
 # on-cpu 同时用 perf record -g、pagefault 同时用 perf stat 采集一份作为对照。
 #
 # 用法（Linux，root）：run.sh <ufg 二进制> [每项采集秒数，默认 5]
+# 环境变量 UFG_FLAGS 追加到每次 ufg record 的参数中，例如 UFG_FLAGS="--unwind dwarf"。
 set -euo pipefail
 UFG=$(realpath "$1") # 在切换目录之前解析，相对路径才按调用者的当前目录计算
 cd "$(dirname "$0")"
@@ -33,7 +34,7 @@ record() {
 			perf_pid=$! ;;
 		esac
 	fi
-	"$UFG" record "$type" -p "$pid" -d "${D}s" --stack-storage 65536 -o "$OUT/$name.folded" "$@" 2>>"$OUT/ufg.log"
+	"$UFG" record "$type" -p "$pid" -d "${D}s" --stack-storage 65536 -o "$OUT/$name.folded" ${UFG_FLAGS:-} "$@" 2>>"$OUT/ufg.log"
 	# 只等待 perf；演示程序无限运行，绝不能用不带参数的 wait。
 	[ -n "$perf_pid" ] && { wait "$perf_pid" 2>/dev/null || true; }
 	kill "$pid" 2>/dev/null || true

@@ -5,6 +5,7 @@ package collector
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"strconv"
@@ -34,6 +35,7 @@ type stackKey struct {
 	Comm        [16]byte // 线程名
 	PComm       [16]byte // 进程名
 	UserLR      uint64   // 用户态链接寄存器，见 insertLeafCaller
+	UserHash    uint64   // UserStackID 为 ustackDWARF 时：栈在 ustacks 中的键
 }
 
 func (k *stackKey) comm() string  { return cString(k.Comm[:]) }
@@ -55,7 +57,9 @@ type bpfSession struct {
 	links   []link.Link
 	perfFDs []int
 	stacks  map[int32][]uint64
-	comm    string // --comm，见 commFrames
+	ustacks map[uint64][]uint64 // .eh_frame 展开的用户栈（键为整条栈的哈希）
+	unw     *unwinder           // --unwind dwarf：目标进程的展开规则
+	comm    string              // --comm，见 commFrames
 	// extra 是共用 coll 的 map、另行加载的 object（probe 采集器每个探针一份，见 bpf/probe.bpf.c）。
 	extra []*ebpf.Collection
 }
@@ -89,11 +93,22 @@ func load(spec *ebpf.CollectionSpec, vars map[string]any, o Options) (*bpfSessio
 	if err := ValidComm(o.Comm); err != nil {
 		return nil, err
 	}
-	coll, err := loadCollection(spec, vars, o, nil)
+	unw, err := setupUnwinder(o)
 	if err != nil {
 		return nil, err
 	}
-	return &bpfSession{coll: coll, stacks: map[int32][]uint64{}, comm: o.Comm}, nil
+	coll, err := loadCollection(spec, vars, o, nil, unw)
+	if err != nil {
+		return nil, err
+	}
+	s := &bpfSession{coll: coll, stacks: map[int32][]uint64{}, ustacks: map[uint64][]uint64{}, comm: o.Comm, unw: unw}
+	if unw != nil {
+		if err := unw.start(coll); err != nil {
+			s.close()
+			return nil, err
+		}
+	}
+	return s, nil
 }
 
 // loadShared 再加载一份 object，其中与 s.coll 同名的 map 换成 s.coll 的，结果汇总到同一处。
@@ -104,7 +119,7 @@ func (s *bpfSession) loadShared(spec *ebpf.CollectionSpec, vars map[string]any, 
 			repl[name] = m
 		}
 	}
-	coll, err := loadCollection(spec, vars, o, repl)
+	coll, err := loadCollection(spec, vars, o, repl, s.unw)
 	if err != nil {
 		return nil, err
 	}
@@ -112,10 +127,16 @@ func (s *bpfSession) loadShared(spec *ebpf.CollectionSpec, vars map[string]any, 
 	return coll, nil
 }
 
-func loadCollection(spec *ebpf.CollectionSpec, vars map[string]any, o Options, repl map[string]*ebpf.Map) (*ebpf.Collection, error) {
+func loadCollection(spec *ebpf.CollectionSpec, vars map[string]any, o Options, repl map[string]*ebpf.Map, unw *unwinder) (*ebpf.Collection, error) {
+	if unw != nil {
+		vars = maps.Clone(vars)
+		unw.sizeSpec(spec, vars)
+	}
 	if o.StackStorage > 0 {
-		if ms, ok := spec.Maps["stacks"]; ok {
-			ms.MaxEntries = o.StackStorage
+		for _, name := range []string{"stacks", "ustacks"} {
+			if ms, ok := spec.Maps[name]; ok {
+				ms.MaxEntries = o.StackStorage
+			}
 		}
 		// 聚合 map 的 key 引用栈 id，不同的 key 通常多于不同的栈（同一栈对应多个线程或唤醒者）。
 		if ms, ok := spec.Maps["counts"]; ok {
@@ -240,6 +261,7 @@ func (s *bpfSession) close() error {
 		return nil
 	}
 	err := s.stop()
+	s.unw.close()
 	for _, c := range s.extra {
 		c.Close()
 	}
@@ -275,8 +297,36 @@ func (s *bpfSession) stack(id int32) []uint64 {
 // lostReasons 与 bpf/common.h 中 enum ufg_err 的顺序一致。
 var lostReasons = []string{"stack_collision", "counts_full", "start_full"}
 
+// unwindStopReasons 与 bpf/unwind.h 中 UNW_* 的顺序一致。
+var unwindStopReasons = []string{"end", "max_depth", "no_rule", "lr_not_leaf", "read_ra", "read_fp", "fp_step", "bad_cfa"}
+
+// unwindStats 把 --unwind dwarf 的停止原因写进 meta（键为 unwind.<原因>）。
+func (s *bpfSession) unwindStats(meta map[string]string) {
+	if s.unw == nil {
+		return
+	}
+	m, err := s.bpfMap("unwind_stats")
+	if err != nil {
+		return
+	}
+	for i := uint32(0); i < uint32(len(unwindStopReasons)); i++ {
+		var perCPU []uint64
+		if m.Lookup(i, &perCPU) != nil {
+			continue
+		}
+		var n uint64
+		for _, v := range perCPU {
+			n += v
+		}
+		if n > 0 {
+			meta["unwind."+unwindStopReasons[i]] = strconv.FormatUint(n, 10)
+		}
+	}
+}
+
 // lost 汇总 errors（per-CPU 数组）中的丢失计数，并把非零的分类写入 meta（键为 lost.<原因>）。
 func (s *bpfSession) lost(meta map[string]string) uint64 {
+	s.unwindStats(meta) // 不是丢失，但同样在采集结束时读出
 	m, err := s.bpfMap("errors")
 	if err != nil {
 		return 0
@@ -302,7 +352,12 @@ func (s *bpfSession) lost(meta map[string]string) uint64 {
 // frames 把一段「线程 + 栈」展开为根 → 叶的帧序列：
 // 进程名 ; 线程名 ; user[n-1] … user[0] ; kern[m-1] … kern[0]（根部按 --comm，见 commFrames）
 func (s *bpfSession) frames(sym symbolize.Symbolizer, k *stackKey) []profile.Frame {
-	user := insertLeafCaller(s.stack(k.UserStackID), k.UserLR, func(ip uint64) profile.Frame { return sym.User(k.TGID, ip) })
+	raw := s.stack(k.UserStackID)
+	if k.UserStackID == ustackDWARF {
+		// 按 .eh_frame 展开；只有最内层帧没有规则（JIT 代码等）时 BPF 才记下 UserLR
+		raw = s.ustack(k.UserHash)
+	}
+	user := insertLeafCaller(raw, k.UserLR, func(ip uint64) profile.Frame { return sym.User(k.TGID, ip) })
 	kern := dropRepeatedLeaf(s.stack(k.KernStackID))
 	out := make([]profile.Frame, 0, 2+len(user)+len(kern))
 	out = append(out, commFrames(s.comm, k.pcomm(), k.comm())...)

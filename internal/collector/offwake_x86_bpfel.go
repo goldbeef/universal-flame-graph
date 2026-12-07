@@ -28,6 +28,7 @@ type offwakeStackKey struct {
 	Comm        [16]int8
 	Pcomm       [16]int8
 	UserLr      uint64
+	UserHash    uint64
 }
 
 type offwakeStartVal struct {
@@ -36,25 +37,75 @@ type offwakeStartVal struct {
 	Key offwakeStackKey
 }
 
+type offwakeUfgUnwindEntry struct {
+	_       structs.HostLayout
+	Pc      uint32
+	CfaOff  int32
+	FpOff   int16
+	RaOff   int16
+	CfaType uint8
+	Plt     uint8
+	Pad     uint16
+}
+
+type offwakeUfgUnwindProc struct {
+	_   structs.HostLayout
+	N   uint32
+	Pad uint32
+	M   [256]struct {
+		_        structs.HostLayout
+		Start    uint64
+		End      uint64
+		Bias     uint64
+		TabStart uint32
+		TabLen   uint32
+	}
+}
+
+type offwakeUfgUnwindState struct {
+	_      structs.HostLayout
+	Pc     uint64
+	Sp     uint64
+	Fp     uint64
+	Lr     uint64
+	Hash   uint64
+	Tgid   uint32
+	N      uint32
+	LeafFp uint32
+	Pad    uint32
+	St     offwakeUfgUstack
+}
+
+type offwakeUfgUstack struct {
+	_   structs.HostLayout
+	Pcs [127]uint64
+}
+
 // Names of all BPF objects in the ELF.
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
-	offwakeMapCounts       = "counts"
-	offwakeMapErrors       = "errors"
-	offwakeMapStacks       = "stacks"
-	offwakeMapStart        = "start"
-	offwakeMapWakers       = "wakers"
-	offwakeProgSchedSwitch = "sched_switch"
-	offwakeProgSchedWaking = "sched_waking"
-	offwakeVarIncludeIdle  = "include_idle"
-	offwakeVarKernelStacks = "kernel_stacks"
-	offwakeVarMaxBlockNs   = "max_block_ns"
-	offwakeVarMinBlockNs   = "min_block_ns"
-	offwakeVarStateMask    = "state_mask"
-	offwakeVarTargTgid     = "targ_tgid"
-	offwakeVarTargTid      = "targ_tid"
-	offwakeVarUserStacks   = "user_stacks"
+	offwakeMapCounts        = "counts"
+	offwakeMapErrors        = "errors"
+	offwakeMapStacks        = "stacks"
+	offwakeMapStart         = "start"
+	offwakeMapUnwindEntries = "unwind_entries"
+	offwakeMapUnwindProcs   = "unwind_procs"
+	offwakeMapUnwindScratch = "unwind_scratch"
+	offwakeMapUnwindStats   = "unwind_stats"
+	offwakeMapUstacks       = "ustacks"
+	offwakeMapWakers        = "wakers"
+	offwakeProgSchedSwitch  = "sched_switch"
+	offwakeProgSchedWaking  = "sched_waking"
+	offwakeVarDwarfUnwind   = "dwarf_unwind"
+	offwakeVarIncludeIdle   = "include_idle"
+	offwakeVarKernelStacks  = "kernel_stacks"
+	offwakeVarMaxBlockNs    = "max_block_ns"
+	offwakeVarMinBlockNs    = "min_block_ns"
+	offwakeVarStateMask     = "state_mask"
+	offwakeVarTargTgid      = "targ_tgid"
+	offwakeVarTargTid       = "targ_tid"
+	offwakeVarUserStacks    = "user_stacks"
 )
 
 // loadOffwake returns the embedded CollectionSpec for offwake.
@@ -107,17 +158,23 @@ type offwakeProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type offwakeMapSpecs struct {
-	Counts *ebpf.MapSpec `ebpf:"counts"`
-	Errors *ebpf.MapSpec `ebpf:"errors"`
-	Stacks *ebpf.MapSpec `ebpf:"stacks"`
-	Start  *ebpf.MapSpec `ebpf:"start"`
-	Wakers *ebpf.MapSpec `ebpf:"wakers"`
+	Counts        *ebpf.MapSpec `ebpf:"counts"`
+	Errors        *ebpf.MapSpec `ebpf:"errors"`
+	Stacks        *ebpf.MapSpec `ebpf:"stacks"`
+	Start         *ebpf.MapSpec `ebpf:"start"`
+	UnwindEntries *ebpf.MapSpec `ebpf:"unwind_entries"`
+	UnwindProcs   *ebpf.MapSpec `ebpf:"unwind_procs"`
+	UnwindScratch *ebpf.MapSpec `ebpf:"unwind_scratch"`
+	UnwindStats   *ebpf.MapSpec `ebpf:"unwind_stats"`
+	Ustacks       *ebpf.MapSpec `ebpf:"ustacks"`
+	Wakers        *ebpf.MapSpec `ebpf:"wakers"`
 }
 
 // offwakeVariableSpecs contains global variables before they are loaded into the kernel.
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type offwakeVariableSpecs struct {
+	DwarfUnwind  *ebpf.VariableSpec `ebpf:"dwarf_unwind"`
 	IncludeIdle  *ebpf.VariableSpec `ebpf:"include_idle"`
 	KernelStacks *ebpf.VariableSpec `ebpf:"kernel_stacks"`
 	MaxBlockNs   *ebpf.VariableSpec `ebpf:"max_block_ns"`
@@ -148,11 +205,16 @@ func (o *offwakeObjects) Close() error {
 //
 // It can be passed to loadOffwakeObjects or ebpf.CollectionSpec.LoadAndAssign.
 type offwakeMaps struct {
-	Counts *ebpf.Map `ebpf:"counts"`
-	Errors *ebpf.Map `ebpf:"errors"`
-	Stacks *ebpf.Map `ebpf:"stacks"`
-	Start  *ebpf.Map `ebpf:"start"`
-	Wakers *ebpf.Map `ebpf:"wakers"`
+	Counts        *ebpf.Map `ebpf:"counts"`
+	Errors        *ebpf.Map `ebpf:"errors"`
+	Stacks        *ebpf.Map `ebpf:"stacks"`
+	Start         *ebpf.Map `ebpf:"start"`
+	UnwindEntries *ebpf.Map `ebpf:"unwind_entries"`
+	UnwindProcs   *ebpf.Map `ebpf:"unwind_procs"`
+	UnwindScratch *ebpf.Map `ebpf:"unwind_scratch"`
+	UnwindStats   *ebpf.Map `ebpf:"unwind_stats"`
+	Ustacks       *ebpf.Map `ebpf:"ustacks"`
+	Wakers        *ebpf.Map `ebpf:"wakers"`
 }
 
 func (m *offwakeMaps) Close() error {
@@ -161,6 +223,11 @@ func (m *offwakeMaps) Close() error {
 		m.Errors,
 		m.Stacks,
 		m.Start,
+		m.UnwindEntries,
+		m.UnwindProcs,
+		m.UnwindScratch,
+		m.UnwindStats,
+		m.Ustacks,
 		m.Wakers,
 	)
 }
@@ -169,6 +236,7 @@ func (m *offwakeMaps) Close() error {
 //
 // It can be passed to loadOffwakeObjects or ebpf.CollectionSpec.LoadAndAssign.
 type offwakeVariables struct {
+	DwarfUnwind  *ebpf.Variable `ebpf:"dwarf_unwind"`
 	IncludeIdle  *ebpf.Variable `ebpf:"include_idle"`
 	KernelStacks *ebpf.Variable `ebpf:"kernel_stacks"`
 	MaxBlockNs   *ebpf.Variable `ebpf:"max_block_ns"`

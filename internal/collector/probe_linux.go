@@ -19,7 +19,7 @@ import (
 	"ufg/internal/symbolize"
 )
 
-// 取值来源，与 bpf/probe.bpf.c 中的 VAL_* 一致。
+// Value sources, as VAL_* in bpf/probe.bpf.c.
 const (
 	valCount  uint32 = 0
 	valArg    uint32 = 1
@@ -27,22 +27,24 @@ const (
 	valField  uint32 = 3
 )
 
-// probeKey 与 bpf/probe.bpf.c 中的 struct probe_key 布局一致。
+// probeKey has the layout of struct probe_key in bpf/probe.bpf.c.
 type probeKey struct {
 	Key     stackKey
 	ProbeID uint32
 	_       uint32
 }
 
-// probeCollector 执行一个 ProbeSpec（DESIGN §9）：每个探针加载一份 bpf/probe.bpf.c，共用同一组 map。
+// probeCollector runs a ProbeSpec (DESIGN §9): one copy of bpf/probe.bpf.c per probe, sharing one set
+// of maps.
 type probeCollector struct {
 	spec *spec.ProbeSpec
 	env  spec.Env
 	s    *bpfSession
 }
 
-// NewProbe 返回执行 ProbeSpec 的采集器。spec 须已通过 Validate。
-// pid / tid / comm 以外的过滤与取值参数取自 spec；pid、tid 与是否抓用户栈 / 内核栈取自 Options。
+// NewProbe returns a collector that runs a ProbeSpec. The spec must have passed Validate.
+// Filters and values other than pid / tid / comm come from the spec; pid, tid and which stacks to
+// take come from Options.
 func NewProbe(s *spec.ProbeSpec) (Collector, error) {
 	return &probeCollector{spec: s, env: spec.DefaultEnv()}, nil
 }
@@ -60,7 +62,7 @@ func (c *probeCollector) Start(o Options) error {
 	return nil
 }
 
-// startProbe 加载并挂载第 id 个探针。
+// startProbe loads and attaches probe number id.
 func (c *probeCollector) startProbe(base *ebpf.CollectionSpec, id uint32, o Options) error {
 	p := c.spec.Probes[id]
 	vars, err := c.probeVars(id, p, o)
@@ -68,7 +70,7 @@ func (c *probeCollector) startProbe(base *ebpf.CollectionSpec, id uint32, o Opti
 		return err
 	}
 
-	// 按取值模式和挂载点类型选出要用的程序，其余的不加载。
+	// pick the programs for the value mode and point kinds; the others are not loaded
 	type use struct {
 		prog  string
 		point spec.Point
@@ -100,7 +102,7 @@ func (c *probeCollector) startProbe(base *ebpf.CollectionSpec, id uint32, o Opti
 		return err
 	}
 
-	// 先挂出口再挂入口：否则入口记下的条目可能等不到出口。
+	// attach the exit before the entry, or entries recorded first might never see their exit
 	for i := len(uses) - 1; i >= 0; i-- {
 		ls, err := c.attach(coll.Programs[uses[i].prog], uses[i].point, o)
 		c.s.links = append(c.s.links, ls...)
@@ -111,34 +113,36 @@ func (c *probeCollector) startProbe(base *ebpf.CollectionSpec, id uint32, o Opti
 	return nil
 }
 
-// progFor 返回挂在 pt 上、承担 role（event / entry / exit）的程序名。
+// progFor returns the program that plays role (event / entry / exit) at pt.
 func progFor(pt spec.Point, role string) string {
 	switch pt.Kind {
 	case spec.KindTracepoint:
 		return "tp_" + role
 	case spec.KindPerf:
-		return "pe_" + role // 只有 pe_event：perf 探针只用于 count
+		return "pe_" + role // only pe_event: perf probes are count-only
 	}
 	return "kp_" + role
 }
 
 func (c *probeCollector) probeVars(id uint32, p spec.Probe, o Options) (map[string]any, error) {
 	v := commonVars(o)
-	// 事件常发生在中断上下文中，此时的当前任务可能是 idle（tid 0），不能像调度类图那样默认丢弃。
-	// perf 事件（如 cpu-clock）与 on-cpu 图一致：idle 默认不计入。
+	// events often happen in interrupt context, where the current task may be idle (tid 0), so idle is
+	// not dropped by default as in the scheduler graphs
+	// perf events (such as cpu-clock) follow the on-CPU graph: idle is not counted by default
 	v["include_idle"] = p.EntryPoint.Kind != spec.KindPerf || o.IncludeIdle
 	v["probe_id"] = id
 	v["min_value"] = c.spec.Filter.MinValue
 	v["max_value"] = c.spec.Filter.MaxValue
 	v["sample_every"] = c.spec.Sampling.Every
 	if p.EntryPoint.Kind == spec.KindPerf {
-		v["sample_every"] = uint32(1) // 内核已按周期 / 频率采样
+		v["sample_every"] = uint32(1) // the kernel already samples by period / frequency
 		v["event_weight"] = c.spec.Weight(p)
 	}
 	var comm [16]byte
 	copy(comm[:], c.spec.Filter.Comm)
 	v["targ_comm"] = comm
-	// 入口探针挂在 uprobe 上时，由 BPF 取函数入口处的返回地址补回调用者（x86_64；arm64 本来就有 LR）。
+	// at a uprobe entry, BPF reads the return address at function entry to restore the caller (x86_64;
+	// arm64 has the LR anyway)
 	v["uprobe_entry"] = p.EntryPoint.Kind == spec.KindUprobe
 	if o.PID == 0 && o.TID == 0 {
 		v["self_tgid"] = uint32(os.Getpid())
@@ -156,7 +160,7 @@ func (c *probeCollector) probeVars(id uint32, p spec.Probe, o Options) (map[stri
 		v["arg_index"] = uint32(c.spec.Value.Arg)
 	case spec.ModeRetval:
 		v["value_src"] = valRetval
-		v["value_signed"] = true // 返回 -errno 的调用不计入
+		v["value_signed"] = true // calls returning -errno are not counted
 	case spec.ModeField:
 		fld, err := c.env.TracepointField(p.EntryPoint, c.spec.Value.Field)
 		if err != nil {
@@ -170,7 +174,8 @@ func (c *probeCollector) probeVars(id uint32, p spec.Probe, o Options) (map[stri
 	return v, nil
 }
 
-// matchVars 写入按值配对的参数：每个键在入口、出口上分别怎么读（参数序号或 tracepoint 字段）。
+// matchVars sets the parameters of pairing by value: how each key is read at entry and at exit (an
+// argument number or a tracepoint field).
 func (c *probeCollector) matchVars(v map[string]any, p spec.Probe) error {
 	v["match_n"] = uint32(len(p.MatchKeys))
 	for _, side := range []struct {
@@ -196,7 +201,8 @@ func (c *probeCollector) matchVars(v map[string]any, p spec.Probe) error {
 	return nil
 }
 
-// attach 把 prog 挂到 pt 上。USDT 探针可能有多个位置，每处一个 link；出错时返回已挂上的部分。
+// attach attaches prog at pt. USDT probes may have several locations, one link each; on error it
+// returns what was attached.
 func (c *probeCollector) attach(prog *ebpf.Program, pt spec.Point, o Options) ([]link.Link, error) {
 	if prog == nil {
 		return nil, errors.New("BPF program not loaded")
@@ -225,7 +231,7 @@ func (c *probeCollector) attach(prog *ebpf.Program, pt spec.Point, o Options) ([
 		if oerr != nil {
 			return nil, oerr
 		}
-		// 指定了进程时只在该进程中触发；否则所有映射了该文件的进程都会触发。
+		// with a process given, fire only in it; otherwise every process that maps the file fires
 		uo := &link.UprobeOptions{PID: int(o.PID)}
 		if pt.Kind == spec.KindUprobe {
 			l, err = ex.Uprobe(pt.Symbol, prog, uo)
@@ -246,7 +252,8 @@ func (c *probeCollector) attach(prog *ebpf.Program, pt spec.Point, o Options) ([
 	return []link.Link{l}, nil
 }
 
-// attachPerf 在每个 CPU 上打开 perf 事件并挂上 prog；fd 记在 session 中，stop 时关闭。
+// attachPerf opens a perf event on every CPU and attaches prog; the fds are kept in the session and
+// closed on stop.
 func (c *probeCollector) attachPerf(prog *ebpf.Program, pt spec.Point) error {
 	e, ok := spec.LookupPerf(pt)
 	if !ok {
@@ -266,8 +273,9 @@ func (c *probeCollector) attachPerf(prog *ebpf.Program, pt spec.Point) error {
 	return nil
 }
 
-// attachUSDT 在探针的每个位置上挂 uprobe（按文件偏移）。有信号量的探针把信号量的文件偏移
-// 交给内核（ref_ctr_offset），由内核在挂载期间把它加一，程序才会执行探针处的代码。
+// attachUSDT attaches a uprobe at every location of the probe (by file offset). For probes with a
+// semaphore, its file offset goes to the kernel (ref_ctr_offset), which increments it while attached
+// so the program runs the probe site code.
 func (c *probeCollector) attachUSDT(prog *ebpf.Program, pt spec.Point, o Options) ([]link.Link, error) {
 	path, err := c.env.ResolveUprobeTarget(pt.Target, o.PID)
 	if err != nil {
@@ -326,7 +334,7 @@ func (c *probeCollector) Stop() error {
 
 func (c *probeCollector) Close() error { return c.s.close() }
 
-// Collect 读取结果：每条栈以 [probe:<名字>] 为根，其后是进程、线程与栈帧。
+// Collect reads the results: each stack has [probe:<name>] as root, then process, thread and frames.
 func (c *probeCollector) Collect(sym symbolize.Symbolizer) (*profile.Profile, error) {
 	m, err := c.s.bpfMap("counts")
 	if err != nil {
@@ -354,7 +362,7 @@ func (c *probeCollector) Collect(sym symbolize.Symbolizer) (*profile.Profile, er
 		"mode":  c.spec.Value.Mode,
 		"title": c.spec.DisplayTitle(),
 	}
-	// 只有 cpu-clock 一个探针、按频率采样时，样本数可以换算成 CPU 时间（与 on-cpu 图一致）。
+	// with a single cpu-clock probe sampled by frequency, samples convert to CPU time (as in the on-CPU graph)
 	if ps := c.spec.Probes; len(ps) == 1 && ps[0].EntryPoint == (spec.Point{Kind: spec.KindPerf, Target: "sw", Symbol: "cpu-clock"}) {
 		if freq, _ := c.spec.PerfSampling(ps[0]); freq > 0 {
 			meta[profile.MetaFrequency] = profile.FormatFrequency(freq)
@@ -372,8 +380,9 @@ func (c *probeCollector) Collect(sym symbolize.Symbolizer) (*profile.Profile, er
 	}, nil
 }
 
-// Precheck 是预探测（DESIGN §9.6）：把 spec 改成 count 模式、去掉出口与取值过滤、不抓栈，
-// 挂 d 时长，返回每个探针入口的事件频率（次/秒）。用于在正式采集前估算开销。
+// Precheck is the precheck (DESIGN §9.6): the spec in count mode, without exits, value filters or
+// stacks, attached for d; it returns the event rate (per second) at each probe's entry, to estimate
+// the overhead before recording.
 func Precheck(s *spec.ProbeSpec, o Options, sym symbolize.Symbolizer, d time.Duration) (map[string]float64, error) {
 	cp := *s
 	cp.Probes = make([]spec.Probe, len(s.Probes))
@@ -394,7 +403,8 @@ func Precheck(s *spec.ProbeSpec, o Options, sym symbolize.Symbolizer, d time.Dur
 	if err != nil {
 		return nil, err
 	}
-	// 不用 Record：计时要从探针挂好之后开始，加载 BPF 本身就可能用掉几百毫秒。
+	// not Record: timing must start once the probes are attached, and loading BPF alone may take a few
+	// hundred milliseconds
 	defer c.Close()
 	if err := c.Start(o); err != nil {
 		return nil, err

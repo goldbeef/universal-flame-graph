@@ -17,20 +17,21 @@ import (
 	"ufg/internal/render"
 )
 
-// isSVG 按内容判断输入是不是 SVG（folded 的每行都是「栈 数值」，不会以 < 开头）。
+// isSVG tells SVG input from folded by content (every folded line is "stack value" and never starts with <).
 func isSVG(data []byte) bool {
 	head := bytes.TrimSpace(data[:min(len(data), 512)])
 	return bytes.HasPrefix(head, []byte("<?xml")) || bytes.HasPrefix(head, []byte("<svg"))
 }
 
-// runExplain 实现 ufg explain [flags] FILE（folded，或 ufg 生成的 SVG；- 为标准输入）：把火焰图压缩成摘要，交给大模型解读。
+// runExplain implements ufg explain [flags] FILE (folded, or an SVG made by ufg; - for stdin): it condenses
+// the flame graph into a summary and asks a model to interpret it.
 func runExplain(args []string) error {
 	fs := flag.NewFlagSet("explain", flag.ContinueOnError)
 	typ := fs.String("type", "", "flame graph type of the input: "+strings.Join(profile.TypeNames(), "|")+" (tells the model what the values mean)")
 	freq := fs.Uint64("freq", 0, "sampling frequency in Hz of a sample-count profile (e.g. 99), to report estimated CPU time")
 	unit := fs.String("unit", "", "unit of the values, e.g. ns or bytes, for custom-probe graphs")
-	question := fs.String("q", "", "a specific question about the graph, e.g. \"为什么 GC 这么多\"")
-	lang := fs.String("lang", "Chinese", "language of the answer")
+	question := fs.String("q", "", "a specific question about the graph, e.g. \"why is there so much GC\"")
+	lang := fs.String("lang", "English", "language of the answer, e.g. Chinese")
 	effort := fs.String("llm-effort", "", effortHelp)
 	model := fs.String("llm-model", "", "model name (default: $UFG_LLM_MODEL; else "+planner.DefaultModel+" on OpenAI, or the only model of a self-hosted server)")
 	dryRun := fs.Bool("dry-run", false, "print what would be sent to the model and stop (no network, no key needed)")
@@ -75,7 +76,7 @@ func runExplain(args []string) error {
 			return err
 		}
 		kindsKnown = info.KindsKnown
-		if *typ != "" { // 命令行优先
+		if *typ != "" { // the command line wins
 			p.Type, p.Unit = *typ, profile.Types[*typ].Unit
 		}
 		notes = append(notes, "read back from an SVG flame graph; frames too narrow to draw were dropped there, so their weight counts as the parent's self.")
@@ -100,7 +101,8 @@ func runExplain(args []string) error {
 	if p.Total() == 0 {
 		return errors.New("the profile is empty; nothing to explain")
 	}
-	// folded 不记录哪些帧是进程 / 线程名（从 folded 渲染的 SVG 也是）；已有进程帧时不改动
+	// folded files do not record which frames are process / thread names (nor do SVGs rendered from them);
+	// profiles that already have process frames are left alone
 	profile.InferProcessFrames(p)
 
 	red := planner.DefaultRedactor()

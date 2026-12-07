@@ -9,7 +9,8 @@ import (
 	"testing"
 )
 
-// TestWritePprof 用 go tool pprof 读回写出的文件：样本类型、数值和帧名都要对得上。
+// TestWritePprof reads the written file back with go tool pprof: sample types, values and frame names
+// must all match.
 func TestWritePprof(t *testing.T) {
 	gobin, err := exec.LookPath("go")
 	if err != nil {
@@ -40,7 +41,7 @@ func TestWritePprof(t *testing.T) {
 	for _, want := range []string{
 		`samples/count cpu/nanoseconds`,
 		`PeriodType: cpu nanoseconds`, `Period: 10000000\b`, `Duration: 3s`,
-		`\b200\s+2000000000: 3 2 1\b`, // path_a：200 个样本 = 2s（100Hz），location 从叶子到根
+		`\b200\s+2000000000: 3 2 1\b`, // path_a: 200 samples = 2s (100Hz), locations leaf to root
 		`\b100\s+1000000000: 4 2 1\b`,
 		`\b3\s+30000000: 6 5 2 1\b`,
 	} {

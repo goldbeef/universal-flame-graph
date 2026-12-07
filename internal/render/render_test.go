@@ -34,7 +34,7 @@ func renderSVG(t *testing.T, p *profile.Profile, opt Options) string {
 	if err := SVG(&buf, p, opt); err != nil {
 		t.Fatal(err)
 	}
-	// 必须是格式良好的 XML。
+	// It must be well-formed XML.
 	dec := xml.NewDecoder(bytes.NewReader(buf.Bytes()))
 	for {
 		_, err := dec.Token()
@@ -92,12 +92,12 @@ func TestSVGLayout(t *testing.T) {
 	if root.v != p.Total() || root.x != xpad || root.w != 1200-2*xpad {
 		t.Errorf("root frame = %+v", root)
 	}
-	// 普通火焰图：子节点在父节点上方。
+	// A normal flame graph: children above parents.
 	nginx, _ := find(fs, "nginx")
 	if nginx.d != 1 || !(nginx.y < root.y) {
 		t.Errorf("nginx frame = %+v, root y %.1f", nginx, root.y)
 	}
-	// 内核帧使用 hot 配色中的橙色，与用户帧不同。
+	// Kernel frames use the orange of the hot palette, unlike user frames.
 	k, ok := find(fs, "do_syscall_64")
 	if !ok || !strings.HasPrefix(k.fill, "rgb(2") {
 		t.Errorf("kernel frame = %+v", k)
@@ -171,7 +171,7 @@ func TestSVGEscapesAndEmpty(t *testing.T) {
 	p := &profile.Profile{Unit: profile.UnitSamples, Samples: []profile.Sample{
 		{Stack: []profile.Frame{{Name: `std::vector<int>::push_back"&'`}}, Value: 1},
 	}}
-	renderSVG(t, p, Options{Title: "<b>&</b>"}) // 格式良好性由 renderSVG 校验
+	renderSVG(t, p, Options{Title: "<b>&</b>"}) // renderSVG checks well-formedness
 	svg := renderSVG(t, &profile.Profile{Unit: profile.UnitSamples}, Options{})
 	if !strings.Contains(svg, "No samples") {
 		t.Error("empty profile should say No samples")

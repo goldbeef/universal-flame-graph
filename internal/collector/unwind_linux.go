@@ -20,14 +20,14 @@ import (
 	"ufg/internal/unwind"
 )
 
-// 与 bpf/unwind.h 保持一致。
+// Keep in sync with bpf/unwind.h.
 const (
 	unwindMaxMappings = 256
-	ustackDWARF       = -2 // stack_key.user_stack_id：栈在 ustacks 中
+	ustackDWARF       = -2 // stack_key.user_stack_id: the stack is in ustacks
 	unwindRefresh     = time.Second
 )
 
-// unwindEntry 与 bpf/unwind.h 的 struct ufg_unwind_entry 布局相同（16 字节）。
+// unwindEntry has the layout of struct ufg_unwind_entry in bpf/unwind.h (16 bytes).
 type unwindEntry struct {
 	PC      uint32
 	CFAOff  int32
@@ -38,35 +38,35 @@ type unwindEntry struct {
 	Pad     uint16
 }
 
-// unwindMapping 与 struct ufg_unwind_mapping 布局相同（32 字节）。
+// unwindMapping has the layout of struct ufg_unwind_mapping (32 bytes).
 type unwindMapping struct {
 	Start, End, Bias uint64
 	TabStart, TabLen uint32
 }
 
-// unwindProc 与 struct ufg_unwind_proc 布局相同。
+// unwindProc has the layout of struct ufg_unwind_proc.
 type unwindProc struct {
 	N   uint32
 	Pad uint32
 	M   [unwindMaxMappings]unwindMapping
 }
 
-// fileTable 是一个 ELF 文件的规则在 unwind_entries 中的位置。
+// fileTable is where an ELF file's rules are in unwind_entries.
 type fileTable struct {
 	start, n uint32
-	err      error // 没有 .eh_frame 等：该文件按帧指针回溯
+	err      error // no .eh_frame or the like: walk this file by frame pointer
 }
 
-// unwinder 为一个目标进程维护 BPF 侧的展开规则：启动时为所有可执行映射生成规则，
-// 之后定期检查新映射（dlopen）并补上。
+// unwinder keeps the BPF-side unwind rules of one target process: rules for all executable mappings
+// at start, then regular checks for new mappings (dlopen) to add.
 type unwinder struct {
 	pid      uint32
-	capacity uint32 // unwind_entries 的容量
+	capacity uint32 // capacity of unwind_entries
 	pending  []unwindEntry
 
 	mu      sync.Mutex
-	files   map[string]*fileTable // 键：设备号:inode（同一文件只生成一次）
-	used    uint32                // unwind_entries 中已用的条数
+	files   map[string]*fileTable // key: device:inode (each file is generated once)
+	used    uint32                // entries used in unwind_entries
 	mapsRaw []byte
 	entries *ebpf.Map
 	procs   *ebpf.Map
@@ -75,7 +75,7 @@ type unwinder struct {
 	warn    func(string)
 }
 
-// execMapping 是 /proc/<pid>/maps 中的一个文件映射。
+// execMapping is a file mapping in /proc/<pid>/maps.
 type execMapping struct {
 	start, end, offset uint64
 	dev, inode         string
@@ -116,8 +116,8 @@ func readExecMappings(raw []byte) []execMapping {
 	return out
 }
 
-// newUnwinder 读出目标进程的映射并生成规则（尚未写入 BPF）。capacity 由此确定：
-// 初始规则数再留出同样多（至少 256K 条）给之后 dlopen 的库。
+// newUnwinder reads the target process's mappings and generates rules (not yet written to BPF). The
+// capacity follows: the initial rules plus as many again (at least 256K) for libraries dlopened later.
 func newUnwinder(pid uint32, warn func(string)) (*unwinder, error) {
 	u := &unwinder{pid: pid, files: map[string]*fileTable{}, warn: warn}
 	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/maps", pid))
@@ -133,7 +133,7 @@ func newUnwinder(pid uint32, warn func(string)) (*unwinder, error) {
 	return u, nil
 }
 
-// tableFor 返回映射所属文件的规则，第一次见到时生成并放进 pending。
+// tableFor returns the rules of the mapping's file, generating them into pending the first time.
 func (u *unwinder) tableFor(m execMapping) *fileTable {
 	key := m.dev + ":" + m.inode
 	if t, ok := u.files[key]; ok {
@@ -169,7 +169,7 @@ func (u *unwinder) tableFor(m execMapping) *fileTable {
 	return t
 }
 
-// biasOf 返回映射的装载偏移：ELF 虚拟地址 = 运行时地址 - bias。
+// biasOf returns the load bias of a mapping: ELF virtual address = runtime address - bias.
 func biasOf(pid uint32, m execMapping) (uint64, bool) {
 	f, err := elf.Open(fmt.Sprintf("/proc/%d/root%s", pid, m.path))
 	if err != nil {
@@ -177,8 +177,9 @@ func biasOf(pid uint32, m execMapping) (uint64, bool) {
 	}
 	defer f.Close()
 	for _, p := range f.Progs {
-		// 映射覆盖文件偏移 [offset, offset+长度)；段的文件偏移不必按页对齐（lld 常把代码段放在 0x800 等处，
-		// 内核从按页取整的偏移开始映射），只要两段文件范围相交，换算关系就相同。
+		// the mapping covers file offsets [offset, offset+length); segment file offsets need not be page
+		// aligned (lld often puts code at 0x800 and the like, and the kernel maps from the rounded-down
+		// offset); as long as the two file ranges overlap, the conversion is the same
 		if p.Type == elf.PT_LOAD && p.Flags&elf.PF_X != 0 && p.Off < m.offset+(m.end-m.start) && m.offset < p.Off+p.Filesz {
 			return m.start - m.offset + p.Off - p.Vaddr, true
 		}
@@ -186,7 +187,7 @@ func biasOf(pid uint32, m execMapping) (uint64, bool) {
 	return 0, false
 }
 
-// sizeSpec 按容量调整 spec 中的展开 map，并打开 dwarf_unwind。
+// sizeSpec sizes the unwind maps in the spec by capacity and turns on dwarf_unwind.
 func (u *unwinder) sizeSpec(spec *ebpf.CollectionSpec, vars map[string]any) {
 	if ms, ok := spec.Maps["unwind_entries"]; ok {
 		ms.MaxEntries = u.capacity
@@ -194,7 +195,7 @@ func (u *unwinder) sizeSpec(spec *ebpf.CollectionSpec, vars map[string]any) {
 	vars["dwarf_unwind"] = true
 }
 
-// start 把规则写入已加载的 map，并开始定期检查新映射。
+// start writes the rules into the loaded maps and starts checking for new mappings regularly.
 func (u *unwinder) start(coll *ebpf.Collection) error {
 	u.entries, u.procs = coll.Maps["unwind_entries"], coll.Maps["unwind_procs"]
 	if u.entries == nil || u.procs == nil {
@@ -211,7 +212,7 @@ func (u *unwinder) start(coll *ebpf.Collection) error {
 	return nil
 }
 
-// flush 写入 pending 的规则与当前的映射表。调用者持有 u.mu。
+// flush writes the pending rules and the current mapping table. The caller holds u.mu.
 func (u *unwinder) flush() error {
 	if n := uint32(len(u.pending)); n > 0 {
 		if u.used+n > u.capacity {
@@ -223,7 +224,7 @@ func (u *unwinder) flush() error {
 			keys[i] = u.used + uint32(i)
 		}
 		if _, err := u.entries.BatchUpdate(keys, u.pending, nil); err != nil {
-			// 旧内核没有批量接口：逐条写
+			// older kernels have no batch API: write one by one
 			for i, k := range keys {
 				if err := u.entries.Update(k, u.pending[i], ebpf.UpdateAny); err != nil {
 					return fmt.Errorf("write unwind entries: %w", err)
@@ -266,7 +267,7 @@ func (u *unwinder) loop() {
 		}
 		raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/maps", u.pid))
 		if err != nil {
-			return // 进程已退出
+			return // the process has exited
 		}
 		u.mu.Lock()
 		if !bytes.Equal(raw, u.mapsRaw) {
@@ -290,7 +291,7 @@ func (u *unwinder) close() {
 	}
 }
 
-// ustack 从 ustacks 读出一条 .eh_frame 展开的栈（叶子为首）。
+// ustack reads a stack unwound by .eh_frame from ustacks (leaf first).
 func (s *bpfSession) ustack(hash uint64) []uint64 {
 	if st, ok := s.ustacks[hash]; ok {
 		return st
@@ -308,7 +309,7 @@ func (s *bpfSession) ustack(hash uint64) []uint64 {
 	return st
 }
 
-// setupUnwinder 在 --unwind dwarf 时为目标进程生成展开规则；其余情况返回 nil。
+// setupUnwinder generates unwind rules for the target process with --unwind dwarf; nil otherwise.
 func setupUnwinder(o Options) (*unwinder, error) {
 	switch o.Unwind {
 	case "", UnwindFP:
@@ -333,7 +334,7 @@ func setupUnwinder(o Options) (*unwinder, error) {
 	return newUnwinder(pid, func(msg string) { fmt.Fprintln(os.Stderr, "ufg: warning:", msg) })
 }
 
-// tgidOf 返回线程所属进程的 id，读不到时返回 0。
+// tgidOf returns the process id of a thread, or 0 if it cannot be read.
 func tgidOf(tid uint32) uint32 {
 	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", tid))
 	if err != nil {

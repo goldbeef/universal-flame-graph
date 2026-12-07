@@ -21,7 +21,8 @@ import (
 	"ufg/internal/symbolize"
 )
 
-// 配方的集成测试（需要 root）：在一个锁定的线程上运行已知的负载，按配方采集该线程，核对数值。
+// Recipe integration tests (need root): run a known workload on a locked thread, record that thread
+// with the recipe, and check the values.
 
 func requireRoot(t *testing.T) {
 	t.Helper()
@@ -45,7 +46,7 @@ func (s *started) Start(o collector.Options) error {
 	return err
 }
 
-// runRecipe 按配方采集 work 所在的线程：work 在探针挂好之后才开始。
+// runRecipe records the thread running work with a recipe; work starts once the probes are attached.
 func runRecipe(t *testing.T, name string, set map[string]string, work func()) (*profile.Profile, *spec.ProbeSpec) {
 	t.Helper()
 	r, err := Get(name)
@@ -59,7 +60,7 @@ func runRecipe(t *testing.T, name string, set map[string]string, work func()) (*
 	return runSpec(t, name, ps, work)
 }
 
-// runSpec 按 ProbeSpec 采集 work 所在的线程。
+// runSpec records the thread running work with a ProbeSpec.
 func runSpec(t *testing.T, name string, ps *spec.ProbeSpec, work func()) (*profile.Profile, *spec.ProbeSpec) {
 	t.Helper()
 	pc, err := collector.NewProbe(ps)
@@ -92,7 +93,7 @@ func runSpec(t *testing.T, name string, ps *spec.ProbeSpec, work func()) (*profi
 	return p, ps
 }
 
-// under 返回栈中含有函数 fn（用户帧，按名称子串）的样本权重之和。
+// under returns the total weight of samples whose stacks contain fn (a user frame, by name substring).
 func under(p *profile.Profile, fn string) uint64 {
 	var w uint64
 	for _, s := range p.Samples {
@@ -113,7 +114,7 @@ func between(t *testing.T, what string, got, lo, hi uint64) {
 	}
 }
 
-// nanosleep 被信号（Go 运行时的抢占信号）打断时睡完剩余的时间。
+// nanosleep sleeps out the rest when interrupted by a signal (the Go runtime's preemption signal).
 func nanosleep(d time.Duration) {
 	ts := unix.NsecToTimespec(int64(d))
 	for unix.Nanosleep(&ts, &ts) == unix.EINTR {
@@ -142,15 +143,15 @@ func TestRecipeContextSwitches(t *testing.T) {
 	p, _ := runRecipe(t, "context-switches", nil, func() { sleeper(n, time.Millisecond) })
 	got := under(p, "recipe.sleeper")
 	t.Logf("context-switches: %d under sleeper (unit %s)", got, p.Unit)
-	between(t, "switches", got, n, n+5) // 每次睡眠切下一次
+	between(t, "switches", got, n, n+5) // one switch per sleep
 }
 
 //go:noinline
 func futexWaiter(n int, d time.Duration) {
 	var word uint32
 	for i := 0; i < n; i++ {
-		// FUTEX_WAIT_PRIVATE，值相等，等到超时。被信号打断（Go 运行时的抢占信号）时按剩余时间
-		// 继续等，各次调用的耗时之和仍是 d。
+		// FUTEX_WAIT_PRIVATE with an equal value waits until the timeout. Interrupted by a signal (the Go
+		// runtime's preemption signal), wait the rest, so the calls still add up to d.
 		for end := time.Now().Add(d); ; {
 			left := time.Until(end)
 			if left <= 0 {
@@ -205,8 +206,9 @@ func touchPages(n int) {
 	unix.Munmap(mem)
 }
 
-// perf 软件事件的自定义探针（cpu、page-faults 配方改成内置图之前就是这两个 spec）：
-// 按周期采样时结果按周期放大，按频率采样时记下频率。
+// Custom probes on perf software events (the specs of the cpu and page-faults recipes before they
+// became builtin graphs): sampled by period, results scale by the period; by frequency, the frequency
+// is recorded.
 func perfSpec(t *testing.T, yaml string) *spec.ProbeSpec {
 	t.Helper()
 	ps, err := spec.Parse([]byte("apiVersion: ufg/v1\n" + yaml))
@@ -230,9 +232,10 @@ func TestPerfSpecPageFaults(t *testing.T) {
 
 var spinSink uint64
 
-// spin 在 CPU 上忙 d 这么久。时钟每 65536 次迭代才读一次：time.Now 走 vDSO，Go 为它切到
-// 系统栈，vDSO 又没有帧指针，采到 vDSO 里的样本栈会断在 runtime.walltime，不经过 spin。
-// 每次迭代都读时钟时，这部分样本可能占到大半（取决于机器上 vDSO 时钟的开销）。
+// spin keeps the CPU busy for d. The clock is read only every 65536 iterations: time.Now goes
+// through the vDSO on the system stack, and the vDSO has no frame pointers, so samples in it break off
+// at runtime.walltime without spin. Reading the clock every iteration, those samples may be most of
+// them (depending on the cost of the vDSO clock on the machine).
 //
 //go:noinline
 func spin(d time.Duration) {
@@ -281,7 +284,7 @@ func syncer(path string, n int) error {
 	return nil
 }
 
-// diskDir 返回在真实块设备上的目录（不是 tmpfs），用于 fsync / 直接 I/O。
+// diskDir returns a directory on a real block device (not tmpfs), for fsync / direct I/O.
 func diskDir(t *testing.T) string {
 	for _, d := range []string{"/var/tmp", os.TempDir()} {
 		var st unix.Statfs_t
@@ -308,7 +311,7 @@ func TestRecipeFsyncLatency(t *testing.T) {
 	if got == 0 || time.Duration(got) > time.Since(start) {
 		t.Errorf("fsync latency %s, want > 0 and within the run", time.Duration(got))
 	}
-	// min 远大于实际耗时时一条也不计。
+	// with min far above the real time, nothing is counted
 	p, _ = runRecipe(t, "fsync-latency", map[string]string{"min": "10s"}, func() { syncer(path, 5) })
 	if w := under(p, "recipe.syncer"); w != 0 {
 		t.Errorf("min=10s still recorded %s", time.Duration(w))
@@ -322,7 +325,7 @@ func directWriter(path string, n int) error {
 		return err
 	}
 	defer unix.Close(fd)
-	// O_DIRECT 要求缓冲区按块对齐：从 mmap 的页对齐内存里取。
+	// O_DIRECT needs block-aligned buffers: take one from page-aligned mmap memory
 	buf, err := unix.Mmap(-1, 0, 64<<10, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANON)
 	if err != nil {
 		return err
@@ -351,13 +354,15 @@ func TestRecipeBlockIOLatency(t *testing.T) {
 	}
 	got := under(p, "recipe.directWriter")
 	t.Logf("block-io-latency: %s under directWriter (total %s, %d stacks)", time.Duration(got), time.Duration(p.Total()), len(p.Samples))
-	// 直接 I/O 在本线程里下发：配对成功的请求都记在 directWriter 下；每个 64KB 写至少一个请求。
+	// direct I/O is issued on this thread: paired requests all land under directWriter; at least one
+	// request per 64KB write
 	if got == 0 || time.Duration(got) > time.Since(start) {
 		t.Errorf("block I/O latency %s, want > 0 and within the run", time.Duration(got))
 	}
 }
 
-// TestRecipeCacheMisses：虚拟机里通常没有硬件计数器，此时应给出说明而不是含糊的错误。
+// TestRecipeCacheMisses: VMs usually lack hardware counters, and then there must be an explanation,
+// not a vague error.
 func TestRecipeCacheMisses(t *testing.T) {
 	requireRoot(t)
 	r, _ := Get("cache-misses")

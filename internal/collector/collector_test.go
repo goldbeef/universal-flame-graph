@@ -43,8 +43,8 @@ func TestNewUnknownType(t *testing.T) {
 
 func TestDropRepeatedLeaf(t *testing.T) {
 	cases := []struct{ in, want []uint64 }{
-		{[]uint64{0x10, 0x10, 0x20}, []uint64{0x10, 0x20}},       // tracepoint：pc 与第一个返回地址相同
-		{[]uint64{0x10, 0x20, 0x20}, []uint64{0x10, 0x20, 0x20}}, // 更深处的重复（递归）保留
+		{[]uint64{0x10, 0x10, 0x20}, []uint64{0x10, 0x20}},       // tracepoint: the pc equals the first return address
+		{[]uint64{0x10, 0x20, 0x20}, []uint64{0x10, 0x20, 0x20}}, // deeper repeats (recursion) stay
 		{[]uint64{0x10, 0x20}, []uint64{0x10, 0x20}},
 		{[]uint64{0x10}, []uint64{0x10}},
 		{nil, nil},
@@ -66,12 +66,12 @@ func TestTrimTracingLeaf(t *testing.T) {
 	if len(got) != 3 || got[2].Name != "__schedule" {
 		t.Errorf("trimTracingLeaf = %+v", got)
 	}
-	// JIT 地址被解析成无法识别的名字时，框架帧之后的帧也一并去掉。
+	// When JIT addresses resolve to unrecognizable names, frames after the machinery go too.
 	junk := []profile.Frame{{Name: "schedule"}, {Name: "__bpf_trace_sched_switch"}, {Name: "bpf_trace_run4"}, {Name: "kprobe_insn_page"}, {Name: "kprobe_insn_page"}}
 	if got := trimTracingLeaf(junk); len(got) != 1 || got[0].Name != "schedule" {
 		t.Errorf("trimTracingLeaf(junk) = %+v", got)
 	}
-	// 窗口之外（远离叶子）的同名帧不受影响。
+	// Frames of the same name outside the window (far from the leaf) are untouched.
 	var deep []profile.Frame
 	deep = append(deep, profile.Frame{Name: "bpf_prog_x"})
 	for i := 0; i < tracingWindow; i++ {
@@ -86,7 +86,7 @@ func TestTrimTracingLeaf(t *testing.T) {
 }
 
 func TestInsertLeafCaller(t *testing.T) {
-	// 地址空间：0x1000 leaf，0x2000 caller，0x3000 grand，0x4000 另一个模块中未解析的函数。
+	// Address space: 0x1000 leaf, 0x2000 caller, 0x3000 grand, 0x4000 an unresolved function in another module.
 	resolve := func(ip uint64) profile.Frame {
 		switch ip &^ 0xfff {
 		case 0x1000:
@@ -100,7 +100,7 @@ func TestInsertLeafCaller(t *testing.T) {
 		}
 		return profile.Frame{Name: "[unknown]", Kind: profile.KindUnknown}
 	}
-	pac := uint64(0x0055) << 48 // arm64 指针认证签名位
+	pac := uint64(0x0055) << 48 // arm64 pointer authentication bits
 	cases := []struct {
 		name string
 		user []uint64
@@ -145,8 +145,8 @@ func TestCommFrames(t *testing.T) {
 		want              []string
 	}{
 		{CommBoth, "java", "GC Thread#0", []string{"java", "GC Thread#0"}},
-		{CommBoth, "redis-server", "redis-server", []string{"redis-server"}}, // 单线程：不重复
-		{CommBoth, "", "kworker/0:1", []string{"kworker/0:1"}},               // 进程名缺失时退化为线程名
+		{CommBoth, "redis-server", "redis-server", []string{"redis-server"}}, // single-threaded: no repeat
+		{CommBoth, "", "kworker/0:1", []string{"kworker/0:1"}},               // no process name: the thread name
 		{CommProcess, "java", "GC Thread#0", []string{"java"}},
 		{CommThread, "java", "GC Thread#0", []string{"GC Thread#0"}},
 	}

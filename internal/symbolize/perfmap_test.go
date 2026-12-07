@@ -14,7 +14,7 @@ func TestParsePerfMap(t *testing.T) {
 		"0x7f0000002000 0x20 LInterpreter; with spaces\n" +
 		"garbage\n" +
 		"7f0000003000 0 zero_size\n" +
-		"7f0000001000 40 jit_a_recompiled\n" // 同址后写入者覆盖
+		"7f0000001000 40 jit_a_recompiled\n" // later entries at the same address win
 	pm := &perfMap{syms: parsePerfMap([]byte(data))}
 	cases := map[uint64]string{
 		0x7f0000001000: "jit_a_recompiled",
@@ -31,8 +31,8 @@ func TestParsePerfMap(t *testing.T) {
 	}
 }
 
-// fakeJITProc 伪造 /proc/<pid>：一个匿名可执行映射、status（NSpid 与 Uid），
-// 以及位于进程挂载命名空间内的 /tmp/perf-<nspid>.map。
+// fakeJITProc fakes /proc/<pid>: an anonymous executable mapping, status (NSpid and Uid), and
+// /tmp/perf-<nspid>.map inside the process's mount namespace.
 func fakeJITProc(t *testing.T, uid int, perfMap string) (procRoot string) {
 	t.Helper()
 	procRoot = t.TempDir()
@@ -47,7 +47,7 @@ func fakeJITProc(t *testing.T, uid int, perfMap string) (procRoot string) {
 	}
 	write("maps", "7f0000000000-7f0000010000 rwxp 00000000 00:00 0\n")
 	write("status", fmt.Sprintf("Name:\tjava\nUid:\t%d\t%d\t%d\t%d\nNSpid:\t4242\t7\n", uid, uid, uid, uid))
-	write("root/tmp/perf-7.map", perfMap) // 容器内的 pid 是 7
+	write("root/tmp/perf-7.map", perfMap) // the pid in the container is 7
 	return procRoot
 }
 
@@ -65,7 +65,7 @@ func TestJITResolve(t *testing.T) {
 		t.Errorf("address outside perf map = %+v", f)
 	}
 
-	// JIT 运行时追加了新方法：未命中的地址会触发重新读取。
+	// The JIT runtime appended new methods: a miss triggers a reread.
 	mapPath := filepath.Join(root, "4242", "root", "tmp", "perf-7.map")
 	f, err := os.OpenFile(mapPath, os.O_APPEND|os.O_WRONLY, 0)
 	if err != nil {
@@ -78,7 +78,8 @@ func TestJITResolve(t *testing.T) {
 	}
 }
 
-// TestJITRejectsForeignOwner：/tmp 人人可写，属主既不是进程用户也不是 root 的 perf map 不可信。
+// TestJITRejectsForeignOwner: /tmp is world-writable, so a perf map owned by neither the process's user
+// nor root is not trusted.
 func TestJITRejectsForeignOwner(t *testing.T) {
 	if os.Getuid() == 0 {
 		t.Skip("as root every file passes the owner check")
@@ -94,7 +95,7 @@ func TestDemangleModes(t *testing.T) {
 	cases := []struct{ in, short, full string }{
 		{"_ZN3foo3barEi", "foo::bar", "foo::bar(int)"},
 		{"_ZN3foo3barEi.constprop.0", "foo::bar", "foo::bar(int) [clone .constprop.0]"},
-		{"_ZN4core3fmt5write17h0123456789abcdefE", "core::fmt::write", "core::fmt::write"}, // Rust 旧式，去掉哈希
+		{"_ZN4core3fmt5write17h0123456789abcdefE", "core::fmt::write", "core::fmt::write"}, // legacy Rust, hash removed
 		{"_RNvCs1234_7mycrate4main", "mycrate::main", "mycrate::main"},                     // Rust v0
 		{"main", "main", "main"},
 		{"_Zfoo_not_mangled", "_Zfoo_not_mangled", "_Zfoo_not_mangled"},

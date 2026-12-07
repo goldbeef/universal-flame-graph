@@ -5,12 +5,12 @@ import (
 	"testing"
 )
 
-// 手写的 x86_64 .eh_frame：一个 CIE（CFA=RSP+8，RIP=[CFA-8]）和一个函数的 FDE：
+// A hand-written x86_64 .eh_frame: a CIE (CFA=RSP+8, RIP=[CFA-8]) and one function's FDE:
 //
 //	0x1000: push rbp            → CFA=RSP+16, RBP=[CFA-16]
 //	0x1001: mov rbp, rsp        → CFA=RBP+16
-//	0x1011: (pop rbp 之后)       → CFA=RSP+8
-//	0x1012: 函数结束
+//	0x1011: (after pop rbp)      → CFA=RSP+8
+//	0x1012: end of function
 func x86Frame() []byte {
 	cie := []byte{
 		0x14, 0, 0, 0, // length
@@ -43,7 +43,7 @@ func x86Frame() []byte {
 	}
 	data := append(cie, fde...)
 	data = append(data, 0, 0, 0, 0) // terminator
-	// pc_begin 是相对于字段自身的偏移；节装载在 0x2000，字段在 len(cie)+8 处
+	// pc_begin is relative to the field itself; the section loads at 0x2000, the field is at len(cie)+8
 	field := 0x2000 + len(cie) + 8
 	binary.LittleEndian.PutUint32(data[len(cie)+8:], uint32(int32(0x1000-field)))
 	return data
@@ -81,7 +81,7 @@ func TestParseAndCompact(t *testing.T) {
 		{0x1001, Entry{PC: 0x1001, CFA: CFASP, CFAOff: 16, FPOff: -16, RAOff: -8}, true},
 		{0x1005, Entry{PC: 0x1002, CFA: CFAFP, CFAOff: 16, FPOff: -16, RAOff: -8}, true},
 		{0x1011, Entry{PC: 0x1011, CFA: CFASP, CFAOff: 8, FPOff: -16, RAOff: -8}, true},
-		{0x1012, Entry{PC: 0x1012, CFA: CFAUnknown}, true}, // FDE 之后
+		{0x1012, Entry{PC: 0x1012, CFA: CFAUnknown}, true}, // past the FDE
 	}
 	for _, c := range cases {
 		got, ok := Lookup(tab, c.pc)

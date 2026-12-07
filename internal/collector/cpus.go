@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-// parseCPUList 解析 /sys/devices/system/cpu/online 格式，例如 "0-3,5,7-8"。
+// parseCPUList parses the /sys/devices/system/cpu/online format, e.g. "0-3,5,7-8".
 func parseCPUList(s string) ([]int, error) {
 	var cpus []int
 	for _, part := range strings.Split(strings.TrimSpace(s), ",") {

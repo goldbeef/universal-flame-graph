@@ -2,18 +2,19 @@ package profile
 
 import "sort"
 
-// Node 是合并后的调用树节点。同一父节点下，Name/Kind/Role 均相同的帧合并为一个节点。
+// Node is a node of the merged call tree. Under one parent, frames with the same Name/Kind/Role merge
+// into one node.
 type Node struct {
 	Frame    Frame
-	Total    uint64 // 自身 + 所有子孙
-	Self     uint64 // 以本节点为叶子的样本权重
+	Total    uint64 // self plus all descendants
+	Self     uint64 // weight of the samples whose leaf is this node
 	Children []*Node
 
 	index map[Frame]*Node
 }
 
-// BuildTree 把样本合并为一棵以虚拟 "all" 节点为根的树，子节点按名称排序，
-// 与 flamegraph.pl 的布局一致（字母序而非时间序）。
+// BuildTree merges the samples into a tree under a virtual "all" root, children sorted by name,
+// as flamegraph.pl lays them out (alphabetical, not chronological).
 func BuildTree(p *Profile) *Node {
 	root := &Node{Frame: Frame{Name: "all", Kind: KindProcess}}
 	for _, s := range p.Samples {
@@ -62,7 +63,7 @@ func (n *Node) finalize() {
 	}
 }
 
-// Depth 返回树的最大深度（根为 0）。
+// Depth returns the maximum depth of the tree (the root is 0).
 func (n *Node) Depth() int {
 	d := 0
 	for _, c := range n.Children {

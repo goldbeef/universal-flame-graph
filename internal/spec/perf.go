@@ -5,13 +5,15 @@ import (
 	"strings"
 )
 
-// PerfEvent 描述一个可用作 perf:TYPE:EVENT 探针的 perf 事件（perf_event_open 的 type / config）。
+// PerfEvent describes a perf event usable as a perf:TYPE:EVENT probe (type / config of perf_event_open).
 type PerfEvent struct {
 	Type   uint32 // PERF_TYPE_HARDWARE = 0，PERF_TYPE_SOFTWARE = 1
 	Config uint64
-	// Unit 是每个事件计数的单位：cpu-clock 以纳秒计数，因此按周期采样时数值就是 CPU 时间。
+	// Unit is the unit of each event count: cpu-clock counts nanoseconds, so sampled by period the
+	// value is CPU time.
 	Unit string
-	// 未指定 sampling 时的默认采样：DefaultFreq 非零时按频率（Hz），否则每 DefaultPeriod 个事件一次。
+	// Default sampling without a sampling section: by frequency (Hz) if DefaultFreq is set, otherwise
+	// once every DefaultPeriod events.
 	DefaultFreq   uint64
 	DefaultPeriod uint64
 }
@@ -21,8 +23,8 @@ const (
 	perfTypeSoftware = 1
 )
 
-// PerfEvents 是支持的 perf 事件，按 TYPE、EVENT 索引。config 取自 include/uapi/linux/perf_event.h。
-// task-clock 只能按任务计数，ufg 在每个 CPU 上全局打开事件，因此不提供。
+// PerfEvents are the supported perf events, by TYPE and EVENT. Configs from include/uapi/linux/perf_event.h.
+// task-clock only counts per task, and ufg opens events system-wide on every CPU, so it is not offered.
 var PerfEvents = map[string]map[string]PerfEvent{
 	"sw": {
 		"cpu-clock":        {Type: perfTypeSoftware, Config: 0, Unit: "ns", DefaultFreq: 99},
@@ -42,7 +44,7 @@ var PerfEvents = map[string]map[string]PerfEvent{
 	},
 }
 
-// PerfEventNames 返回 TYPE 下的全部事件名，排序后用于提示。
+// PerfEventNames returns all event names of TYPE, sorted, for hints.
 func PerfEventNames(typ string) []string {
 	var out []string
 	for n := range PerfEvents[typ] {
@@ -52,13 +54,13 @@ func PerfEventNames(typ string) []string {
 	return out
 }
 
-// LookupPerf 返回 perf 探针点对应的事件。
+// LookupPerf returns the event of a perf probe point.
 func LookupPerf(p Point) (PerfEvent, bool) {
 	e, ok := PerfEvents[p.Target][p.Symbol]
 	return e, ok
 }
 
-// perfAliases 是 perf 工具的常用别名。
+// perfAliases are the common aliases of the perf tool.
 var perfAliases = map[string]string{"cycles": "cpu-cycles", "faults": "page-faults", "cs": "context-switches",
 	"migrations": "cpu-migrations", "branch-instructions": "branches"}
 

@@ -42,7 +42,8 @@ filter: {min: 1ms, comm: mysqld}
 	}
 }
 
-// 规划器允许模型设置的内置火焰图参数，必须都是 ufg record 真有的参数（取值也要能解析）。
+// The builtin graph flags the planner lets the model set must all be real ufg record flags (with
+// parseable values).
 func TestBuiltinFlagsExistInRecord(t *testing.T) {
 	for _, typ := range profile.TypeNames() {
 		args := append(planner.BuiltinSampleArgs(typ), "-h")

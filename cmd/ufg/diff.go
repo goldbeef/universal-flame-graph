@@ -12,7 +12,7 @@ import (
 	"ufg/internal/render"
 )
 
-// runDiff 画差分火焰图：ufg diff [flags] BEFORE.folded AFTER.folded
+// runDiff draws a differential flame graph: ufg diff [flags] BEFORE.folded AFTER.folded
 func runDiff(args []string) error {
 	fs := flag.NewFlagSet("diff", flag.ContinueOnError)
 	output := fs.String("o", "diff.svg", "output SVG file (- for stdout)")

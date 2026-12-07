@@ -1,8 +1,8 @@
-// Package profile 定义所有火焰图共享的统一数据模型。
+// Package profile defines the data model shared by all flame graphs.
 //
-// 无论数据来自 on-cpu 采样、off-cpu 阻塞时间、唤醒关系还是缺页事件，
-// 最终都被规约为同一种形态：若干条「从根到叶的帧序列 + 一个数值」。
-// 采集器只负责产出 Sample，渲染器只消费 Profile，两者通过本包解耦。
+// Whether the data comes from on-CPU sampling, off-CPU blocked time, wakeups or page faults, it is
+// reduced to one shape: stacks of frames from root to leaf, each with a value. Collectors produce
+// Samples and renderers consume Profiles; this package decouples the two.
 package profile
 
 import (
@@ -13,41 +13,41 @@ import (
 	"time"
 )
 
-// FrameKind 标识帧的来源，渲染器据此选择配色、导出 folded 时据此加注解。
+// FrameKind says where a frame comes from; renderers color by it and folded output annotates it.
 type FrameKind uint8
 
 const (
-	KindUser      FrameKind = iota // 用户态函数
-	KindKernel                     // 内核函数
-	KindJIT                        // JIT 代码（perf-PID.map）
-	KindProcess                    // 合成帧：进程/线程名
-	KindSeparator                  // 合成帧：分隔符，例如 off-wake 中的 "--"
-	KindUnknown                    // 无法符号化的地址
+	KindUser      FrameKind = iota // user-space function
+	KindKernel                     // kernel function
+	KindJIT                        // JIT code (perf-PID.map)
+	KindProcess                    // synthetic frame: process / thread name
+	KindSeparator                  // synthetic frame: a separator, such as "--" in off-wake graphs
+	KindUnknown                    // an address that could not be symbolized
 )
 
-// Role 标识帧在复合栈中扮演的角色。off-wake 图里同一条栈由
-// 「被阻塞线程的栈」和「唤醒者的栈」拼接而成，两段用不同色系区分。
+// Role is the part a frame plays in a composite stack. In off-wake graphs a stack is the blocked
+// thread's stack joined to the waker's, and the two parts get different colors.
 type Role uint8
 
 const (
-	RolePrimary Role = iota // 主体：被采样 / 被阻塞 / 缺页的线程
-	RoleWaker               // 唤醒者
+	RolePrimary Role = iota // the subject: the sampled / blocked / faulting thread
+	RoleWaker               // the waker
 )
 
-// Frame 是火焰图中的一个方块。
+// Frame is one box in a flame graph.
 type Frame struct {
 	Name string
 	Kind FrameKind
 	Role Role
 }
 
-// Sample 是一条栈及其权重。Stack 顺序为根 → 叶。
+// Sample is a stack and its weight. Stack runs from root to leaf.
 type Sample struct {
 	Stack []Frame
 	Value uint64
 }
 
-// Unit 描述 Sample.Value 的单位。
+// Unit is the unit of Sample.Value.
 type Unit string
 
 const (
@@ -56,7 +56,7 @@ const (
 	UnitFaults      Unit = "faults"
 )
 
-// Format 把一个数值格式化为便于人读的字符串。
+// Format formats a value for people to read.
 func (u Unit) Format(v uint64) string {
 	switch u {
 	case UnitNanoseconds:
@@ -74,22 +74,24 @@ func (u Unit) Format(v uint64) string {
 	}
 }
 
-// Profile 是一次采集（或一次 folded 文件导入）的结果。
+// Profile is the result of one recording (or of reading a folded file).
 type Profile struct {
-	Type    string            // 火焰图类型名，见 Types
-	Unit    Unit              // Value 的单位
-	Samples []Sample          // 已聚合或未聚合均可
-	Meta    map[string]string // 采集参数、主机名、内核版本等
-	Lost    uint64            // 内核侧丢弃的事件数（栈 ID 冲突、map 已满）
+	Type    string            // flame graph type, see Types
+	Unit    Unit              // unit of the values
+	Samples []Sample          // aggregated or not
+	Meta    map[string]string // recording parameters, host name, kernel version and so on
+	Lost    uint64            // events dropped in the kernel (stack ID collisions, full maps)
 }
 
-// MetaFrequency 是 Meta 中采样频率的键，值形如 "99Hz"（on-cpu 采集器写入，或 ufg render --freq）。
+// MetaFrequency is the Meta key of the sampling frequency, e.g. "99Hz" (set by the on-CPU collector,
+// or by ufg render --freq).
 const MetaFrequency = "frequency"
 
-// FormatFrequency 生成 Meta[MetaFrequency] 的值。
+// FormatFrequency formats a value for Meta[MetaFrequency].
 func FormatFrequency(hz uint64) string { return strconv.FormatUint(hz, 10) + "Hz" }
 
-// Frequency 返回采样频率（Hz）。只有以样本计数且记录了频率的 profile 才有，否则为 0。
+// Frequency returns the sampling frequency in Hz: only for sample-count profiles that recorded it,
+// otherwise 0.
 func (p *Profile) Frequency() uint64 {
 	if p.Unit != UnitSamples {
 		return 0
@@ -101,12 +103,14 @@ func (p *Profile) Frequency() uint64 {
 	return hz
 }
 
-// FormatValue 格式化一个数值。已知采样频率时，样本数后附上估算的 CPU 时间（样本数 ÷ 频率）：
+// FormatValue formats a value. With a known sampling frequency, sample counts are followed by the
+// estimated CPU time (samples ÷ frequency):
 //
 //	331 samples ≈ 3.34s CPU
 //
-// 数据本身仍是样本数（folded 输出与 flamegraph.pl / BCC / perf 兼容），时间只用于显示：
-// 它比样本数直观，而且不同采样频率下的结果可以直接比较。多核上 CPU 时间可以超过墙钟时间。
+// The data stays in samples (folded output is compatible with flamegraph.pl / BCC / perf); the time is
+// for display only: it is easier to read than sample counts, and comparable across sampling
+// frequencies. On several cores CPU time can exceed wall-clock time.
 func (p *Profile) FormatValue(v uint64) string {
 	s := p.Unit.Format(v)
 	if hz := p.Frequency(); hz > 0 {
@@ -115,7 +119,7 @@ func (p *Profile) FormatValue(v uint64) string {
 	return s
 }
 
-// Total 返回所有样本的权重之和。
+// Total returns the sum of all sample weights.
 func (p *Profile) Total() uint64 {
 	var t uint64
 	for _, s := range p.Samples {
@@ -124,40 +128,40 @@ func (p *Profile) Total() uint64 {
 	return t
 }
 
-// Type 描述一种内置火焰图。
+// Type describes a builtin flame graph.
 type Type struct {
 	Name        string
 	Title       string
 	Unit        Unit
-	Palette     string // 见 render.Palettes
+	Palette     string // see render.Palettes
 	Description string
 }
 
-// Types 是所有内置火焰图类型的注册表；采集器与渲染器共享它。
+// Types is the registry of builtin flame graph types, shared by collectors and renderers.
 var Types = map[string]Type{
 	"oncpu": {
 		Name: "oncpu", Title: "On-CPU Flame Graph", Unit: UnitSamples, Palette: "hot",
-		Description: "按固定频率采样正在 CPU 上运行的线程栈，回答「CPU 时间花在哪」",
+		Description: "samples the stacks of threads running on CPU at a fixed frequency: where does the CPU time go",
 	},
 	"offcpu": {
 		Name: "offcpu", Title: "Off-CPU Time Flame Graph", Unit: UnitNanoseconds, Palette: "io",
-		Description: "记录线程被换下 CPU 时的栈及阻塞时长，回答「线程在等什么」",
+		Description: "records the stack and blocked time whenever a thread leaves the CPU: what are threads waiting for",
 	},
 	"wakeup": {
 		Name: "wakeup", Title: "Wakeup Time Flame Graph", Unit: UnitNanoseconds, Palette: "wakeup",
-		Description: "记录唤醒者的栈，以被唤醒线程的阻塞时长加权，回答「谁、从哪条路径唤醒了它」",
+		Description: "records the waker's stack, weighted by how long the woken thread was blocked: who woke it up, from which code path",
 	},
 	"offwake": {
 		Name: "offwake", Title: "Off-Wake Time Flame Graph", Unit: UnitNanoseconds, Palette: "offwake",
-		Description: "把阻塞栈与唤醒者栈拼接在一起，同时看到「在等什么」和「被谁解除等待」",
+		Description: "joins the blocked stack to the waker's stack: what a thread waited for, and who ended the wait",
 	},
 	"pagefault": {
 		Name: "pagefault", Title: "Page Fault Flame Graph", Unit: UnitFaults, Palette: "mem",
-		Description: "记录触发缺页异常的栈，回答「哪条代码路径在触碰新内存 / 导致内存增长」",
+		Description: "records the stacks that trigger page faults: which code paths touch new memory / make memory grow",
 	},
 }
 
-// TypeNames 返回按名称排序的类型列表。
+// TypeNames returns the type names in sorted order.
 func TypeNames() []string {
 	names := make([]string, 0, len(Types))
 	for n := range Types {

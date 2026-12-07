@@ -1,21 +1,22 @@
-// Package recipe 是配方库（DESIGN §9.4）：常见排查场景的现成 ProbeSpec，按名字或关键词使用。
+// Package recipe is the recipe library (DESIGN §9.4): ready-made ProbeSpecs (or builtin graphs) for
+// common troubleshooting scenarios, used by name or keyword.
 //
-// 配方是一个 YAML 文件（recipes/*.yaml，编进二进制）：
+// A recipe is a YAML file (recipes/*.yaml, built into the binary):
 //
 //	apiVersion: ufg/v1
 //	kind: Recipe
 //	name: fsync-latency
-//	summary: 哪条代码路径的 fsync 慢
-//	keywords: [fsync, 刷盘, ...]
+//	summary: which code paths have slow fsyncs
+//	keywords: [fsync, flush, 刷盘, ...]
 //	requires: {kernel: "5.5"}
 //	params:
-//	  min: {type: duration, default: 1ms, help: 只统计不短于它的调用}
-//	spec: |                # ProbeSpec 模板（文本），{{ .min }} 等在解析前代入
+//	  min: {type: duration, default: 1ms, help: count only calls at least this long}
+//	spec: |                # ProbeSpec template (text); {{ .min }} etc. are filled in before parsing
 //	  probes: [...]
 //	  filter: {min: {{ .min }}}
 //
-// 或者 builtin: offcpu，指向内置火焰图（没有 spec 与参数）。
-// pid / tid / comm、栈类型等由 record 的通用参数给出，不作为配方参数。
+// or builtin: offcpu, naming a builtin flame graph (no spec, no params).
+// pid / tid / comm, the stack kind and so on come from record's common flags, not recipe params.
 package recipe
 
 import (
@@ -39,29 +40,30 @@ import (
 //go:embed recipes/*.yaml
 var files embed.FS
 
-// Recipe 是一个配方。
+// Recipe is a recipe.
 type Recipe struct {
 	APIVersion  string           `yaml:"apiVersion"`
 	Kind        string           `yaml:"kind"`
 	Name        string           `yaml:"name"`
 	Summary     string           `yaml:"summary"`
-	Description string           `yaml:"description,omitempty"` // 读图方法、局限
+	Description string           `yaml:"description,omitempty"` // how to read the graph, limitations
 	Keywords    []string         `yaml:"keywords"`
 	Requires    Requires         `yaml:"requires,omitempty"`
 	Params      map[string]Param `yaml:"params,omitempty"`
-	Builtin     string           `yaml:"builtin,omitempty"` // 内置火焰图类型
-	Spec        string           `yaml:"spec,omitempty"`    // ProbeSpec 模板（不含 apiVersion、name）
+	Builtin     string           `yaml:"builtin,omitempty"` // a builtin flame graph type
+	Spec        string           `yaml:"spec,omitempty"`    // ProbeSpec template (without apiVersion, name)
 
 	tmpl *template.Template
 }
 
-// Requires 是配方对运行环境的要求。tracepoint、内核函数是否存在由 spec 检查（spec.Env.Check）负责。
+// Requires is what a recipe needs from the system. Whether tracepoints and kernel functions exist is
+// left to the spec check (spec.Env.Check).
 type Requires struct {
-	Kernel string `yaml:"kernel,omitempty"` // 最低内核版本，如 "5.5"
-	Note   string `yaml:"note,omitempty"`   // 其他条件的说明（如硬件计数器、systemtap-sdt）
+	Kernel string `yaml:"kernel,omitempty"` // minimum kernel version, e.g. "5.5"
+	Note   string `yaml:"note,omitempty"`   // other requirements (hardware counters, systemtap-sdt, ...)
 }
 
-// Param 是配方参数。
+// Param is a recipe parameter.
 type Param struct {
 	Type    string `yaml:"type"` // int | duration | string
 	Default string `yaml:"default"`
@@ -76,8 +78,9 @@ const (
 
 var paramName = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
 
-// 字符串参数只允许这些字符：它们被代入 YAML 文本，不能借此改动 spec 的结构
-// （引号、换行、#、{}、[]、逗号等都不允许）。足够写库名、路径、线程名。
+// String params allow only these characters: they are pasted into YAML text and must not change the
+// structure of the spec (no quotes, newlines, #, {}, [], commas, ...). Enough for library names,
+// paths and thread names.
 var safeString = regexp.MustCompile(`^[A-Za-z0-9_./+@:-]*$`)
 
 var all = mustLoad()
@@ -116,7 +119,7 @@ func load(fsys fs.FS) ([]*Recipe, error) {
 	return out, nil
 }
 
-// Parse 解析并检查一个配方（不代入参数）。
+// Parse parses and checks a recipe (without filling in params).
 func Parse(data []byte) (*Recipe, error) {
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
@@ -159,7 +162,7 @@ func Parse(data []byte) (*Recipe, error) {
 		if err != nil {
 			return nil, fmt.Errorf("%s: spec template: %w", r.Name, err)
 		}
-		// 用默认参数代入一次，确保模板和 spec 本身都合法。
+		// Fill in the defaults once, to make sure the template and the spec are both valid.
 		if _, err := r.Instantiate(nil); err != nil {
 			return nil, err
 		}
@@ -167,7 +170,7 @@ func Parse(data []byte) (*Recipe, error) {
 	return &r, nil
 }
 
-// parse 按类型检查参数值，返回代入模板的文本。
+// parse checks a param value by type and returns the text to fill into the template.
 func (p Param) parse(v string) (string, error) {
 	switch p.Type {
 	case TypeInt:
@@ -191,10 +194,10 @@ func (p Param) parse(v string) (string, error) {
 	return v, nil
 }
 
-// All 返回全部配方，按名字排序。
+// All returns all recipes, sorted by name.
 func All() []*Recipe { return all }
 
-// Get 按名字查找配方；找不到时的错误附带相近的名字。
+// Get finds a recipe by name; the error for an unknown name suggests similar names.
 func Get(name string) (*Recipe, error) {
 	for _, r := range all {
 		if r.Name == name {
@@ -214,7 +217,7 @@ func Get(name string) (*Recipe, error) {
 	return nil, fmt.Errorf("no recipe %q%s (see 'ufg recipes')", name, hint)
 }
 
-// ParseSet 解析 --set 的 k=v[,k=v...]，可以重复给出。
+// ParseSet parses --set k=v[,k=v...], which may be repeated.
 func ParseSet(sets []string) (map[string]string, error) {
 	out := map[string]string{}
 	for _, s := range sets {
@@ -232,7 +235,8 @@ func ParseSet(sets []string) (map[string]string, error) {
 	return out, nil
 }
 
-// Values 返回代入的参数值：默认值，被 set 覆盖。未知参数、类型不对时报错。
+// Values returns the param values to fill in: the defaults, overridden by set. Unknown params and wrong
+// types are errors.
 func (r *Recipe) Values(set map[string]string) (map[string]string, error) {
 	vals := map[string]string{}
 	for name, p := range r.Params {
@@ -262,7 +266,7 @@ func (r *Recipe) paramList() string {
 	return " (params: " + strings.Join(r.ParamNames(), ", ") + ")"
 }
 
-// ParamNames 返回参数名，排序。
+// ParamNames returns the param names, sorted.
 func (r *Recipe) ParamNames() []string {
 	var out []string
 	for n := range r.Params {
@@ -272,7 +276,7 @@ func (r *Recipe) ParamNames() []string {
 	return out
 }
 
-// SpecYAML 返回代入参数后的 spec 文本（完整的 ProbeSpec，可以另存后用 -f 运行）。
+// SpecYAML returns the spec text with params filled in (a complete ProbeSpec, to save and run with -f).
 func (r *Recipe) SpecYAML(set map[string]string) (string, error) {
 	if r.Builtin != "" {
 		return "", fmt.Errorf("recipe %s is the builtin graph %s; it has no spec", r.Name, r.Builtin)
@@ -292,7 +296,7 @@ func (r *Recipe) SpecYAML(set map[string]string) (string, error) {
 	return b.String(), nil
 }
 
-// Instantiate 代入参数并解析、校验得到 ProbeSpec。
+// Instantiate fills in the params, then parses and validates the ProbeSpec.
 func (r *Recipe) Instantiate(set map[string]string) (*spec.ProbeSpec, error) {
 	text, err := r.SpecYAML(set)
 	if err != nil {
@@ -305,7 +309,7 @@ func (r *Recipe) Instantiate(set map[string]string) (*spec.ProbeSpec, error) {
 	return s, nil
 }
 
-// CheckKernel 检查内核版本是否满足 requires.kernel；release 是 uname -r 的输出。
+// CheckKernel checks the kernel version against requires.kernel; release is the output of uname -r.
 func (r *Recipe) CheckKernel(release string) error {
 	if r.Requires.Kernel == "" {
 		return nil
@@ -313,7 +317,7 @@ func (r *Recipe) CheckKernel(release string) error {
 	want, _ := parseVersion(r.Requires.Kernel)
 	have, err := parseVersion(release)
 	if err != nil {
-		return nil // 认不出的版本号不拦截，交给挂载时报错
+		return nil // do not block on a version we cannot read; attaching will report problems
 	}
 	for i := range want {
 		if have[i] != want[i] {
@@ -326,7 +330,7 @@ func (r *Recipe) CheckKernel(release string) error {
 	return nil
 }
 
-// parseVersion 解析 "5.15"、"6.8.0-149-generic" 这样的版本号的前三段。
+// parseVersion parses the first three parts of versions such as "5.15" and "6.8.0-149-generic".
 func parseVersion(s string) ([3]int, error) {
 	var v [3]int
 	parts := strings.SplitN(s, ".", 3)

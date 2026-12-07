@@ -9,25 +9,25 @@ import (
 	"strings"
 )
 
-// folded 格式（Brendan Gregg 的 stackcollapse 输出）：
+// The folded format (the output of Brendan Gregg's stackcollapse scripts):
 //
 //	frame1;frame2;...;frameN <value>
 //
-// 为了在 folded 里保留帧类型，沿用 flamegraph.pl 的注解后缀：
+// To keep frame kinds in folded files, ufg uses flamegraph.pl's annotation suffixes:
 //
-//	_[k] 内核帧   _[j] JIT 帧   _[w] 唤醒者一侧的帧（本项目扩展）
+//	_[k] kernel frame   _[j] JIT frame   _[w] waker-side frame (an ufg extension)
 //
-// 这样输出既能被 flamegraph.pl / speedscope / inferno 直接读取，
-// 又能被本项目无损地读回。
+// so the output can be read by flamegraph.pl / speedscope / inferno directly, and read back by ufg
+// without loss.
 const (
 	suffixKernel = "_[k]"
 	suffixJIT    = "_[j]"
 	suffixWaker  = "_[w]"
-	// Separator 是 off-wake 图中阻塞栈与唤醒栈之间的分隔帧。
+	// Separator is the frame between the blocked stack and the waker stack in off-wake graphs.
 	Separator = "--"
 )
 
-// WriteFolded 以 folded 格式写出样本，相同的栈会先合并，输出按栈字典序排序。
+// WriteFolded writes samples in the folded format, merging identical stacks; lines are sorted by stack.
 func WriteFolded(w io.Writer, p *Profile) error {
 	agg := make(map[string]uint64)
 	for _, s := range p.Samples {
@@ -53,7 +53,7 @@ func encodeStack(stack []Frame) string {
 		if i > 0 {
 			b.WriteByte(';')
 		}
-		// ';' 是分隔符，帧名中出现时替换掉（C++ 模板等可能含有）。
+		// ';' is the separator, so it is replaced inside frame names (C++ templates may contain it).
 		b.WriteString(strings.ReplaceAll(f.Name, ";", ":"))
 		switch f.Kind {
 		case KindKernel:
@@ -68,7 +68,7 @@ func encodeStack(stack []Frame) string {
 	return b.String()
 }
 
-// ReadFolded 读取 folded 格式。typ 用于标注 Profile.Type 和单位，可为空。
+// ReadFolded reads the folded format. typ sets Profile.Type and the unit; it may be empty.
 func ReadFolded(r io.Reader, typ string) (*Profile, error) {
 	p := &Profile{Type: typ, Unit: UnitSamples, Meta: map[string]string{}}
 	if t, ok := Types[typ]; ok {
@@ -87,7 +87,7 @@ func ReadFolded(r io.Reader, typ string) (*Profile, error) {
 		if sp < 0 {
 			return nil, fmt.Errorf("folded line %d: missing value", line)
 		}
-		// 兼容带小数的 value（部分工具输出毫秒浮点数）。
+		// Accept fractional values (some tools write milliseconds as floats).
 		valStr := text[sp+1:]
 		v, err := strconv.ParseUint(valStr, 10, 64)
 		if err != nil {
@@ -119,7 +119,8 @@ func decodeStack(s string) []Frame {
 		}
 		frames = append(frames, f)
 	}
-	// off-wake 约定：分隔符之后的帧属于唤醒者，即使输入没有 _[w] 注解（如 BCC offwaketime 的输出）。
+	// off-wake convention: frames after the separator belong to the waker, even without _[w]
+	// annotations (as in the output of BCC offwaketime).
 	for i, f := range frames {
 		if f.Kind == KindSeparator {
 			for j := i + 1; j < len(frames); j++ {
@@ -131,5 +132,5 @@ func decodeStack(s string) []Frame {
 	return frames
 }
 
-// FoldedName 返回帧在 folded 中的写法（内核帧带 _[k] 等后缀）。
+// FoldedName returns how the frame is written in folded files (kernel frames get _[k] and so on).
 func (f Frame) FoldedName() string { return encodeStack([]Frame{f}) }

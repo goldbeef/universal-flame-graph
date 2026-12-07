@@ -9,21 +9,23 @@ import (
 	"sort"
 )
 
-// USDTProbe 是 ELF 文件中的一个 USDT 探针位置（systemtap 的 .note.stapsdt 格式）。
-// 同一个 provider:name 可以出现在多个位置（宏被展开或内联到多处），每处一条。
+// USDTProbe is one USDT probe location in an ELF file (systemtap's .note.stapsdt format).
+// One provider:name may appear at several locations (the macro expanded or inlined in several
+// places), one entry each.
 type USDTProbe struct {
 	Provider string
 	Name     string
-	Addr     uint64 // 探针所在指令的虚拟地址（已按 .stapsdt.base 校正）
-	Offset   uint64 // Addr 在文件中的偏移，uprobe 挂在这里
-	// Semaphore 是信号量的虚拟地址，0 表示没有。有信号量的探针，程序只在它非零时才执行
-	// 探针处的代码；挂载时由内核把它加一（uprobe 的 ref_ctr_offset）。
+	Addr     uint64 // virtual address of the probe instruction (adjusted by .stapsdt.base)
+	Offset   uint64 // file offset of Addr, where the uprobe attaches
+	// Semaphore is the virtual address of the semaphore, 0 if none. With a semaphore, the program runs
+	// the probe site code only while it is non-zero; the kernel increments it while attached (the
+	// uprobe's ref_ctr_offset).
 	Semaphore       uint64
-	SemaphoreOffset uint64 // 信号量在文件中的偏移
-	Args            string // 参数描述，例如 "-4@%edi 8@-16(%rbp)"；arg 模式尚未支持
+	SemaphoreOffset uint64 // file offset of the semaphore
+	Args            string // argument descriptions, e.g. "-4@%edi 8@-16(%rbp)"; arg mode is not supported yet
 }
 
-// ID 返回 provider:name。
+// ID returns provider:name.
 func (p USDTProbe) ID() string { return p.Provider + ":" + p.Name }
 
 const (
@@ -31,7 +33,7 @@ const (
 	stapsdtNoteOwner = "stapsdt"
 )
 
-// USDTProbes 读取 ELF 文件中的全部 USDT 探针，按 provider、name、地址排序。没有探针时返回空。
+// USDTProbes reads all USDT probes of an ELF file, sorted by provider, name and address. Empty if none.
 func USDTProbes(path string) ([]USDTProbe, error) {
 	f, err := elf.Open(path)
 	if err != nil {
@@ -46,7 +48,8 @@ func USDTProbes(path string) ([]USDTProbe, error) {
 	if err != nil {
 		return nil, err
 	}
-	// 被 prelink 等工具移动过时，探针地址要按 .stapsdt.base 的实际位置校正（与 libbpf 一致）。
+	// If prelink or the like moved the file, adjust probe addresses by where .stapsdt.base really is
+	// (as libbpf does).
 	var baseAddr uint64
 	haveBase := false
 	if b := f.Section(".stapsdt.base"); b != nil {
@@ -104,11 +107,11 @@ func USDTProbes(path string) ([]USDTProbe, error) {
 
 type stapsdtNote struct {
 	USDTProbe
-	base uint64 // 链接时 .stapsdt.base 的地址
+	base uint64 // address of .stapsdt.base at link time
 }
 
-// parseStapsdtDesc 解析 note 的描述部分：pc、base、semaphore 三个地址，随后是
-// provider、name、args 三个以 NUL 结尾的字符串。
+// parseStapsdtDesc parses the descriptor of a note: three addresses (pc, base, semaphore), then
+// three NUL-terminated strings (provider, name, args).
 func parseStapsdtDesc(desc []byte, word int, bo binary.ByteOrder) (stapsdtNote, error) {
 	if len(desc) < 3*word {
 		return stapsdtNote{}, errors.New("short descriptor")
@@ -131,7 +134,7 @@ func parseStapsdtDesc(desc []byte, word int, bo binary.ByteOrder) (stapsdtNote, 
 
 func align4(n uint32) uint32 { return (n + 3) &^ 3 }
 
-// segmentOffset 把可执行段中的虚拟地址换算成文件偏移。
+// segmentOffset converts a virtual address in an executable segment to a file offset.
 func segmentOffset(f *elf.File, addr uint64) (uint64, error) {
 	for _, p := range f.Progs {
 		if p.Type == elf.PT_LOAD && p.Flags&elf.PF_X != 0 && p.Vaddr <= addr && addr < p.Vaddr+p.Filesz {
@@ -141,7 +144,8 @@ func segmentOffset(f *elf.File, addr uint64) (uint64, error) {
 	return 0, fmt.Errorf("address %#x is not in an executable segment", addr)
 }
 
-// sectionOffset 把虚拟地址换算成所在节的文件偏移（信号量位于 .probes 节，与 libbpf 一致）。
+// sectionOffset converts a virtual address to a file offset by its section (semaphores live in
+// .probes, as in libbpf).
 func sectionOffset(f *elf.File, addr uint64) (uint64, error) {
 	for _, s := range f.Sections {
 		if s.Type != elf.SHT_NOBITS && s.Addr != 0 && s.Addr <= addr && addr < s.Addr+s.Size {
@@ -151,7 +155,7 @@ func sectionOffset(f *elf.File, addr uint64) (uint64, error) {
 	return 0, fmt.Errorf("address %#x is not in a section with file contents", addr)
 }
 
-// FindUSDT 返回 path 中 provider:name 的全部位置；找不到时的错误附带相近的探针名。
+// FindUSDT returns all locations of provider:name in path; the error for no match suggests similar names.
 func FindUSDT(path, provider, name string) ([]USDTProbe, error) {
 	all, err := USDTProbes(path)
 	if err != nil {
@@ -175,7 +179,7 @@ func FindUSDT(path, provider, name string) ([]USDTProbe, error) {
 		}
 		sort.Strings(names)
 		hint := suggest(names, provider+":"+name, name)
-		if hint == "" { // 名字对不上时，列出同一 provider 的探针
+		if hint == "" { // no similar name: list the probes of the same provider
 			hint = suggest(names, provider+":"+name, provider+":")
 		}
 		return nil, fmt.Errorf("no USDT probe %s:%s in %s%s", provider, name, path, hint)

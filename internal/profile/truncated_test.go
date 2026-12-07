@@ -10,13 +10,13 @@ func TestTruncatedUserStacks(t *testing.T) {
 	u := func(n string) Frame { return Frame{Name: n, Kind: KindUser} }
 	k := func(n string) Frame { return Frame{Name: n, Kind: KindKernel} }
 	p := &Profile{Samples: []Sample{
-		{Stack: []Frame{proc, u("_start"), u("main"), u("work")}, Value: 10},                  // 完整
-		{Stack: []Frame{proc, u("thread_start"), u("worker"), k("schedule")}, Value: 5},       // 完整（线程）
-		{Stack: []Frame{proc, u("middle"), u("leaf")}, Value: 30},                             // 截断
-		{Stack: []Frame{proc, u("leaf"), k("do_sys_open")}, Value: 7},                         // 截断
-		{Stack: []Frame{proc, {Name: "[app]", Kind: KindUnknown}, u("f")}, Value: 100},        // 根无法符号化：不判断
-		{Stack: []Frame{{Name: "kworker", Kind: KindProcess}, k("worker_thread")}, Value: 50}, // 没有用户栈
-		// arm64 沿 x29 跳过了 main：最外层是 _start，但 __libc_start_main 之后直接是叶子的调用者
+		{Stack: []Frame{proc, u("_start"), u("main"), u("work")}, Value: 10},                  // complete
+		{Stack: []Frame{proc, u("thread_start"), u("worker"), k("schedule")}, Value: 5},       // complete (thread)
+		{Stack: []Frame{proc, u("middle"), u("leaf")}, Value: 30},                             // truncated
+		{Stack: []Frame{proc, u("leaf"), k("do_sys_open")}, Value: 7},                         // truncated
+		{Stack: []Frame{proc, {Name: "[app]", Kind: KindUnknown}, u("f")}, Value: 100},        // unsymbolized root: no verdict
+		{Stack: []Frame{{Name: "kworker", Kind: KindProcess}, k("worker_thread")}, Value: 50}, // no user stack
+		// arm64 skipped main along x29: the outermost is _start, but the leaf's caller follows __libc_start_main directly
 		{Stack: []Frame{proc, u("_start"), u("__libc_start_main"), u("path_a_middle"), u("path_a_leaf")}, Value: 20},
 		{Stack: []Frame{proc, u("_start"), u("__libc_start_main"), u("__libc_start_call_main"), u("main")}, Value: 3},
 		{Stack: []Frame{proc, u("_start"), u("__libc_start_main"), {Name: "[libc.so.6]", Kind: KindUnknown}, u("main")}, Value: 4},
@@ -40,7 +40,7 @@ other;helper 1
 	if n := InferProcessFrames(p); n != 4 {
 		t.Errorf("changed %d samples, want 4", n)
 	}
-	// 每条栈根部被标成进程 / 线程帧的帧数；other 从未出现在完整的栈前面，不确定，不改
+	// frames marked process / thread at the root of each stack; other never precedes a complete stack, so it is uncertain and left alone
 	want := map[string]int{
 		"app;_start;main;work":                1,
 		"app;worker-1;start_thread;loop;work": 2,
@@ -57,8 +57,8 @@ other;helper 1
 			t.Errorf("%s: %d process frames, want %d", key, n, w)
 		}
 	}
-	// 完整的栈不再被当成不完整：只剩 app;worker-1;loop 与 app;deep_fn（other;helper 没有进程帧，
-	// 根部 other 被当成函数，也算不完整）
+	// complete stacks are no longer taken as incomplete: only app;worker-1;loop and app;deep_fn remain
+	// (other;helper has no process frame; its root other counts as a function, so it is incomplete too)
 	if trunc, judged := TruncatedUserStacks(p); trunc != 4 || judged != 19 {
 		t.Errorf("truncated %d of %d, want 4 of 19", trunc, judged)
 	}

@@ -5,8 +5,8 @@ import (
 	"testing"
 )
 
-// TestPlan 是「描述 → 期望配方」的用例。want 为 "?" 表示应给出多个候选而不直接选，
-// "" 表示应完全没有命中。
+// TestPlan holds description → expected recipe cases. want "?" means several candidates and no pick;
+// "" means no match at all.
 func TestPlan(t *testing.T) {
 	for text, want := range map[string]string{
 		"谁在触发 TCP 重传":                     "tcp-retransmit",
@@ -35,19 +35,28 @@ func TestPlan(t *testing.T) {
 		"等锁的时候谁持有锁":                       "offwake",
 		"内存一直在涨":                          "?",
 		"hello world":                     "",
-		// 只有泛泛的词（卡顿、慢、延迟）时不选配方：交给大模型或让用户换个说法。
+		"slow fsync in the database":      "fsync-latency",
+		"who keeps allocating memory":     "malloc-bytes",
+		"direct reclaim stalls":           "direct-reclaim",
+		"too many context switches":       "context-switches",
+		"high cpu usage":                  "cpu",
+		"threads are blocked waiting":     "offcpu",
+		"who wakes this thread":           "wakeup",
+		"cache misses":                    "cache-misses",
+		"slow syscalls":                   "syscall-latency",
+		// only generic words (卡顿 stall, 慢 slow, 延迟 latency): no pick; leave it to the model or a rephrase
 		"数据库提交时偶尔卡顿": "",
 		"it is slow": "",
 		"接口延迟高":      "",
 		"今天天气不错":     "",
-		// 否定的小句不参与匹配（「CPU 不高」说的是 CPU 不是问题）
+		// negated clauses take no part ("CPU 不高", "CPU is not high", says the CPU is not the problem)
 		"服务偶尔很慢，CPU 不高，怀疑在等磁盘":                                "?",
 		"进程 CPU 不高但吞吐上不去":                                     "",
 		"不是 CPU 的问题，是磁盘慢":                                     "?",
 		"CPU 占用不高，但是锁竞争严重":                                    "futex-wait",
 		"cpu usage is not high, but there is lock contention": "futex-wait",
 		"cpu 不太高，缺页太多":                                        "page-faults",
-		// 不是否定：否定词后面不是评价词，或者是正反问句
+		// not negation: the negator is not followed by a judgement word, or it is an A-not-A question
 		"进程经常处于不可中断状态，磁盘 IO 延迟高": "block-io-latency",
 		"是不是锁竞争的问题":              "futex-wait",
 		"cpu 高不高":                "cpu",
@@ -86,7 +95,8 @@ func TestNegatedClause(t *testing.T) {
 	}
 }
 
-// 搜索没有分数线：单字、泛泛的词也能找到配方（分数线只决定 ufg plan 是否替用户选）。
+// Search has no threshold: single characters and generic words find recipes too (the threshold only
+// decides whether ufg plan picks for the user).
 func TestSearchNoThreshold(t *testing.T) {
 	for q, want := range map[string]string{"锁": "futex-wait", "慢": "", "缺页": "page-faults", "cpu 不高": ""} {
 		var names []string

@@ -9,7 +9,7 @@ import (
 var x86RegNames = []string{"RAX", "RDX", "RCX", "RBX", "RSI", "RDI", "RBP", "RSP",
 	"R8", "R9", "R10", "R11", "R12", "R13", "R14", "R15", "RIP"}
 
-// RegName 返回 DWARF 寄存器号的名字，与 llvm-dwarfdump 的写法一致（便于对照）。
+// RegName returns the name of a DWARF register number, spelled as llvm-dwarfdump does (for comparison).
 func RegName(a Arch, r uint64) string {
 	switch a {
 	case ArchX86_64:
@@ -36,7 +36,8 @@ func signed(n int64) string {
 	return fmt.Sprintf("%+d", n)
 }
 
-// String 按 llvm-dwarfdump --eh-frame 的格式写出一行的规则（不含 PC），表达式写成 <expr>。
+// String writes a row's rules (without the PC) in the format of llvm-dwarfdump --eh-frame, with
+// expressions as <expr>.
 func (r Row) Format(a Arch) string {
 	var b strings.Builder
 	b.WriteString("CFA=")

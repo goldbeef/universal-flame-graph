@@ -11,20 +11,21 @@ import (
 	"ufg/internal/recipe"
 )
 
-// 方案的三种形式（DESIGN §9.5）：内置火焰图、配方、自定义探针。
+// The three kinds of plan (DESIGN §9.5): a builtin flame graph, a recipe, custom probes.
 const (
 	KindBuiltin = "builtin" // ufg record TYPE [flags]
 	KindRecipe  = "recipe"  // ufg record --recipe NAME [--set K=V,...]
 	KindSpec    = "spec"    // ufg record -f plan.yaml
 )
 
-// builtinFlag 是模型可以为内置火焰图设置的 record 参数。-p、-t、-d、-o 等由用户的命令行决定，不在其中。
+// builtinFlag is a record flag the model may set for a builtin graph. -p, -t, -d, -o and the like come
+// from the user's command line and are not among them.
 type builtinFlag struct {
 	name  string
 	kind  string   // uint | duration | bool | enum | states
-	enum  []string // kind enum 的取值
+	enum  []string // values for kind enum
 	help  string
-	types []string // 适用的类型；空表示全部
+	types []string // the types it applies to; empty means all
 }
 
 var builtinFlags = []builtinFlag{
@@ -82,7 +83,8 @@ func (f builtinFlag) check(v string) error {
 	return nil
 }
 
-// builtinArgs 校验内置火焰图的类型与参数，返回 record 的参数（类型在前，参数按名字排序）。
+// builtinArgs checks a builtin graph type and its flags and returns record's arguments (the type
+// first, flags sorted by name).
 func builtinArgs(typ string, flags map[string]string) ([]string, error) {
 	if _, ok := profile.Types[typ]; !ok {
 		return nil, fmt.Errorf("unknown builtin flame graph %q (known: %s)", typ, strings.Join(profile.TypeNames(), ", "))
@@ -130,7 +132,7 @@ func builtinFlagNames(typ string) string {
 	return strings.Join(out, ", ")
 }
 
-// builtinReference 写给模型看：每种内置火焰图回答什么问题、能设哪些参数。
+// builtinReference is for the model: what each builtin graph answers and which flags it takes.
 func builtinReference() string {
 	var b strings.Builder
 	for _, name := range profile.TypeNames() {
@@ -146,7 +148,7 @@ func builtinReference() string {
 	return b.String()
 }
 
-// recipeArgs 返回运行配方的 record 参数。
+// recipeArgs returns record's arguments for running a recipe.
 func recipeArgs(name string, params map[string]string) []string {
 	args := []string{"--recipe", name}
 	if len(params) > 0 {
@@ -164,14 +166,14 @@ func recipeArgs(name string, params map[string]string) []string {
 	return args
 }
 
-// RecordArgs 返回执行方案的 ufg record 参数（不含用户命令行上的 -p、-d、-o 等）。
-// 自定义探针的方案要先保存成文件，由调用者给出路径。
+// RecordArgs returns the ufg record arguments that run the plan (without -p, -d, -o and the like from
+// the user's command line). Custom-probe plans must be saved to a file first; the caller gives its path.
 func (p *Plan) RecordArgs(specFile string) []string {
 	switch p.Kind {
 	case KindBuiltin:
 		return append([]string(nil), p.Args...)
 	case KindRecipe:
-		if p.Builtin != "" { // 指向内置火焰图的配方：直接用类型与参数
+		if p.Builtin != "" { // a recipe that is a builtin graph: use the type and flags
 			return append([]string(nil), p.Args...)
 		}
 		return recipeArgs(p.Recipe, p.Params)
@@ -179,7 +181,8 @@ func (p *Plan) RecordArgs(specFile string) []string {
 	return []string{"-f", specFile}
 }
 
-// RecipePlan 由配方构造方案（不经过模型），例如关键词匹配到的配方。builtin 配方没有参数。
+// RecipePlan makes a plan from a recipe without the model, e.g. a keyword-matched recipe. Builtin
+// recipes have no params.
 func RecipePlan(r *recipe.Recipe, params map[string]string, rationale string) (*Plan, error) {
 	if r.Builtin != "" {
 		if len(params) > 0 {
@@ -191,26 +194,26 @@ func RecipePlan(r *recipe.Recipe, params map[string]string, rationale string) (*
 		}
 		return &Plan{Kind: KindRecipe, Recipe: r.Name, Builtin: r.Builtin, Args: args, Rationale: rationale}, nil
 	}
-	sp, err := r.Instantiate(params) // 参数检查（未知参数、类型）在其中
+	sp, err := r.Instantiate(params) // checks the params (unknown names, types)
 	if err != nil {
 		return nil, err
 	}
-	y, err := r.SpecYAML(params) // 供手工编辑（编辑后成为自定义探针）
+	y, err := r.SpecYAML(params) // for editing by hand (which turns it into custom probes)
 	if err != nil {
 		return nil, err
 	}
 	return &Plan{Kind: KindRecipe, Recipe: r.Name, Params: params, Spec: sp, SpecYAML: y, Rationale: rationale}, nil
 }
 
-// IsSpec 报告方案是否是自定义探针（Kind 为空也算，兼容只填了 Spec 的方案）。
+// IsSpec reports whether the plan is custom probes (an empty Kind counts, for plans with only a Spec).
 func (p *Plan) IsSpec() bool { return p.Kind == "" || p.Kind == KindSpec }
 
-// BuiltinSampleArgs 返回某个内置火焰图全部可设参数的一组合法取值（类型在前），供测试核对
-// 这张参数表与 ufg record 的实际参数一致。
+// BuiltinSampleArgs returns valid values for every flag of a builtin graph (the type first), so tests
+// can check this table against ufg record's real flags.
 func BuiltinSampleArgs(typ string) []string {
 	args := []string{typ}
 	for _, f := range builtinFlags {
-		if !f.appliesTo(typ) || f.name == "user-only" { // user-only 与 kernel-only 互斥，只取其一
+		if !f.appliesTo(typ) || f.name == "user-only" { // user-only and kernel-only are exclusive; take one
 			continue
 		}
 		switch f.kind {

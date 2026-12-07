@@ -1,7 +1,8 @@
-// Package collector 用 eBPF 采集各类火焰图数据，产出 profile.Profile。
+// Package collector records flame graph data with eBPF and produces profile.Profile.
 //
-// 每种火焰图类型对应一个 Collector 实现（*_linux.go），在 init 中注册。
-// BPF 程序位于仓库根目录 bpf/，由 bpf2go 编译并嵌入本包（见 generate.go）。
+// Each flame graph type has a Collector implementation (*_linux.go), registered in init.
+// The BPF programs live in bpf/ at the repository root; bpf2go compiles them and embeds them in this
+// package (see generate.go).
 package collector
 
 import (
@@ -17,46 +18,46 @@ import (
 	"ufg/internal/symbolize"
 )
 
-// 阻塞状态过滤位，与 bpf/common.h 中的 STATE_* 一致。
+// Blocked-state filter bits, as STATE_* in bpf/common.h.
 const (
-	StateR   uint32 = 1 << iota // 被抢占（可运行）
-	StateS                      // 可中断睡眠
-	StateD                      // 不可中断睡眠
+	StateR   uint32 = 1 << iota // preempted (runnable)
+	StateS                      // interruptible sleep
+	StateD                      // uninterruptible sleep
 	StateAll = StateR | StateS | StateD
 )
 
-// Options 是所有采集器共用的参数；与某类型无关的字段会被忽略。
+// Options are shared by all collectors; fields that do not apply to a type are ignored.
 type Options struct {
-	PID          uint32 // 只采集该进程（tgid），0 表示全部
-	TID          uint32 // 只采集该线程，0 表示全部
+	PID          uint32 // only this process (tgid); 0 for all
+	TID          uint32 // only this thread; 0 for all
 	UserStacks   bool
 	KernelStacks bool
-	IncludeIdle  bool   // 是否包含 idle（tid 0）
-	StackStorage uint32 // 栈表容量（条目数，每条约 1KB 内核内存），聚合 map 容量为其 4 倍；越大冲突与丢失越少
+	IncludeIdle  bool   // include idle (tid 0)
+	StackStorage uint32 // stack table entries (~1KB of kernel memory each); the aggregation map gets 4x; more means fewer collisions and losses
 
-	Frequency uint64 // oncpu：采样频率（Hz）
+	Frequency uint64 // oncpu: sampling frequency (Hz)
 
 	Fault  string // pagefault：all | major | minor
-	Period uint64 // pagefault：每 N 次缺页记录一次
+	Period uint64 // pagefault: record one fault in N
 
-	StateMask uint32        // offcpu 等：StateR|StateS|StateD 的组合
-	MinBlock  time.Duration // offcpu 等：短于此的阻塞不计
-	MaxBlock  time.Duration // offcpu 等：长于此的阻塞不计，0 表示不限
+	StateMask uint32        // offcpu etc.: a combination of StateR|StateS|StateD
+	MinBlock  time.Duration // offcpu etc.: ignore shorter blocks
+	MaxBlock  time.Duration // offcpu etc.: ignore longer blocks; 0 for no limit
 
-	Comm string // 栈根部的名字：CommBoth | CommProcess | CommThread，见 commFrames
+	Comm string // names at the root of stacks: CommBoth | CommProcess | CommThread, see commFrames
 
-	// Unwind 是用户栈的回溯方式：UnwindFP（帧指针，默认）或 UnwindDWARF（按 .eh_frame，
-	// 需要 PID 或 TID，内核 5.17+），见 DESIGN §7.3。
+	// Unwind is how user stacks are walked: UnwindFP (frame pointers, the default) or UnwindDWARF
+	// (.eh_frame; needs PID or TID, kernel 5.17+), see DESIGN §7.3.
 	Unwind string
 }
 
-// 用户栈回溯方式
+// How user stacks are walked
 const (
 	UnwindFP    = "fp"
 	UnwindDWARF = "dwarf"
 )
 
-// DefaultOptions 返回默认参数。
+// DefaultOptions returns the default options.
 func DefaultOptions() Options {
 	return Options{
 		UserStacks:   true,
@@ -72,7 +73,7 @@ func DefaultOptions() Options {
 	}
 }
 
-// ParseStates 解析 "R,S,D" 形式的状态列表。
+// ParseStates parses a state list such as "R,S,D".
 func ParseStates(s string) (uint32, error) {
 	var mask uint32
 	for _, part := range strings.Split(s, ",") {
@@ -94,17 +95,18 @@ func ParseStates(s string) (uint32, error) {
 	return mask, nil
 }
 
-// Collector 采集一种火焰图。调用顺序：Start → (ActivePIDs)* → Stop → Collect → Close。
+// Collector records one kind of flame graph. Call order: Start → (ActivePIDs)* → Stop → Collect → Close.
 type Collector interface {
-	// Start 加载 BPF 程序并开始采集。
+	// Start loads the BPF programs and starts recording.
 	Start(opts Options) error
-	// ActivePIDs 返回目前已出现在采集数据中的进程，供符号化器在进程退出前预取。
+	// ActivePIDs returns the processes seen in the data so far, so the symbolizer can prefetch them
+	// before they exit.
 	ActivePIDs() ([]uint32, error)
-	// Stop 卸载探针，停止产生新数据；map 保留以供 Collect 读取。
+	// Stop detaches the probes so no new data arrives; the maps stay for Collect.
 	Stop() error
-	// Collect 读取聚合结果并符号化。
+	// Collect reads the aggregated results and symbolizes them.
 	Collect(sym symbolize.Symbolizer) (*profile.Profile, error)
-	// Close 释放所有资源。可重复调用。
+	// Close releases all resources. It may be called more than once.
 	Close() error
 }
 
@@ -112,7 +114,7 @@ var registry = map[string]func() Collector{}
 
 func register(name string, f func() Collector) { registry[name] = f }
 
-// New 创建指定类型的采集器。
+// New creates a collector for the given type.
 func New(name string) (Collector, error) {
 	if f, ok := registry[name]; ok {
 		return f(), nil
@@ -126,7 +128,7 @@ func New(name string) (Collector, error) {
 	return nil, fmt.Errorf("type %q is not implemented yet", name)
 }
 
-// Implemented 返回已实现的类型名（当前平台）。
+// Implemented returns the types implemented on this platform.
 func Implemented() []string {
 	names := make([]string, 0, len(registry))
 	for n := range registry {
@@ -136,15 +138,17 @@ func Implemented() []string {
 	return names
 }
 
-// Prefetcher 由能够提前缓存进程符号信息的符号化器实现。
+// Prefetcher is implemented by symbolizers that can cache a process's symbol information in advance.
 type Prefetcher interface {
 	Prefetch(tgid uint32)
 }
 
-// Record 驱动一次完整采集：启动、采集 d 时长（d 为 0 时直到 ctx 结束）、停止、读取。
-// d 从探针挂好之后才开始计时：加载 BPF 可能要几百毫秒到一秒多（小内存机器上更久），
-// 不能把它算进用户要求的时长里。ctx 结束（如 Ctrl-C）时提前停止。
-// 采集期间每隔 poll 把新出现的进程交给符号化器预取，减少短命进程无法符号化的情况。
+// Record drives a whole recording: start, record for d (until ctx ends if d is 0), stop, read.
+// d starts once the probes are attached: loading BPF can take from a few hundred milliseconds to over
+// a second (longer on small machines), which must not eat into the duration the user asked for. It
+// stops early when ctx ends (e.g. Ctrl-C).
+// Every poll, new processes go to the symbolizer to prefetch, so fewer short-lived processes end up
+// unsymbolized.
 func Record(ctx context.Context, c Collector, opts Options, sym symbolize.Symbolizer, poll, d time.Duration) (*profile.Profile, error) {
 	if err := c.Start(opts); err != nil {
 		c.Close()

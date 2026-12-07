@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-const usdtFixture = "testdata/usdt/fixture" // 由 testdata/usdt/gen.sh 生成
+const usdtFixture = "testdata/usdt/fixture" // made by testdata/usdt/gen.sh
 
 func TestUSDTProbes(t *testing.T) {
 	probes, err := USDTProbes(usdtFixture)
@@ -24,7 +24,7 @@ func TestUSDTProbes(t *testing.T) {
 	}
 	start1, start2, tick := probes[0], probes[1], probes[2]
 
-	// 独立核对地址：每个位置在文件里都是 sdt.h 插入的 nop，且落在调用它的函数里。
+	// Check the addresses independently: each location is a nop inserted by sdt.h, inside the function that uses it.
 	raw, err := os.ReadFile(usdtFixture)
 	if err != nil {
 		t.Fatal(err)
@@ -56,7 +56,7 @@ func TestUSDTProbes(t *testing.T) {
 		}
 	}
 
-	// 信号量：两处 fix:start 共用一个，位于 .probes 节，文件中初值为 0；fix:tick 没有。
+	// Semaphores: both fix:start locations share one, in .probes, initially 0 in the file; fix:tick has none.
 	if start1.Semaphore == 0 || start1.Semaphore != start2.Semaphore || start1.SemaphoreOffset != start2.SemaphoreOffset {
 		t.Errorf("fix:start semaphores %#x/%#x", start1.Semaphore, start2.Semaphore)
 	}
@@ -92,7 +92,7 @@ func TestFindUSDT(t *testing.T) {
 	if _, err := FindUSDT(usdtFixture, "fix", "tic"); err == nil || !strings.Contains(err.Error(), "did you mean: fix:tick") {
 		t.Errorf("typo: %v", err)
 	}
-	// 没有 .note.stapsdt 的文件。
+	// A file without .note.stapsdt.
 	if _, err := FindUSDT("testdata/debuginfo-less", "a", "b"); err == nil {
 		t.Error("missing file should fail")
 	}

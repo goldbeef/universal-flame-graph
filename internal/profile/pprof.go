@@ -7,18 +7,19 @@ import (
 	"time"
 )
 
-// WritePprof 以 pprof 的 profile.proto 格式（gzip 压缩）写出，可以用 go tool pprof、Pyroscope、
-// Grafana 等工具打开。protobuf 编码是手写的：只用到 profile.proto 的少数几个消息，
-// 不为此引入依赖。
+// WritePprof writes the profile in pprof's profile.proto format (gzipped), which go tool pprof,
+// Pyroscope, Grafana and others can open. The protobuf encoding is written by hand: only a few
+// messages of profile.proto are needed, not worth a dependency.
 //
-// 每个不同的帧（名字、类型、角色都相同）对应一个 Function 和一个 Location，名字与 folded 中的
-// 写法相同（内核帧带 _[k] 等后缀），栈根部的进程 / 线程名也作为帧保留，便于按进程拆分。
-// 样本类型：
+// Each distinct frame (same name, kind and role) gets one Function and one Location, named as in
+// folded files (kernel frames with _[k] and so on). The process / thread names at the root of the
+// stacks are kept as frames, so the profile can be split by process.
+// Sample types:
 //
-//	oncpu 等样本数：samples/count；已知采样频率时再加一列 cpu/nanoseconds（pprof 的惯例），
-//	               并写入 period_type 与 period
-//	耗时：         <类型>/nanoseconds（如 offcpu/nanoseconds）
-//	其他单位：     <类型>/<单位>（如 pagefault/faults、probe/bytes）
+//	sample counts (oncpu etc.): samples/count; with a known frequency, also cpu/nanoseconds
+//	                            (the pprof convention), plus period_type and period
+//	durations:                  <type>/nanoseconds (e.g. offcpu/nanoseconds)
+//	other units:                <type>/<unit> (e.g. pagefault/faults, probe/bytes)
 func WritePprof(w io.Writer, p *Profile) error {
 	e := newPprofEncoder()
 	var out pbuf
@@ -40,7 +41,7 @@ func WritePprof(w io.Writer, p *Profile) error {
 		out.message(1, e.valueType(typ, string(p.Unit)))
 	}
 
-	// 样本：相同的栈合并；location_id 从叶子到根
+	// samples: identical stacks merged; location_id runs from the leaf to the root
 	agg := map[string]*pprofSample{}
 	var order []string
 	for _, s := range p.Samples {
@@ -98,7 +99,7 @@ func WritePprof(w io.Writer, p *Profile) error {
 	} else if title := p.Meta["title"]; title != "" {
 		out.uint(13, e.str(title))
 	}
-	// string_table 放在最后：前面的字段都只引用下标
+	// string_table goes last: the fields before it only refer to indexes
 	for _, s := range e.strings {
 		out.bytes(6, []byte(s))
 	}
@@ -147,7 +148,7 @@ func (e *pprofEncoder) valueType(typ, unit string) pbuf {
 	return b
 }
 
-// location 返回帧对应的 Location id（从 1 开始），第一次见到时同时建立 Function。
+// location returns the Location id of a frame (from 1), creating its Function the first time.
 func (e *pprofEncoder) location(f Frame) uint64 {
 	if id, ok := e.locIdx[f]; ok {
 		return id
@@ -159,7 +160,7 @@ func (e *pprofEncoder) location(f Frame) uint64 {
 	return id
 }
 
-// pbuf 是一段 protobuf 编码的消息。
+// pbuf is a protobuf-encoded message.
 type pbuf struct{ b []byte }
 
 func (p *pbuf) varint(v uint64) {
@@ -172,7 +173,7 @@ func (p *pbuf) varint(v uint64) {
 
 func (p *pbuf) tag(field, wire int) { p.varint(uint64(field)<<3 | uint64(wire)) }
 
-// uint 写一个 varint 字段（int64 / uint64 都按这种方式编码；值为 0 时按 proto3 省略）。
+// uint writes a varint field (int64 / uint64 are both encoded this way; 0 is omitted, as in proto3).
 func (p *pbuf) uint(field int, v uint64) {
 	if v == 0 {
 		return

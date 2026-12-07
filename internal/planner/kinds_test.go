@@ -28,12 +28,12 @@ func TestBuiltinArgs(t *testing.T) {
 		typ   string
 		flags map[string]string
 	}{
-		{"offcpu", map[string]string{"F": "199"}},   // oncpu 的参数
-		{"oncpu", map[string]string{"p": "1"}},      // 进程由命令行给出
-		{"offcpu", map[string]string{"state": "X"}}, // 不是 R/S/D
+		{"offcpu", map[string]string{"F": "199"}},   // an oncpu flag
+		{"oncpu", map[string]string{"p": "1"}},      // the process comes from the command line
+		{"offcpu", map[string]string{"state": "X"}}, // not R/S/D
 		{"pagefault", map[string]string{"fault": "huge"}},
 		{"oncpu", map[string]string{"F": "0"}},
-		{"cpu", nil}, // 不是类型（是配方名）
+		{"cpu", nil}, // not a type (a recipe name)
 	} {
 		if _, err := builtinArgs(bad.typ, bad.flags); err == nil {
 			t.Errorf("%s %v should be rejected", bad.typ, bad.flags)
@@ -41,7 +41,7 @@ func TestBuiltinArgs(t *testing.T) {
 	}
 }
 
-// 模型交出内置火焰图与配方两种方案；错误的方案退回后改正。
+// The model submits a builtin graph and a recipe plan; invalid plans are returned and corrected.
 func TestSubmitKinds(t *testing.T) {
 	api := &fakeAPI{replies: []string{
 		toolCalls(submitJSON(t, map[string]any{"kind": "builtin", "builtin": "offcpu", "flags": map[string]string{"F": "199"}, "rationale": "x"})),
@@ -59,7 +59,7 @@ func TestSubmitKinds(t *testing.T) {
 		t.Errorf("the bad flag should be explained to the model: %q", m[len(m)-1].Content)
 	}
 	at := time.Date(2026, 12, 7, 1, 2, 3, 0, time.UTC)
-	if f := plan.FileContent("磁盘等待", at); !strings.HasPrefix(f, "#!/bin/sh\n") || !strings.Contains(f, "exec \"${UFG:-ufg}\" record offcpu --state D \"$@\"\n") || plan.FileName(at) != "plan-20261207-010203.sh" {
+	if f := plan.FileContent("waiting on disk", at); !strings.HasPrefix(f, "#!/bin/sh\n") || !strings.Contains(f, "exec \"${UFG:-ufg}\" record offcpu --state D \"$@\"\n") || plan.FileName(at) != "plan-20261207-010203.sh" {
 		t.Errorf("saved builtin plan %q as %s", f, plan.FileName(at))
 	}
 
@@ -80,7 +80,7 @@ func TestSubmitKinds(t *testing.T) {
 		t.Errorf("the bad param should be explained: %q", m[len(m)-1].Content)
 	}
 
-	// 指向内置火焰图的配方；不存在的配方
+	// a recipe that is a builtin graph; a recipe that does not exist
 	api = &fakeAPI{replies: []string{
 		toolCalls(submitJSON(t, map[string]any{"kind": "recipe", "recipe": "no-such", "rationale": "x"})),
 		toolCalls(submitJSON(t, map[string]any{"kind": "recipe", "recipe": "offcpu", "rationale": "x"})),
@@ -94,14 +94,15 @@ func TestSubmitKinds(t *testing.T) {
 	}
 }
 
-// 交互从关键词匹配到的配方开始：不调用模型；之后的修改意见告诉模型起点是哪个配方。
+// Interaction starting from a keyword-matched recipe: no model call; the next change request tells the
+// model which recipe it started from.
 func TestSeedRecipe(t *testing.T) {
 	api := &fakeAPI{replies: []string{
 		toolCalls(submitJSON(t, map[string]any{"kind": "builtin", "builtin": "offcpu", "flags": map[string]string{"state": "D"}, "rationale": "x"})),
 	}}
 	pl, _ := newPlanner(t, api)
 	pl.Ask = func(string, []string) (string, error) { return "", nil }
-	s := pl.Start(Request{Description: "磁盘慢", PID: 4242})
+	s := pl.Start(Request{Description: "the disk is slow", PID: 4242})
 	seed, err := s.CheckRecipe("block-io-latency", nil, "matched")
 	if err != nil || seed.Source != "recipe" || len(api.reqs) != 0 {
 		t.Fatalf("seed %+v err %v (requests %d)", seed, err, len(api.reqs))
@@ -109,14 +110,14 @@ func TestSeedRecipe(t *testing.T) {
 	if _, err := s.CheckRecipe("block-io-latency", map[string]string{"nope": "1"}, ""); err == nil {
 		t.Error("an unknown param should fail")
 	}
-	s.SeedRecipe(seed, "块设备请求延迟")
-	s.Revise("看线程在 D 状态等多久")
+	s.SeedRecipe(seed, "block request latency")
+	s.Revise("show how long threads wait in state D")
 	plan, err := s.Next(context.Background())
 	if err != nil || plan.Kind != KindBuiltin {
 		t.Fatalf("revised %+v %v", plan, err)
 	}
 	m := api.reqs[0].Messages
-	if fb := m[len(m)-1].Content; !strings.Contains(fb, "keyword matcher picked recipe block-io-latency") || !strings.Contains(fb, "D 状态") {
+	if fb := m[len(m)-1].Content; !strings.Contains(fb, "keyword matcher picked recipe block-io-latency") || !strings.Contains(fb, "state D") {
 		t.Errorf("first model request should carry the seed and the feedback: %q", fb)
 	}
 	if !strings.Contains(m[0].Content, "- offcpu: ") || !strings.Contains(m[0].Content, "state: blocked-thread states") {
@@ -124,7 +125,8 @@ func TestSeedRecipe(t *testing.T) {
 	}
 }
 
-// 进度：每一轮先报「等模型」，再报回复（耗时、token、调用的工具），工具执行完再报一次。
+// Progress: each round reports waiting, then the reply (time, tokens, tools called), then once more
+// when the tools are done.
 func TestProgress(t *testing.T) {
 	api := &fakeAPI{replies: []string{
 		toolCalls([2]string{"list_tracepoints", `{"pattern":"syscalls:*write*"}`}),

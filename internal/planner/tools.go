@@ -18,8 +18,9 @@ import (
 	"ufg/internal/spec"
 )
 
-// 模型可用的查询工具（DESIGN §9.5）：都只读本机的真实环境，让模型不凭记忆猜符号。
-// 每个列表工具都有条数上限，避免把几万个符号塞进上下文。
+// The lookup tools offered to the model (DESIGN §9.5): all read the real environment of this machine,
+// so the model does not guess symbols from memory. Every list tool has a limit, so tens of thousands
+// of symbols never reach the context.
 
 const (
 	defaultLimit = 50
@@ -28,11 +29,11 @@ const (
 	askUserTool  = "ask_user"
 )
 
-// Tools 执行查询工具。
+// Tools runs the lookup tools.
 type Tools struct {
 	Env spec.Env
-	PID uint32 // 目标进程（--pid），用于按库名解析 uprobe 目标、列出进程的库；0 表示未指定
-	// KernelBTF 读取内核 BTF；测试中可替换。nil 时用 btf.LoadKernelSpec。
+	PID uint32 // the target process (--pid), to resolve uprobe targets by library name and list its libraries; 0 if none
+	// KernelBTF loads the kernel BTF; tests can replace it. btf.LoadKernelSpec when nil.
 	KernelBTF func() (*btf.Spec, error)
 }
 
@@ -51,7 +52,7 @@ var (
 	targetParam  = str("Executable or library: an absolute path, a library name such as 'libc' (resolved in the target process when --pid is given), or 'pid:N' (that process's main binary).")
 )
 
-// askUserDef 只在交互模式下提供。
+// askUserDef is only offered in interactive mode.
 var askUserDef = ToolDef{Type: "function", Function: FunctionDef{
 	Name:        askUserTool,
 	Description: "Ask the user one short clarifying question when the description is ambiguous in a way that changes the plan. Give 2-4 options when the likely answers are known; the user may also answer freely.",
@@ -61,7 +62,7 @@ var askUserDef = ToolDef{Type: "function", Function: FunctionDef{
 	}, "question"),
 }}
 
-// Defs 返回提供给模型的函数定义（含提交方案的 submit_plan）。
+// Defs returns the function definitions offered to the model (including submit_plan).
 func (t *Tools) Defs() []ToolDef {
 	fn := func(name, desc string, params map[string]any) ToolDef {
 		return ToolDef{Type: "function", Function: FunctionDef{Name: name, Description: desc, Parameters: params}}
@@ -98,7 +99,8 @@ func (t *Tools) Defs() []ToolDef {
 	}
 }
 
-// Run 执行一个查询工具，返回给模型的文本。错误也作为文本返回（第二个返回值为 true），由模型决定下一步。
+// Run runs a lookup tool and returns the text for the model. Errors come back as text too (the
+// second result is true), and the model decides what to do next.
 func (t *Tools) Run(name, argsJSON string) (string, bool) {
 	var a struct {
 		Pattern, Query, Name, Category, Function, Target string
@@ -203,7 +205,8 @@ func jsonText(v any) string {
 	return string(b)
 }
 
-// listResult 按模式过滤、截断，返回「总数、显示数、条目（带探针点前缀）」。
+// listResult filters by pattern and truncates, returning the total, the number shown and the entries
+// (with the probe point prefix).
 func listResult(names []string, pattern string, limit int, prefix string) string {
 	if limit <= 0 {
 		limit = defaultLimit
@@ -296,7 +299,8 @@ func (t *Tools) signature(function string) (string, error) {
 	return b.String(), nil
 }
 
-// typeName 把 BTF 类型写成 C 风格的名字（只到指针与命名类型，足够判断参数含义）。
+// typeName writes a BTF type as a C-style name (down to pointers and named types, enough to tell what
+// an argument means).
 func typeName(t btf.Type) string {
 	switch v := t.(type) {
 	case nil:

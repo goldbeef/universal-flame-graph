@@ -18,7 +18,7 @@ import (
 	"ufg/internal/spec"
 )
 
-// setFlag 收集可重复的 --set NAME=VALUE[,NAME=VALUE...]。
+// setFlag collects repeatable --set NAME=VALUE[,NAME=VALUE...].
 type setFlag []string
 
 func (s *setFlag) String() string     { return strings.Join(*s, ",") }
@@ -33,7 +33,7 @@ Run a recipe with: sudo ufg record --recipe NAME [--set NAME=VALUE,...] [-p PID]
 Builtin recipes (cpu, page-faults, offcpu, wakeup, offwake) take their graph's flags instead of --set.
 `
 
-// runRecipes 实现 ufg recipes [search WORDS... | show NAME [--set ...]]。
+// runRecipes implements ufg recipes [search WORDS... | show NAME [--set ...]].
 func runRecipes(args []string, w io.Writer) error {
 	if len(args) == 0 {
 		listRecipes(w, recipe.All(), nil)
@@ -85,7 +85,7 @@ func runRecipes(args []string, w io.Writer) error {
 		if err != nil {
 			return err
 		}
-		if r.Builtin != "" && len(sets) > 0 { // 与 record 一致：内置图配方没有参数
+		if r.Builtin != "" && len(sets) > 0 { // as in record: builtin recipes take no params
 			return builtinRecipeSetError(r)
 		}
 		set, err := recipe.ParseSet(sets)
@@ -99,7 +99,8 @@ func runRecipes(args []string, w io.Writer) error {
 
 func listRecipes(w io.Writer, rs []*recipe.Recipe, matched map[string][]string) {
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	// 摘要放最后一列：tabwriter 按字符数对齐，中文占两列宽，放在中间会把后面的列挤歪。
+	// The summary goes last: tabwriter aligns by characters, and CJK characters are two columns wide,
+	// so a summary in the middle would push the later columns out of line.
 	fmt.Fprintln(tw, "NAME\tPARAMS\tSUMMARY")
 	for _, r := range rs {
 		params := strings.Join(r.ParamNames(), ",")
@@ -160,10 +161,11 @@ func indent(s, prefix string) string {
 	return strings.Join(lines, "\n") + "\n"
 }
 
-// runPlan 实现 ufg plan [flags] DESCRIPTION [record flags...]：把一句描述变成采集方案。
-// 先按关键词匹配配方（不需要大模型）；没有明确命中、并且给了 --llm 时，交给大模型规划
-// （internal/planner，OpenAI 兼容的接口；OPENAI_BASE_URL 可指向本地或自建的模型服务），方案保存成
-// plan-<时间>.yaml 后再按确认执行。
+// runPlan implements ufg plan [flags] DESCRIPTION [record flags...]: it turns a description into a
+// recording plan. It matches recipes by keyword first (no model needed); when nothing clearly
+// matches and --llm is given, a model plans it (internal/planner, an OpenAI-compatible API;
+// OPENAI_BASE_URL may point at a local or self-hosted server). The plan is saved, then recorded
+// once confirmed.
 func runPlan(args []string) error {
 	fs := flag.NewFlagSet("plan", flag.ContinueOnError)
 	run := fs.Bool("run", false, "record right away with the plan (asks for confirmation unless --yes)")
@@ -178,23 +180,23 @@ func runPlan(args []string) error {
 	fs.Usage = func() {
 		fmt.Fprintln(fs.Output(), `Usage: ufg plan [flags] "DESCRIPTION" [record flags...]`)
 		fmt.Fprintln(fs.Output(), `  No DESCRIPTION (or "" or -): read it from the terminal (one line) or from stdin (all of it)`)
-		fmt.Fprintln(fs.Output(), `  e.g. ufg plan "谁在触发 TCP 重传"`)
+		fmt.Fprintln(fs.Output(), `  e.g. ufg plan "who is triggering TCP retransmits"`)
 		fmt.Fprintln(fs.Output(), `       ufg plan --llm cloud -i                          # type the description at the prompt`)
 		fmt.Fprintln(fs.Output(), `       cat issue.txt | ufg plan --llm cloud --pid 1234 -   # an issue or alert text as the description`)
-		fmt.Fprintln(fs.Output(), `       ufg plan --llm cloud --pid 1234 "写日志偶尔卡几百毫秒"`)
-		fmt.Fprintln(fs.Output(), `       OPENAI_BASE_URL=http://127.0.0.1:11434/v1 ufg plan --llm cloud "谁在频繁打开文件"   # 本地模型`)
+		fmt.Fprintln(fs.Output(), `       ufg plan --llm cloud --pid 1234 "writing logs sometimes stalls for hundreds of ms"`)
+		fmt.Fprintln(fs.Output(), `       OPENAI_BASE_URL=http://127.0.0.1:11434/v1 ufg plan --llm cloud "who keeps opening files"   # a local model`)
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	// 没写描述（或写成 "" / -）时从终端或标准输入读，见 readDescription
+	// No description (or "" / -): read it from the terminal or stdin, see readDescription
 	var text string
 	var rest []string
 	if fs.NArg() > 0 {
 		text, rest = strings.TrimSpace(fs.Arg(0)), fs.Args()[1:]
 	}
-	// plan 自己的参数要写在描述前面；描述之后的参数原样交给 record。
+	// plan's own flags go before the description; arguments after it go to record as they are.
 	for _, a := range rest {
 		name := strings.TrimLeft(strings.SplitN(a, "=", 2)[0], "-")
 		if strings.HasPrefix(a, "-") && fs.Lookup(name) != nil && name != "o" {
@@ -228,7 +230,7 @@ func runPlan(args []string) error {
 		cmd := append([]string{"--recipe", r.Name}, rest...)
 		fmt.Fprintf(os.Stderr, "Plan: %s — %s  [matched: %s]\n", r.Name, r.Summary, strings.Join(p.Chosen.Matched, ", "))
 		if *interactive {
-			// 交互：配方作为第一版方案，确认或提修改意见（这时才调用模型）
+			// interactive: the recipe is the first plan, to accept or change (only changes call the model)
 			return planWithLLM(text, rest, uint32(*pid), llmChoice{*model, *effort}, *out, *showPrompt, *run, *yes, true, r, p.Chosen.Matched)
 		}
 		if len(r.Params) > 0 {
@@ -253,17 +255,19 @@ func runPlan(args []string) error {
 	return planWithLLM(text, rest, uint32(*pid), llmChoice{*model, *effort}, *out, *showPrompt, *run, *yes, *interactive, nil, nil)
 }
 
-// errChatter 代替没能建立的模型客户端：交互模式从配方开始时，不改方案就用不到模型。
+// errChatter stands in for a model client that could not be set up: when -i starts from a recipe,
+// the model is only needed if the user asks for changes.
 type errChatter struct{ err error }
 
 func (e errChatter) Chat(context.Context, []planner.Message, []planner.ToolDef) (planner.Message, string, planner.Usage, error) {
 	return planner.Message{}, "", planner.Usage{}, fmt.Errorf("no model available for changes: %w", e.err)
 }
 
-// planWithLLM 让模型规划（或在交互模式下从关键词匹配到的配方 seed 开始），保存方案，按需采集。
-// llmChoice 是 --llm-model 与 --llm-effort。
+// llmChoice is --llm-model and --llm-effort.
 type llmChoice struct{ model, effort string }
 
+// planWithLLM has the model plan (or, with -i, starts from the recipe seed the keyword matcher
+// picked), saves the plan and records if asked to.
 func planWithLLM(text string, rest []string, pid uint32, llm llmChoice, out string, showPrompt, run, yes, interactive bool, seed *recipe.Recipe, matched []string) error {
 	if interactive && !isTerminal(os.Stdin) {
 		return errors.New("-i needs a terminal on stdin")
@@ -311,7 +315,7 @@ func planWithLLM(text string, rest []string, pid uint32, llm llmChoice, out stri
 		if plan == nil {
 			return errors.New("plan discarded")
 		}
-		yes = true // 在交互中已经确认过
+		yes = true // already confirmed interactively
 	} else if plan, err = pl.Plan(context.Background(), planner.NewRequest(text, pid)); err != nil {
 		return err
 	}
@@ -321,7 +325,7 @@ func planWithLLM(text string, rest []string, pid uint32, llm llmChoice, out stri
 	}
 	mode := os.FileMode(0o644)
 	if !plan.IsSpec() {
-		mode = 0o755 // shell 脚本
+		mode = 0o755 // a shell script
 	}
 	if err := os.WriteFile(out, []byte(plan.FileContent(text, now)), mode); err != nil {
 		return err
@@ -353,8 +357,8 @@ func planWithLLM(text string, rest []string, pid uint32, llm llmChoice, out stri
 
 func shellJoin(args []string) string { return planner.ShellJoin(args) }
 
-// loadRecipe 取出配方：spec 配方返回代入参数后的 ProbeSpec；builtin 配方返回内置图类型。
-// 先检查内核版本（requires.kernel）。
+// loadRecipe loads a recipe: a spec recipe yields the ProbeSpec with params filled in, a builtin
+// recipe yields the builtin graph type. The kernel version (requires.kernel) is checked first.
 func loadRecipe(name string, sets []string) (typ string, ps *spec.ProbeSpec, err error) {
 	r, err := recipe.Get(name)
 	if err != nil {
@@ -390,19 +394,21 @@ func quoteAll(ss []string) string {
 	return strings.Join(q, ", ")
 }
 
-// builtinRecipeSetError：内置图配方没有参数，--set 时指向内置图的参数。
+// builtinRecipeSetError: builtin recipes have no params; point --set at the builtin graph's flags.
 func builtinRecipeSetError(r *recipe.Recipe) error {
 	return fmt.Errorf("recipe %s is the builtin graph %s; it takes no --set, use the flags of 'ufg record %s' instead (see 'ufg recipes show %s')", r.Name, r.Builtin, r.Builtin, r.Name)
 }
 
-// maxDescription 限制从标准输入读入的描述（粘贴的工单、报警文本），避免把整份日志发给模型。
+// maxDescription limits a description read from stdin (a pasted issue or alert), so whole logs are
+// not sent to the model.
 const maxDescription = 8 << 10
 
-// readDescription 在描述为空或为 - 时读入描述：终端上提示并读一行；否则读入标准输入的全部内容。
+// readDescription reads the description when it is missing, empty or -: one line at a prompt on a
+// terminal, otherwise all of stdin.
 func readDescription(in io.Reader, terminal bool, prompt io.Writer) (string, error) {
 	var text string
 	if terminal {
-		fmt.Fprint(prompt, "Describe the problem (描述要排查的问题; ufg plan -h for help): ")
+		fmt.Fprint(prompt, "Describe the problem (ufg plan -h for help): ")
 		line, err := bufio.NewReader(in).ReadString('\n')
 		if err != nil && err != io.EOF {
 			return "", err
@@ -419,13 +425,14 @@ func readDescription(in io.Reader, terminal bool, prompt io.Writer) (string, err
 		text = string(data)
 	}
 	if text = strings.TrimSpace(text); text == "" {
-		return "", errors.New("empty description: say what is wrong, e.g. ufg plan \"写日志偶尔卡几百毫秒\"")
+		return "", errors.New("empty description: say what is wrong, e.g. ufg plan \"writing logs sometimes stalls for hundreds of ms\"")
 	}
 	return text, nil
 }
 
-// offerRecord 在没有 --run 时收尾：终端上（root）问是否现在就用这个方案采集；否则（脚本、管道、
-// 非 root）打印命令，方案照样保存。命令总是打印到标准输出，便于脚本取用。
+// offerRecord finishes when --run is not given: on a terminal (as root) it asks whether to record
+// with the plan now; otherwise (scripts, pipes, not root) it prints the command. The plan is saved
+// either way, and the command always goes to stdout for scripts.
 func offerRecord(cmd []string) error {
 	line := "ufg record " + shellJoin(cmd)
 	if !isTerminal(os.Stdin) {
@@ -447,7 +454,8 @@ func offerRecord(cmd []string) error {
 	return runRecord(cmd)
 }
 
-// recordScope 用一句话说明这条 record 命令会采什么：哪个进程、多久、写到哪里（没写的按 record 的默认值）。
+// recordScope says in one line what a record command will record: which process, how long, where
+// to (record's defaults when not given).
 func recordScope(cmd []string) string {
 	val := func(names ...string) string {
 		for i, a := range cmd {

@@ -13,7 +13,7 @@ import (
 	"ufg/internal/profile"
 )
 
-// 帧类型 / 角色在 SVG 中的写法（data-k / data-r），用户帧与主体角色省略。
+// How frame kinds / roles are written in SVGs (data-k / data-r); user frames and the primary role are omitted.
 var kindCodes = map[profile.FrameKind]string{
 	profile.KindKernel:    "k",
 	profile.KindJIT:       "j",
@@ -33,12 +33,13 @@ func kindAttrs(f profile.Frame) string {
 	return s
 }
 
-// ErrDiffSVG 表示输入是差分火焰图：宽度取自其中一份 profile，前后的差异只在颜色里，无法还原。
+// ErrDiffSVG means the input is a differential flame graph: widths come from one of the profiles and
+// the difference is only in the colors, so it cannot be reconstructed.
 var ErrDiffSVG = errors.New("this is a differential flame graph; its widths come from one profile and the change is only in the colors. Explain the two folded files instead")
 
-// SVGInfo 是从 SVG 中读出的、profile 之外的信息。
+// SVGInfo is what is read from an SVG besides the profile.
 type SVGInfo struct {
-	KindsKnown bool // 较新的 ufg 生成，帧带有 data-k / data-r；较早的 SVG 里内核、JIT 帧无法区分
+	KindsKnown bool // made by a newer ufg, frames carry data-k / data-r; in older SVGs kernel and JIT frames cannot be told apart
 }
 
 type svgBox struct {
@@ -53,12 +54,13 @@ var (
 	freqInSubtitle = regexp.MustCompile(`@ (\d+)Hz`)
 )
 
-// ReadSVG 从 ufg 生成的 SVG 火焰图还原 profile：每个帧都带有名字、起始偏移、值与深度
-// （data-n / data-s / data-v / data-d），据此重建调用树，每个节点的 self（值减去子节点之和）
-// 就是以它为叶子的样本。渲染时宽度不足 min-width 的帧被裁掉了，它们的权重因此算在父帧的 self 里。
+// ReadSVG reconstructs a profile from a flame graph SVG made by ufg: every frame carries its name,
+// start offset, value and depth (data-n / data-s / data-v / data-d), from which the call tree is
+// rebuilt; each node's self (value minus its children's) is the samples with it as the leaf. Frames
+// narrower than min-width were dropped at render time, so their weight counts toward the parent's self.
 //
-// 类型、单位、频率取自 <g id="frames"> 的属性；较早生成的 SVG 没有这些属性时，按标题匹配类型、
-// 从副标题读频率。
+// Type, unit and frequency come from the attributes of <g id="frames">; older SVGs without them get the
+// type from the title and the frequency from the subtitle.
 func ReadSVG(r io.Reader) (*profile.Profile, SVGInfo, error) {
 	var info SVGInfo
 	dec := xml.NewDecoder(r)
@@ -143,7 +145,7 @@ func ReadSVG(r io.Reader) (*profile.Profile, SVGInfo, error) {
 		return nil, info, ErrDiffSVG
 	}
 
-	// 旧的 SVG：按标题认类型，从副标题读频率
+	// an older SVG: type from the title, frequency from the subtitle
 	if typ == "" {
 		for name, t := range profile.Types {
 			if strings.TrimSpace(title) == t.Title {
@@ -203,7 +205,8 @@ func parseBox(attr func(string) (string, bool)) (svgBox, error) {
 	return b, nil
 }
 
-// rebuild 由各帧的 (深度, 起始偏移, 值) 重建调用树并生成样本。深度 0 是虚拟根节点 all，不进栈。
+// rebuild rebuilds the call tree from each frame's (depth, start offset, value) and produces samples.
+// Depth 0 is the virtual root "all", which is not part of the stacks.
 func rebuild(p *profile.Profile, boxes []svgBox) error {
 	sort.Slice(boxes, func(i, j int) bool {
 		if boxes[i].depth != boxes[j].depth {
@@ -217,11 +220,11 @@ func rebuild(p *profile.Profile, boxes []svgBox) error {
 		childSum uint64
 	}
 	nodes := make([]node, len(boxes))
-	byDepth := map[int][]int{} // 每层按起始偏移排好序的节点下标
+	byDepth := map[int][]int{} // node indexes per depth, sorted by start offset
 	for i, b := range boxes {
 		nodes[i] = node{box: b, parent: -1}
 		if b.depth > 0 {
-			// 父节点：上一层中起始偏移 <= 本节点、且区间覆盖本节点的那个
+			// the parent: the node one level up whose range starts at or before this node and covers it
 			up := byDepth[b.depth-1]
 			k := sort.Search(len(up), func(j int) bool { return boxes[up[j]].start > b.start }) - 1
 			if k < 0 || boxes[up[k]].start+boxes[up[k]].val < b.start+b.val {

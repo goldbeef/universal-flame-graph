@@ -10,8 +10,8 @@ import (
 	"testing"
 )
 
-// fakeServer 是一个 OpenAI 兼容的服务：/models 返回给定的模型，/chat/completions 回一句话，
-// 并记下收到的 Authorization 头与模型名。
+// fakeServer is an OpenAI-compatible server: /models returns the given models, /chat/completions
+// answers one sentence, and it records the Authorization header and model it got.
 func fakeServer(t *testing.T, models ...string) (*httptest.Server, *[]string, *string) {
 	t.Helper()
 	var auths []string
@@ -38,7 +38,7 @@ func fakeServer(t *testing.T, models ...string) (*httptest.Server, *[]string, *s
 	return srv, &auths, &gotModel
 }
 
-// 环境变量：base 为空表示不设 OPENAI_BASE_URL。
+// Environment: an empty base leaves OPENAI_BASE_URL unset.
 func setLLMEnv(t *testing.T, base, key, model string) {
 	t.Helper()
 	t.Setenv("OPENAI_BASE_URL", base)
@@ -46,7 +46,7 @@ func setLLMEnv(t *testing.T, base, key, model string) {
 	t.Setenv("UFG_LLM_MODEL", model)
 }
 
-// OPENAI_BASE_URL 指向本地模型服务：不需要密钥，模型取服务上唯一的那个。
+// OPENAI_BASE_URL points at a local model server: no key needed, and the model is the server's only one.
 func TestClientSelfHosted(t *testing.T) {
 	srv, auths, gotModel := fakeServer(t, "qwen3:8b")
 	ctx := context.Background()
@@ -71,7 +71,7 @@ func TestClientSelfHosted(t *testing.T) {
 		}
 	}
 
-	// 设了密钥就照常带上（vLLM --api-key 等）；给了模型就不查 /models
+	// a key that is set is still sent (vLLM --api-key etc.); with a model given, /models is not queried
 	setLLMEnv(t, srv.URL+"/v1", "sk-local", "")
 	*auths = nil
 	c, err = NewClientFromEnv(ctx, "qwen3:8b")
@@ -122,7 +122,7 @@ func TestClientOpenAI(t *testing.T) {
 	}
 }
 
-// 没有工具时请求里不能带 tool_choice（OpenAI 会拒绝），有工具时带 auto。
+// Without tools a request must not carry tool_choice (OpenAI rejects it); with tools it carries auto.
 func TestChatToolChoice(t *testing.T) {
 	var bodies []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

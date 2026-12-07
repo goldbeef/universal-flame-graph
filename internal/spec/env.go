@@ -13,30 +13,31 @@ import (
 	"strings"
 )
 
-// Env 描述探针所在的运行环境：/proc、tracefs 和系统库目录的位置。
-// 校验（Check）、探针列表（List*）和 probe 采集器都通过它访问系统，测试中可以换成临时目录。
+// Env describes where probes run: the locations of /proc, tracefs and the system library dirs.
+// Checks (Check), probe listings (List*) and the probe collector reach the system through it; tests
+// can point it at temporary directories.
 type Env struct {
-	ProcRoot    string   // 通常是 /proc
-	TracingDirs []string // tracefs，依次尝试
-	LibDirs     []string // 不指定进程时查找库名的目录
+	ProcRoot    string   // usually /proc
+	TracingDirs []string // tracefs, tried in order
+	LibDirs     []string // where to look up library names when no process is given
 }
 
-// DefaultEnv 返回本机的运行环境。
+// DefaultEnv returns this machine's environment.
 func DefaultEnv() Env {
 	return Env{ProcRoot: "/proc", TracingDirs: TracingDirs, LibDirs: DefaultLibDirs()}
 }
 
-// TPField 是 tracepoint 记录中一个字段的位置。
+// TPField is the location of a field in a tracepoint record.
 type TPField struct {
 	Offset uint32
 	Size   uint32
 	Signed bool
 }
 
-// TracingDirs 是 tracefs 的挂载位置，依次尝试。
+// TracingDirs are where tracefs may be mounted, tried in order.
 var TracingDirs = []string{"/sys/kernel/tracing", "/sys/kernel/debug/tracing"}
 
-// TracepointFormat 返回 tracepoint 的 format 文件路径；不存在时返回错误。
+// TracepointFormat returns the path of a tracepoint's format file, or an error if it does not exist.
 func (e Env) TracepointFormat(category, name string) (string, error) {
 	dirs := e.TracingDirs
 	for _, d := range dirs {
@@ -48,7 +49,7 @@ func (e Env) TracepointFormat(category, name string) (string, error) {
 	return "", fmt.Errorf("tracepoint %s:%s not found (looked in %s)", category, name, strings.Join(dirs, ", "))
 }
 
-// TracepointField 读取 tracepoint 的 format 文件，返回字段的位置。
+// TracepointField reads a tracepoint's format file and returns the location of a field.
 func (e Env) TracepointField(p Point, field string) (TPField, error) {
 	path, err := e.TracepointFormat(p.Target, p.Symbol)
 	if err != nil {
@@ -63,11 +64,11 @@ func (e Env) TracepointField(p Point, field string) (TPField, error) {
 	return fld, err
 }
 
-// ParseTracepointField 从 tracepoint 的 format 文件中找出字段，例如
+// ParseTracepointField finds a field in a tracepoint format file, e.g.
 //
 //	field:unsigned int nr_sector;	offset:24;	size:4;	signed:0;
 //
-// 只接受宽度为 1/2/4/8 字节的标量；数组、字符串等返回错误。
+// Only scalars of 1/2/4/8 bytes are accepted; arrays, strings and the like are errors.
 func ParseTracepointField(r io.Reader, field string) (TPField, []string, error) {
 	var names []string
 	sc := bufio.NewScanner(r)
@@ -84,7 +85,7 @@ func ParseTracepointField(r io.Reader, field string) (TPField, []string, error) 
 			}
 		}
 		decl := attrs["field"]
-		// 声明的最后一个词是字段名，数组写作 name[16]。
+		// The last word of the declaration is the field name; arrays are written name[16].
 		fs := strings.Fields(decl)
 		if len(fs) == 0 {
 			continue
@@ -119,7 +120,7 @@ func ParseTracepointField(r io.Reader, field string) (TPField, []string, error) 
 	return TPField{}, names, fmt.Errorf("no field %q (fields: %s)", field, strings.Join(names, ", "))
 }
 
-// DefaultLibDirs 是不指定进程时查找库名的目录。
+// DefaultLibDirs are where library names are looked up when no process is given.
 func DefaultLibDirs() []string {
 	triple := map[string]string{"amd64": "x86_64-linux-gnu", "arm64": "aarch64-linux-gnu"}[runtime.GOARCH]
 	var dirs []string
@@ -129,12 +130,12 @@ func DefaultLibDirs() []string {
 	return append(dirs, "/lib64", "/usr/lib64", "/lib", "/usr/lib", "/usr/local/lib")
 }
 
-// libMatches 判断文件名 base 是否是库 name：name 可以写成 libc、c、libc.so.6、libpthread 等。
+// libMatches reports whether file name base is library name: name may be libc, c, libc.so.6, libpthread...
 func libMatches(base, name string) bool {
 	if base == name {
 		return true
 	}
-	if strings.HasSuffix(base, ".debug") { // 单独的调试文件（lib.so.6.debug）不是可执行代码
+	if strings.HasSuffix(base, ".debug") { // separate debug files (lib.so.6.debug) are not executable code
 		return false
 	}
 	for _, n := range []string{name, "lib" + name} {
@@ -145,11 +146,13 @@ func libMatches(base, name string) bool {
 	return false
 }
 
-// ResolveUprobeTarget 把 uprobe 的 PATH 解析为要打开的文件：
+// ResolveUprobeTarget resolves a uprobe PATH to the file to open:
 //
-//	pid:N        该进程的主程序（<procRoot>/N/exe）
-//	/abs/path    原样使用；指定了 pid 且本机没有该文件时，在该进程的根目录（容器）下找
-//	name         库名或程序名：指定了 pid 时在它的内存映射中找，否则在 libDirs 与 PATH 中找
+//	pid:N        the main program of that process (<procRoot>/N/exe)
+//	/abs/path    used as is; with a pid and no such file on the host, looked up under the process's
+//	             root (a container)
+//	name         a library or program name: looked up in the process's memory map with a pid,
+//	             otherwise in libDirs and PATH
 func (e Env) ResolveUprobeTarget(target string, pid uint32) (string, error) {
 	procRoot, libDirs := e.ProcRoot, e.LibDirs
 	if n, ok := strings.CutPrefix(target, "pid:"); ok {
@@ -207,7 +210,7 @@ func (e Env) ResolveUprobeTarget(target string, pid uint32) (string, error) {
 			}
 		}
 		if len(names) > 0 {
-			// libc.so.6 优先于 libc.so（后者常是链接脚本）：取名字最长的那个。
+			// prefer libc.so.6 to libc.so (often a linker script): take the longest name
 			sort.Slice(names, func(i, j int) bool {
 				if len(names[i]) != len(names[j]) {
 					return len(names[i]) > len(names[j])

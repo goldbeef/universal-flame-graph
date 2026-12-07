@@ -6,7 +6,7 @@ import (
 	"fmt"
 )
 
-// Arch 是展开规则适用的架构。
+// Arch is the architecture unwind rules are for.
 type Arch uint8
 
 const (
@@ -25,10 +25,11 @@ func (a Arch) String() string {
 	return "unknown"
 }
 
-// ErrNoEHFrame 表示 ELF 中没有 .eh_frame 节。
+// ErrNoEHFrame means the ELF file has no .eh_frame section.
 var ErrNoEHFrame = errors.New("no .eh_frame section")
 
-// ReadFDEs 读出 ELF 的 .eh_frame。部分条目解析失败时仍返回其余条目，同时返回错误。
+// ReadFDEs reads the .eh_frame of an ELF file. When some entries fail to parse, it returns the rest
+// along with the error.
 func ReadFDEs(f *elf.File) ([]FDE, Arch, error) {
 	var arch Arch
 	switch f.Machine {

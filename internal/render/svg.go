@@ -13,23 +13,23 @@ import (
 //go:embed flamegraph.js
 var flamegraphJS string
 
-// Options 控制 SVG 渲染。零值字段使用默认值。
+// Options control SVG rendering. Zero fields take the defaults.
 type Options struct {
-	Title       string  // 默认取类型标题
-	Subtitle    string  // 默认显示总量与丢失事件数
-	Width       int     // 图宽（像素），默认 1200
-	FrameHeight int     // 每层高度，默认 16
-	FontSize    float64 // 默认 12
-	MinWidth    float64 // 小于该像素宽度的帧不绘制，默认 0.1；负数表示不裁剪
-	Inverted    bool    // icicle：根在顶部
-	Palette     string  // 覆盖类型默认配色
+	Title       string  // default: the type's title
+	Subtitle    string  // default: the total and lost events
+	Width       int     // width in pixels, default 1200
+	FrameHeight int     // height of each level, default 16
+	FontSize    float64 // default 12
+	MinWidth    float64 // frames narrower than this many pixels are not drawn, default 0.1; negative: keep all
+	Inverted    bool    // icicle: the root at the top
+	Palette     string  // overrides the type's default palette
 
-	// FrameColor 与 FrameInfo 覆盖每一帧的颜色与悬停说明（差分火焰图用），为 nil 时按 Palette 着色、
-	// 说明为「名字 (数值, 占比)」。
+	// FrameColor and FrameInfo override each frame's color and hover text (for differential graphs);
+	// when nil, frames are colored by Palette and the text is "name (value, share)".
 	FrameColor func(n *profile.Node) string
 	FrameInfo  func(n *profile.Node) string
 
-	diff bool // 差分火焰图：写进 SVG，ReadSVG 据此拒绝（数值只是形状）
+	diff bool // a differential graph: marked in the SVG so ReadSVG refuses it (the values are only the shape)
 }
 
 const xpad = 10.0
@@ -76,12 +76,12 @@ func (o *Options) applyDefaults(p *profile.Profile) {
 
 type box struct {
 	node  *profile.Node
-	start uint64 // 在根节点值域内的起始偏移
+	start uint64 // start offset within the root's value range
 	depth int
 }
 
-// layout 按 flamegraph.pl 的方式布局：子节点在父节点范围内按名称顺序依次排开，
-// 宽度不足 minWidth 像素的节点（及其子树）被裁掉。
+// layout lays out the tree as flamegraph.pl does: children side by side in name order within their
+// parent's range; nodes (and their subtrees) narrower than minWidth pixels are dropped.
 func layout(root *profile.Node, scale, minWidth float64) (boxes []box, maxDepth int) {
 	var walk func(n *profile.Node, start uint64, depth int)
 	walk = func(n *profile.Node, start uint64, depth int) {
@@ -106,7 +106,7 @@ var xmlEscaper = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", `"`
 
 func esc(s string) string { return xmlEscaper.Replace(s) }
 
-// fitText 按平均字宽截断文本，与 JS 中的 fit() 保持同一算法。
+// fitText truncates text by average character width, with the same algorithm as fit() in the JS.
 func fitText(name string, width, fontSize float64) string {
 	maxChars := int((width - 6) / (fontSize * 0.59))
 	if maxChars < 3 {
@@ -119,20 +119,20 @@ func fitText(name string, width, fontSize float64) string {
 	return string(r[:maxChars-2]) + ".."
 }
 
-// SVG 把 profile 渲染为可交互的 SVG：悬停显示详情，点击缩放，Ctrl-F 搜索。
+// SVG renders the profile as an interactive SVG: hover for details, click to zoom, Ctrl-F to search.
 func SVG(w io.Writer, p *profile.Profile, opt Options) error {
 	return svgTree(w, p, profile.BuildTree(p), opt)
 }
 
-// svgTree 渲染一棵已经建好的树；p 提供数值的单位与默认标题。
+// svgTree renders a tree that is already built; p provides the unit of the values and the default title.
 func svgTree(w io.Writer, p *profile.Profile, root *profile.Node, opt Options) error {
 	opt.applyDefaults(p)
 
 	fs := opt.FontSize
 	fh := float64(opt.FrameHeight)
 	width := float64(opt.Width)
-	ypad1 := fs * 4.5  // 标题 + 副标题
-	ypad2 := fs*2 + 10 // 底部详情行
+	ypad1 := fs * 4.5  // title + subtitle
+	ypad2 := fs*2 + 10 // the details line at the bottom
 
 	var boxes []box
 	maxDepth := 0
@@ -186,7 +186,7 @@ var width = %d, xpad = %g, fontSize = %g, minWidth = %g, total = %d;
 `, width/2, ypad1+fh)
 	}
 
-	// 数据属性：让 ReadSVG 能从 SVG 还原出 profile（ufg explain 可以直接读 SVG）
+	// data attributes let ReadSVG reconstruct the profile from the SVG (so ufg explain can read SVGs)
 	pf(`<g id="frames" data-type="%s" data-unit="%s"`, esc(p.Type), esc(string(p.Unit)))
 	if hz := p.Frequency(); hz > 0 {
 		pf(` data-freq="%d"`, hz)

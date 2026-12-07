@@ -11,7 +11,7 @@ import (
 //go:noinline
 func symbolizeTarget(x int) int { return x*3 + 1 }
 
-// TestUserSelf 用真实的 /proc/self 与本测试二进制验证整条用户态符号化路径。
+// TestUserSelf checks the whole user symbolization path with the real /proc/self and this test binary.
 func TestUserSelf(t *testing.T) {
 	pc := uint64(reflect.ValueOf(symbolizeTarget).Pointer())
 	d := &Default{}

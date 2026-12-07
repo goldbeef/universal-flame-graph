@@ -5,17 +5,22 @@ import (
 	"unicode/utf8"
 )
 
-// 否定：「CPU 不高，怀疑在等磁盘」说的是 CPU 不是问题，关键词 cpu、高 不应算在 cpu 配方上。
-// 关键词匹配不理解语义，这里只处理最常见的说法：把描述切成小句，否定掉的小句不参与匹配。
+// Negation: "CPU 不高，怀疑在等磁盘" ("CPU is not high, suspect it waits on disk") says the CPU is not
+// the problem, so its keywords cpu and 高 (high) must not count for the cpu recipe. Keyword matching
+// does not understand meaning; this handles only the most common phrasings: the description is split
+// into clauses, and negated clauses take no part in matching.
 //
-// 一个小句算否定，当且仅当：
-//   - 否定词（不、没）后面（跳过「太、很、是、那么、怎么、算、有」等）紧跟评价词（高、慢、多、严重……），
-//     如「不高」「不太慢」「没那么多」「不是很严重」；或
-//   - 否定词之后出现「问题 / 瓶颈」，如「不是 CPU 的问题」「磁盘没有瓶颈」；
-//   - 英文：not / no / isn't 等之后三个词内出现 high、slow、busy、problem、issue、bottleneck 等。
+// A clause is negated when:
+//   - a negator (不, 没) is followed (past fillers such as 太, 很, 是, 那么, 怎么, 算, 有) by a
+//     judgement word (高 high, 慢 slow, 多 many, 严重 severe, ...), as in 不高, 不太慢, 没那么多,
+//     不是很严重; or
+//   - a negator is followed later by 问题 (problem) or 瓶颈 (bottleneck), as in 不是 CPU 的问题;
+//   - in English: not / no / isn't and the like, followed within three words by high, slow, busy,
+//     problem, issue, bottleneck and the like.
 //
-// 「不动」「不可中断」「上不去」这类否定词后面不是评价词，不算；正反问句（「是不是锁的问题」
-// 「慢不慢」「有没有瓶颈」）是在提问，也不算。
+// Negators followed by something else (不动 "does not move", 不可中断 "uninterruptible", 上不去 "will
+// not go up") do not count, nor do A-not-A questions (是不是锁的问题 "is it the lock", 慢不慢 "is it
+// slow", 有没有瓶颈 "is there a bottleneck").
 
 var clauseBreaks = []string{"，", ",", "。", "；", ";", "！", "!", "？", "?", "、", "\n", "但是", "但", "可是", "却", "然而", " but "}
 
@@ -29,7 +34,7 @@ var (
 		"problem": true, "issue": true, "bottleneck": true, "cause": true, "culprit": true, "much": true, "many": true}
 )
 
-// splitClauses 按标点与转折词把（已小写的）描述切成小句。
+// splitClauses splits a (lowercased) description into clauses at punctuation and words like "but".
 func splitClauses(text string) []string {
 	clauses := []string{text}
 	for _, sep := range clauseBreaks {
@@ -48,7 +53,7 @@ func splitClauses(text string) []string {
 	return out
 }
 
-// negatedClause 报告小句是否在否定某个问题（见文件开头）。
+// negatedClause reports whether a clause negates a problem (see the top of the file).
 func negatedClause(c string) bool {
 	for _, neg := range cnNegators {
 		for i := 0; ; {
@@ -58,7 +63,7 @@ func negatedClause(c string) bool {
 			}
 			before, rest := c[:i+j], c[i+j+len(neg):]
 			i += j + len(neg)
-			if aNotA(before, rest) { // 正反问句：是不是、慢不慢、有没有
+			if aNotA(before, rest) { // an A-not-A question: 是不是, 慢不慢, 有没有
 				continue
 			}
 			if cnPredicateFollows(rest) {
@@ -85,14 +90,14 @@ func negatedClause(c string) bool {
 	return false
 }
 
-// aNotA 报告否定词两侧是否是同一个字（X不X、X没X）。
+// aNotA reports whether the negator sits between two identical characters (X不X, X没X).
 func aNotA(before, after string) bool {
 	r1, n1 := utf8.DecodeLastRuneInString(before)
 	r2, n2 := utf8.DecodeRuneInString(after)
 	return n1 > 0 && n2 > 0 && r1 == r2 && r1 != utf8.RuneError
 }
 
-// cnPredicateFollows：去掉开头的空白与程度词（最多三个）后，是否以评价词开头。
+// cnPredicateFollows: after leading spaces and up to three fillers, does a judgement word follow?
 func cnPredicateFollows(s string) bool {
 	for n := 0; ; n++ {
 		s = strings.TrimLeft(s, " \t")
@@ -118,7 +123,7 @@ func cnPredicateFollows(s string) bool {
 	}
 }
 
-// dropNegated 去掉否定的小句，返回剩下的文本与去掉的小句。
+// dropNegated removes negated clauses, returning the rest of the text and the clauses removed.
 func dropNegated(text string) (string, []string) {
 	var keep, dropped []string
 	for _, c := range splitClauses(text) {

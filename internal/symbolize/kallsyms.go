@@ -11,8 +11,8 @@ import (
 	"strings"
 )
 
-// ErrKallsymsHidden 表示 /proc/kallsyms 中的地址全为 0：
-// 当前进程没有权限读取（kptr_restrict），需要 root 或 CAP_SYSLOG。
+// ErrKallsymsHidden means all addresses in /proc/kallsyms are 0: this process may not read them
+// (kptr_restrict); it needs root or CAP_SYSLOG.
 var ErrKallsymsHidden = errors.New("kallsyms addresses are hidden (run as root or set kernel.kptr_restrict=0)")
 
 type ksym struct {
@@ -20,12 +20,12 @@ type ksym struct {
 	name string
 }
 
-// Kallsyms 是按地址排序的内核文本符号表。
+// Kallsyms is the kernel text symbol table sorted by address.
 type Kallsyms struct {
 	syms []ksym
 }
 
-// LoadKallsyms 读取 /proc/kallsyms。
+// LoadKallsyms reads /proc/kallsyms.
 func LoadKallsyms() (*Kallsyms, error) {
 	f, err := os.Open("/proc/kallsyms")
 	if err != nil {
@@ -35,12 +35,12 @@ func LoadKallsyms() (*Kallsyms, error) {
 	return ParseKallsyms(f)
 }
 
-// ParseKallsyms 解析 kallsyms 格式：
+// ParseKallsyms parses the kallsyms format:
 //
 //	ffffffff81000000 T _stext
 //	ffffffffc0a01000 t ext4_fill_super	[ext4]
 //
-// 只保留代码段符号（t/T/w/W），数据符号对栈回溯没有意义。
+// Only text symbols (t/T/w/W) are kept; data symbols mean nothing in stacks.
 func ParseKallsyms(r io.Reader) (*Kallsyms, error) {
 	k := &Kallsyms{}
 	sc := bufio.NewScanner(r)
@@ -77,10 +77,10 @@ func ParseKallsyms(r io.Reader) (*Kallsyms, error) {
 	return k, nil
 }
 
-// Len 返回符号数量。
+// Len returns the number of symbols.
 func (k *Kallsyms) Len() int { return len(k.syms) }
 
-// Lookup 返回包含 ip 的符号，即地址不大于 ip 的最后一个符号。
+// Lookup returns the symbol containing ip: the last symbol whose address is not above ip.
 func (k *Kallsyms) Lookup(ip uint64) (string, bool) {
 	i := sort.Search(len(k.syms), func(i int) bool { return k.syms[i].addr > ip })
 	if i == 0 {

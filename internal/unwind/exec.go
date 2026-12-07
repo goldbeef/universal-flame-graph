@@ -6,9 +6,9 @@ import (
 	"maps"
 )
 
-// CFA 指令（DWARF 5 §6.4.2，以及 GNU / AArch64 扩展）
+// CFA instructions (DWARF 5 §6.4.2, plus GNU / AArch64 extensions)
 const (
-	cfaAdvanceLoc       = 0x40 // 高两位
+	cfaAdvanceLoc       = 0x40 // the top two bits
 	cfaOffset           = 0x80
 	cfaRestore          = 0xc0
 	cfaNop              = 0x00
@@ -34,7 +34,7 @@ const (
 	cfaValOffset        = 0x14
 	cfaValOffsetSf      = 0x15
 	cfaValExpression    = 0x16
-	cfaNegateRAState    = 0x2d // AArch64：返回地址的指针认证状态翻转（与 GNU_window_save 同号）
+	cfaNegateRAState    = 0x2d // AArch64: toggles the return address's pointer authentication state (same number as GNU_window_save)
 	cfaGNUArgsSize      = 0x2e
 	cfaGNUNegOffsetExt  = 0x2f
 )
@@ -48,10 +48,10 @@ func (s state) clone() state {
 	return state{cfa: s.cfa, regs: maps.Clone(s.regs)}
 }
 
-// execute 先执行 CIE 的初始指令，再执行 FDE 的指令，返回 [start, end) 上的行表。
+// execute runs the CIE's initial instructions, then the FDE's, and returns the rows of [start, end).
 func execute(c *cie, start, end uint64, insns []byte, order binary.ByteOrder, insnsAddr uint64, ptrSize int) ([]Row, error) {
 	cur := state{regs: map[uint64]Rule{}}
-	// CIE 初始指令中的 advance 没有意义，忽略产生的行
+	// advances in the CIE's initial instructions mean nothing; ignore the rows they make
 	if _, err := run(c, &cur, nil, 0, c.initial, order, 0, ptrSize, nil); err != nil {
 		return nil, fmt.Errorf("CIE instructions: %w", err)
 	}
@@ -60,7 +60,7 @@ func execute(c *cie, start, end uint64, insns []byte, order binary.ByteOrder, in
 	if err != nil {
 		return rows, err
 	}
-	// 去掉落在 FDE 之外的行（advance 越界属于编译器的问题，这里只防御）
+	// drop rows outside the FDE (an advance past the end is a compiler bug; this only defends)
 	out := rows[:0]
 	for _, r := range rows {
 		if r.PC < end {
@@ -70,7 +70,7 @@ func execute(c *cie, start, end uint64, insns []byte, order binary.ByteOrder, in
 	return out, nil
 }
 
-// run 执行一段 CFA 指令。rows 为 nil 时不产生行（CIE 初始指令）。
+// run runs CFA instructions. With rows nil it produces no rows (the CIE's initial instructions).
 func run(c *cie, cur *state, initial *state, loc uint64, insns []byte, order binary.ByteOrder, insnsAddr uint64, ptrSize int, rows []Row) ([]Row, error) {
 	r := &reader{b: insns, order: order}
 	var stack []state
@@ -154,7 +154,7 @@ func run(c *cie, cur *state, initial *state, loc uint64, insns []byte, order bin
 			if len(stack) == 0 {
 				return rows, fmt.Errorf("restore_state without remember_state")
 			}
-			// 恢复整个状态，包括 CFA 规则（GCC 与 LLVM 都如此实现）
+			// restore the whole state, CFA rule included (as GCC and LLVM both do)
 			*cur = stack[len(stack)-1]
 			stack = stack[:len(stack)-1]
 		case cfaDefCFA:
@@ -178,7 +178,8 @@ func run(c *cie, cur *state, initial *state, loc uint64, insns []byte, order bin
 			reg := r.uleb()
 			cur.regs[reg] = Rule{Kind: RuleValExpression, Expr: r.bytes(r.uleb())}
 		case cfaNegateRAState:
-			// 只影响返回地址是否带指针认证码；BPF 侧总是按虚拟地址位宽去掉高位，这里不必跟踪
+			// only says whether the return address is signed; BPF always clears the bits above the virtual
+			// address width, so there is no need to track it
 		case cfaGNUArgsSize:
 			r.uleb()
 		default:

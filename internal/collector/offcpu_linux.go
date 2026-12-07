@@ -9,12 +9,13 @@ import (
 
 func init() { register("offcpu", func() Collector { return &offCPU{} }) }
 
-// offCPU 在 sched_switch 上记录线程被换下时的栈，并在它重新上 CPU 时累加阻塞时长（bpf/offcpu.bpf.c）。
+// offCPU records a thread's stack at sched_switch when it leaves the CPU, and adds up the blocked time
+// when it runs again (bpf/offcpu.bpf.c).
 type offCPU struct {
 	s *bpfSession
 }
 
-// offcpuStart 与 bpf/offcpu.bpf.c 中的 struct start_val 布局一致。
+// offcpuStart has the layout of struct start_val in bpf/offcpu.bpf.c.
 type offcpuStart struct {
 	TS  uint64
 	Key stackKey
@@ -31,7 +32,8 @@ func (c *offCPU) Start(opts Options) error {
 	return c.s.attachTracing("sched_switch")
 }
 
-// ActivePIDs 同时包含已聚合的进程和正在阻塞中的进程：后者可能在采集结束前退出。
+// ActivePIDs includes both the aggregated processes and those blocked right now, which may exit before
+// recording ends.
 func (c *offCPU) ActivePIDs() ([]uint32, error) {
 	pids, err := c.s.countsPIDs()
 	if err != nil {

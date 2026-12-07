@@ -30,11 +30,12 @@ func hasTool(req chatRequest, name string) bool {
 	return false
 }
 
-// 交互：模型先提问（工具调用与文字两种），交出方案；用户提修改意见，模型在同一对话中改方案。
+// Interaction: the model asks first (by tool call and in text), submits a plan; the user asks for
+// changes, and the model revises the plan in the same conversation.
 func TestSessionInteractive(t *testing.T) {
 	api := &fakeAPI{replies: []string{
-		toolCalls([2]string{askUserTool, askArgs("哪种卡顿？", "fsync 写盘", "块设备 I/O")}),
-		textReply("是 /home/alice/app/server 这个进程吗？"),
+		toolCalls([2]string{askUserTool, askArgs("which stall?", "fsync writes", "block I/O")}),
+		textReply("is it the process /home/alice/app/server?"),
 		toolCalls(submit(fsyncSpec, "fsync latency")),
 		toolCalls(submit(blkSpec, "block I/O latency instead")),
 	}}
@@ -42,9 +43,9 @@ func TestSessionInteractive(t *testing.T) {
 	var asked []string
 	pl.Ask = func(q string, opts []string) (string, error) {
 		asked = append(asked, q+" "+strings.Join(opts, "|"))
-		return []string{"fsync 写盘", "是的，/home/alice/app/server"}[len(asked)-1], nil
+		return []string{"fsync writes", "yes, /home/alice/app/server"}[len(asked)-1], nil
 	}
-	s := pl.Start(Request{Description: "写盘偶尔卡顿", PID: 4242})
+	s := pl.Start(Request{Description: "disk writes sometimes stall", PID: 4242})
 	plan, err := s.Next(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -52,11 +53,11 @@ func TestSessionInteractive(t *testing.T) {
 	if plan.Spec.Probes[0].Entry != "kprobe:vfs_fsync_range" || plan.Rounds != 3 {
 		t.Errorf("first plan %+v", plan)
 	}
-	if len(asked) != 2 || asked[0] != "哪种卡顿？ fsync 写盘|块设备 I/O" || !strings.Contains(asked[1], "/home/alice/app/server") {
+	if len(asked) != 2 || asked[0] != "which stall? fsync writes|block I/O" || !strings.Contains(asked[1], "/home/alice/app/server") {
 		t.Errorf("questions shown to the user: %q (placeholders should be restored)", asked)
 	}
 
-	s.Revise("改成块设备层的延迟，/home/alice/ 下的那个程序")
+	s.Revise("switch to block layer latency, the program under /home/alice/")
 	plan, err = s.Next(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -69,7 +70,7 @@ func TestSessionInteractive(t *testing.T) {
 	if !hasTool(r0, askUserTool) || !strings.Contains(r0.Messages[0].Content, "interactive session") {
 		t.Error("interactive mode should offer ask_user and say so in the system prompt")
 	}
-	// 修改请求：之前的每个工具调用都有回复，最后一条是用户的修改意见（已脱敏）
+	// the change request: every earlier tool call has a reply, and the last message is the user's request (redacted)
 	var toolMsgs int
 	for _, m := range last.Messages {
 		if m.Role == "tool" {
@@ -80,7 +81,7 @@ func TestSessionInteractive(t *testing.T) {
 		t.Errorf("tool replies in the revision request: %d, want 2 (ask_user and the accepted submit_plan)", toolMsgs)
 	}
 	fb := last.Messages[len(last.Messages)-1]
-	if fb.Role != "user" || !strings.Contains(fb.Content, "改成块设备层的延迟") || strings.Contains(fb.Content, "alice") {
+	if fb.Role != "user" || !strings.Contains(fb.Content, "switch to block layer latency") || strings.Contains(fb.Content, "alice") {
 		t.Errorf("feedback message %+v: want the user's words, redacted", fb)
 	}
 	for _, m := range last.Messages {
@@ -90,7 +91,7 @@ func TestSessionInteractive(t *testing.T) {
 	}
 }
 
-// 手工编辑：本地校验，不调用模型；之后的修改意见带上编辑后的 spec。
+// Editing by hand: checked locally without the model; the next change request carries the edited spec.
 func TestSessionEdited(t *testing.T) {
 	api := &fakeAPI{replies: []string{
 		toolCalls(submit(blkSpec, "block")),
@@ -113,17 +114,17 @@ func TestSessionEdited(t *testing.T) {
 		t.Errorf("Check should not call the model (requests: %d)", len(api.reqs))
 	}
 	s.Edited(fsyncSpec)
-	s.Revise("只看大于 10ms 的")
+	s.Revise("only those over 10ms")
 	if _, err := s.Next(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	fb := api.reqs[1].Messages[len(api.reqs[1].Messages)-1].Content
-	if !strings.Contains(fb, "edited the plan by hand") || !strings.Contains(fb, "kprobe:vfs_fsync_range") || !strings.Contains(fb, "大于 10ms") {
+	if !strings.Contains(fb, "edited the plan by hand") || !strings.Contains(fb, "kprobe:vfs_fsync_range") || !strings.Contains(fb, "over 10ms") {
 		t.Errorf("feedback after a hand edit: %q", fb)
 	}
 }
 
-// 非交互模式：不提供 ask_user，文字回答仍按原来的方式提醒一次。
+// Non-interactive: no ask_user, and text answers still get one reminder as before.
 func TestSessionNonInteractive(t *testing.T) {
 	api := &fakeAPI{replies: []string{
 		textReply("which process?"),

@@ -1,7 +1,9 @@
-// Package explain 让大模型解读一张火焰图：先把 profile 压缩成一段文字摘要（热点函数、最热的栈、
-// 数据质量），再交给模型，由它说明「时间 / 事件花在哪、可能的原因、下一步怎么查」。
+// Package explain lets a model interpret a flame graph: the profile is condensed into a text summary
+// (hot functions, the hottest stacks, data quality), and the model says where the time / events go,
+// the likely causes, and what to look at next.
 //
-// 发给模型的只有摘要，不是原始数据：大小有上限（几千 token），并经过与规划器相同的脱敏。
+// Only the summary is sent, not the raw data: its size is bounded (a few thousand tokens), and it is
+// redacted the same way as the planner's messages.
 package explain
 
 import (
@@ -15,11 +17,11 @@ import (
 	"ufg/internal/recipe"
 )
 
-// Options 控制摘要的大小。
+// Options control the size of the summary.
 type Options struct {
-	TopFunctions int      // 每个函数列表的条数，默认 20
-	TopStacks    int      // 最热的栈的条数，默认 12
-	Notes        []string // 关于数据来源的说明，原样写进摘要（例如「从 SVG 还原」）
+	TopFunctions int      // entries per function list, default 20
+	TopStacks    int      // number of hottest stacks, default 12
+	Notes        []string // notes on where the data came from, copied into the summary (e.g. "reconstructed from an SVG")
 }
 
 func (o *Options) defaults() {
@@ -32,13 +34,13 @@ func (o *Options) defaults() {
 }
 
 const (
-	maxNameLen    = 160 // 更长的名字（C++ 模板等）截断
-	stackHead     = 4   // 长栈保留根部的帧数
-	stackTail     = 14  // 和叶子一侧的帧数
-	minStackShare = 0.5 // 只列占比不低于 0.5% 的栈
+	maxNameLen    = 160 // longer names (C++ templates etc.) are truncated
+	stackHead     = 4   // frames kept at the root of long stacks
+	stackTail     = 14  // and at the leaf end
+	minStackShare = 0.5 // only stacks with at least 0.5% are listed
 )
 
-// Summarize 把 profile 写成给模型看的文字摘要。
+// Summarize writes the profile as a text summary for the model.
 func Summarize(p *profile.Profile, opt Options) string {
 	opt.defaults()
 	var b strings.Builder
@@ -71,7 +73,7 @@ func Summarize(p *profile.Profile, opt Options) string {
 	}
 	pct := func(v uint64) string { return fmt.Sprintf("%.1f%%", 100*float64(v)/float64(total)) }
 
-	// 按根部的进程 / 线程帧拆分
+	// split by the process / thread frames at the root
 	byProc := map[string]uint64{}
 	selfKind := map[string]uint64{}
 	for _, s := range p.Samples {
@@ -111,7 +113,8 @@ func Summarize(p *profile.Profile, opt Options) string {
 			100*float64(trunc)/float64(judged))
 	}
 
-	// 函数：self（落在叶子上的权重）与 total（在栈上出现的权重，一条栈里只算一次）
+	// functions: self (weight landing on the leaf) and total (weight of the stacks it is on, counted once
+	// per stack)
 	self, incl := map[string]uint64{}, map[string]uint64{}
 	for _, s := range p.Samples {
 		seen := map[string]bool{}
@@ -138,7 +141,7 @@ func Summarize(p *profile.Profile, opt Options) string {
 		pf("  %6s  %s\n", pct(kv.v), short(kv.k))
 	}
 
-	// 最热的栈（相同的栈合并）
+	// the hottest stacks (identical stacks merged)
 	stacks := map[string]uint64{}
 	for _, s := range p.Samples {
 		stacks[stackLine(s.Stack)] += s.Value
@@ -175,7 +178,7 @@ func kindName(f profile.Frame) string {
 	return "user"
 }
 
-// stackLine 把一条栈写成一行，太深时省略中间的帧。
+// stackLine writes a stack on one line, eliding middle frames of deep stacks.
 func stackLine(stack []profile.Frame) string {
 	names := make([]string, len(stack))
 	for i, f := range stack {
@@ -243,19 +246,19 @@ When you suggest a ufg command, use only these flags of ufg record (do not inven
 ufg recipes you may suggest (ufg record --recipe NAME):
 %s`
 
-// Request 是一次解读请求。
+// Request is one explain request.
 type Request struct {
-	Summary  string // Summarize 的结果
-	Question string // 用户想重点问的问题，可以为空
-	Language string // 回答用的语言，默认 Chinese
+	Summary  string // the output of Summarize
+	Question string // a specific question from the user; may be empty
+	Language string // language of the answer, English by default
 	Unit     profile.Unit
 }
 
-// Messages 构造发给模型的消息（已脱敏）。
+// Messages builds the (redacted) messages for the model.
 func Messages(req Request, red *planner.Redactor) []planner.Message {
 	lang := req.Language
 	if lang == "" {
-		lang = "Chinese"
+		lang = "English"
 	}
 	what := "time"
 	switch req.Unit {
@@ -282,13 +285,14 @@ func Messages(req Request, red *planner.Redactor) []planner.Message {
 	}
 }
 
-// Result 是模型的解读。
+// Result is the model's interpretation.
 type Result struct {
 	Text  string
 	Usage planner.Usage
 }
 
-// Explain 发送一轮对话（不用工具），返回解读；模型输出中的占位符换回真实值。
+// Explain sends one round (no tools) and returns the interpretation, with placeholders in the model's
+// output restored to the real values.
 func Explain(ctx context.Context, chat planner.Chatter, msgs []planner.Message, red *planner.Redactor) (*Result, error) {
 	m, finish, usage, err := chat.Chat(ctx, msgs, nil)
 	if err != nil {

@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-// 取自 Linux 6.8 的 block:block_rq_issue 与 syscalls:sys_exit_read。
+// From block:block_rq_issue and syscalls:sys_exit_read on Linux 6.8.
 const blockRqIssueFormat = `name: block_rq_issue
 ID: 1337
 format:
@@ -28,7 +28,7 @@ format:
 print fmt: "%d,%d %s %u (%s) %llu + %u %s,%u,%u [%s]"
 `
 
-// 取自 Ubuntu 24.04（6.8）arm64。
+// From Ubuntu 24.04 (6.8) arm64.
 const blockRqCompleteFormat = `name: block_rq_complete
 ID: 1120
 format:
@@ -47,7 +47,7 @@ format:
 print fmt: "%d,%d %s (%s) %llu + %u [%d]"
 `
 
-// 取自 Ubuntu 24.04 的 7.0 内核（x86_64）：多了拷贝用户缓冲区内容的 __buf_val。
+// From the 7.0 kernel on Ubuntu 24.04 (x86_64): adds __buf_val, a copy of the user buffer.
 const sysEnterWrite70Format = `name: sys_enter_write
 format:
 	field:unsigned short common_type;	offset:0;	size:2;	signed:0;
@@ -85,7 +85,7 @@ func TestParseTracepointField(t *testing.T) {
 		"rwbs":        "not an integer",
 		"comm":        "not an integer",
 		"cmd":         "not an integer",
-		"common_pid":  "no field", // common_* 不对用户开放
+		"common_pid":  "no field", // common_* are not offered to users
 		"nonexistent": "fields: dev, sector, nr_sector, bytes, ioprio, rwbs, comm, cmd",
 	} {
 		if _, _, err := ParseTracepointField(strings.NewReader(blockRqIssueFormat), field); err == nil || !strings.Contains(err.Error(), want) {
@@ -166,7 +166,7 @@ func TestResolveUprobeTarget(t *testing.T) {
 		{"pid:7", 0, filepath.Join(proc, "7/exe")},
 		{host, 0, host},
 		{host, 7, host},
-		{"/not/on/host", 0, "/not/on/host"}, // 不指定进程时原样交给内核，由挂载报错
+		{"/not/on/host", 0, "/not/on/host"}, // without a process, passed to the kernel as is; attaching reports it
 		{"libc", 0, filepath.Join(lib, "libc.so.6")},
 		{"c", 0, filepath.Join(lib, "libc.so.6")},
 		{"libc", 7, filepath.Join(proc, "7/root/usr/lib/aarch64-linux-gnu/libc.so.6")},

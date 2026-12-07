@@ -32,7 +32,7 @@ func TestKallsymsLookup(t *testing.T) {
 		{0xffffffff80000000, "", false},
 		{0xffffffff81000000, "_stext", true},
 		{0xffffffff81001abc, "do_one_initcall", true},
-		{0xffffffff81200010, "vfs_read", true}, // some_data 不是代码符号，落到前一个代码符号
+		{0xffffffff81200010, "vfs_read", true}, // some_data is not code: falls to the previous code symbol
 		{0xffffffffc0a01010, "ext4_fill_super", true},
 	}
 	for _, c := range cases {
@@ -59,7 +59,7 @@ func TestDefaultSymbolizer(t *testing.T) {
 	if f := (&Default{}).Kernel(0x10); f.Name != "0x10" {
 		t.Errorf("Kernel without kallsyms = %+v", f)
 	}
-	d.ProcRoot = t.TempDir() // 不存在的进程
+	d.ProcRoot = t.TempDir() // processes that do not exist
 	if f := d.User(1, 0x400000); f != unknown {
 		t.Errorf("User of missing process = %+v", f)
 	}

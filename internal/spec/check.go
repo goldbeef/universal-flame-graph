@@ -12,22 +12,23 @@ import (
 	"strings"
 )
 
-// 与运行环境相关的校验（DESIGN §9.6）：探针点是否存在、能否挂载、取值是否可行。
-// 静态规则见 ProbeSpec.Validate；挂上去测事件频率的预探测在 collector.Precheck。
+// Checks that depend on the system (DESIGN §9.6): whether probe points exist, can be attached, and
+// whether their values can be read. The static rules are in ProbeSpec.Validate; the precheck that
+// attaches probes to measure event rates is collector.Precheck.
 
-// Severity 是检查结果的级别。
+// Severity is the level of a finding.
 type Severity int
 
 const (
-	Warning Severity = iota // 能挂载，但结果可能不完整或开销偏高
-	Error                   // 无法挂载或取值，必须修改 spec
+	Warning Severity = iota // can be attached, but results may be incomplete or overhead high
+	Error                   // cannot be attached or read; the spec must change
 )
 
-// Finding 是一条检查结果。
+// Finding is one result of the checks.
 type Finding struct {
 	Severity Severity
-	Probe    string // 探针名
-	Point    string // 探针点
+	Probe    string // probe name
+	Point    string // probe point
 	Message  string
 }
 
@@ -39,7 +40,7 @@ func (f Finding) String() string {
 	return fmt.Sprintf("%s: probe %s: %s: %s", level, f.Probe, f.Point, f.Message)
 }
 
-// HasErrors 报告 findings 中是否有 Error。
+// HasErrors reports whether findings contain an Error.
 func HasErrors(findings []Finding) bool {
 	for _, f := range findings {
 		if f.Severity == Error {
@@ -49,10 +50,11 @@ func HasErrors(findings []Finding) bool {
 	return false
 }
 
-// DebugFS 是 debugfs 的挂载位置（kprobe 黑名单在 kprobes/blacklist）。
+// DebugFS is where debugfs is mounted (the kprobe blacklist is kprobes/blacklist).
 var DebugFS = "/sys/kernel/debug"
 
-// Check 在本机环境中检查 spec 的每个探针点。spec 须已通过 Validate；pid 用于解析 uprobe 的库名。
+// Check checks every probe point of the spec on this machine. The spec must have passed Validate;
+// pid resolves uprobe library names.
 func (e Env) Check(s *ProbeSpec, pid uint32) []Finding {
 	c := checker{env: e, pid: pid}
 	var out []Finding
@@ -73,8 +75,8 @@ func (e Env) Check(s *ProbeSpec, pid uint32) []Finding {
 
 type checker struct {
 	env       Env
-	pid       uint32          // 解析 uprobe 库名用的进程，0 表示按系统库目录解析
-	ksyms     map[string]bool // /proc/kallsyms 中的函数
+	pid       uint32          // process for resolving uprobe library names; 0: the system library dirs
+	ksyms     map[string]bool // functions in /proc/kallsyms
 	ftrace    map[string]bool // available_filter_functions
 	blacklist map[string]bool
 	kerr      error
@@ -132,10 +134,10 @@ func (c *checker) point(s *ProbeSpec, p Probe, pt Point, entry bool) []Finding {
 	return nil
 }
 
-// copiesUserData 报告系统调用入口 tracepoint 是否带有拷贝用户内存的字段（__data_loc，如
-// 内核 7.0 中 sys_enter_write 的 __buf_val）。这类事件在拷贝做不到时被丢弃，挂在上面的
-// BPF 程序只能看到一小部分（在 7.0 上实测：每 200 次 write 只看到 2–177 次，同一循环里的
-// lseek 一次不漏）。
+// copiesUserData reports whether a syscall entry tracepoint has fields copied from user memory
+// (__data_loc, such as __buf_val of sys_enter_write in kernel 7.0). Such events are dropped when the
+// copy cannot be done, so a BPF program on them sees only part of them (measured on 7.0: 2-177 of
+// every 200 writes, while lseek in the same loop missed none).
 func copiesUserData(pt Point, formatPath string) bool {
 	if pt.Target != "syscalls" || !strings.HasPrefix(pt.Symbol, "sys_enter_") {
 		return false
@@ -172,7 +174,7 @@ func (c *checker) kernel(s *ProbeSpec, pt Point, entry bool) []Finding {
 	return out
 }
 
-// isSyscallWrapper 判断是否为架构相关的系统调用入口包装函数。
+// isSyscallWrapper reports whether name is an architecture-specific syscall entry wrapper.
 func isSyscallWrapper(sym string) bool {
 	for _, p := range []string{"__x64_sys_", "__ia32_sys_", "__arm64_sys_", "__se_sys_"} {
 		if strings.HasPrefix(sym, p) {
@@ -187,7 +189,7 @@ func (c *checker) loadKernel() {
 	if c.kerr != nil {
 		return
 	}
-	// 下面两个文件读不到时（非 root、未挂载 tracefs/debugfs）跳过对应检查。
+	// When these two files cannot be read (not root, tracefs/debugfs not mounted), skip their checks.
 	for _, d := range c.env.TracingDirs {
 		if m, err := readFuncList(filepath.Join(d, "available_filter_functions")); err == nil {
 			c.ftrace = m
@@ -197,7 +199,7 @@ func (c *checker) loadKernel() {
 	c.blacklist, _ = readBlacklist(filepath.Join(DebugFS, "kprobes", "blacklist"))
 }
 
-// readKallsyms 读取 /proc/kallsyms 中的函数名（类型 t / T）。
+// readKallsyms reads the function names in /proc/kallsyms (types t / T).
 func readKallsyms(path string) (map[string]bool, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -221,7 +223,7 @@ func readKallsyms(path string) (map[string]bool, error) {
 	return out, nil
 }
 
-// readFuncList 读取 available_filter_functions：每行一个函数名，模块函数后跟 [模块]。
+// readFuncList reads available_filter_functions: one function per line, module functions followed by [module].
 func readFuncList(path string) (map[string]bool, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -238,7 +240,7 @@ func readFuncList(path string) (map[string]bool, error) {
 	return out, sc.Err()
 }
 
-// readBlacklist 读取 kprobes/blacklist：每行「起始-结束地址 函数名」。
+// readBlacklist reads kprobes/blacklist: "start-end function" per line.
 func readBlacklist(path string) (map[string]bool, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -276,7 +278,8 @@ func (c *checker) user(pt Point) []Finding {
 	return []Finding{errorf("symbol not found in %s%s%s", path, hint, suggest(syms, pt.Symbol, pt.Symbol))}
 }
 
-// UserFunctions 返回 ELF 文件中定义的函数名（.symtab 与 .dynsym），以及文件是否去掉了 .symtab。
+// UserFunctions returns the functions defined in an ELF file (.symtab and .dynsym), and whether the
+// file is stripped of .symtab.
 func UserFunctions(path string) (names []string, stripped bool, err error) {
 	f, err := elf.Open(path)
 	if err != nil {
@@ -288,7 +291,7 @@ func UserFunctions(path string) (names []string, stripped bool, err error) {
 		for _, s := range syms {
 			t := elf.ST_TYPE(s.Info)
 			if (t == elf.STT_FUNC || t == elf.STT_GNU_IFUNC) && s.Value != 0 && s.Section != elf.SHN_UNDEF && s.Name != "" {
-				// .dynsym 中带版本的名字（malloc@@GLIBC_2.17）debug/elf 已拆开，这里只有名字本身。
+				// debug/elf splits versioned names in .dynsym (malloc@@GLIBC_2.17); only the name is here.
 				seen[s.Name] = true
 			}
 		}
@@ -305,7 +308,7 @@ func UserFunctions(path string) (names []string, stripped bool, err error) {
 	return names, stripped, nil
 }
 
-// Tracepoints 返回所有 tracepoint，形如 CAT:NAME。
+// Tracepoints returns all tracepoints as CAT:NAME.
 func (e Env) Tracepoints() ([]string, error) {
 	var lastErr error
 	for _, d := range e.TracingDirs {
@@ -335,7 +338,8 @@ func (e Env) Tracepoints() ([]string, error) {
 	return nil, fmt.Errorf("no tracefs events directory (looked in %s): %w", strings.Join(e.TracingDirs, ", "), lastErr)
 }
 
-// KernelFunctions 返回可挂 kprobe 的内核函数：优先取 available_filter_functions，读不到时取 kallsyms。
+// KernelFunctions returns the kernel functions kprobes can attach to: available_filter_functions, or
+// kallsyms when that cannot be read.
 func (e Env) KernelFunctions() ([]string, error) {
 	var m map[string]bool
 	var err error
@@ -357,8 +361,8 @@ func (e Env) KernelFunctions() ([]string, error) {
 	return out, nil
 }
 
-// suggest 返回「did you mean」提示：名字中含有 key 的候选，最短的优先，最多 5 个。
-// 内核函数常带有 .isra.0 / .constprop.0 等编译器后缀，这类精确前缀排在最前。
+// suggest returns "did you mean" hints: candidates containing key, shortest first, at most 5.
+// Kernel functions often carry compiler suffixes such as .isra.0 / .constprop.0; such exact prefixes come first.
 func suggest(names []string, want, key string) string {
 	if key == "" {
 		return ""
@@ -393,16 +397,16 @@ func suggest(names []string, want, key string) string {
 	return "; did you mean: " + strings.Join(all, ", ")
 }
 
-// 单次事件的大致开销（微秒），用于预探测后的开销估算（DESIGN §9.6）。
+// Rough cost of one event (microseconds), for the overhead estimate after the precheck (DESIGN §9.6).
 const (
-	costKernelEvent = 0.5 // kprobe / tracepoint 进入 BPF 程序
-	costUserEvent   = 3.0 // uprobe 需要陷入内核
-	costStack       = 1.5 // 抓一次栈（用户栈 + 内核栈）
-	// OverheadLimit 是开销告警阈值：占单核的比例。
+	costKernelEvent = 0.5 // a kprobe / tracepoint entering a BPF program
+	costUserEvent   = 3.0 // a uprobe traps into the kernel
+	costStack       = 1.5 // taking one stack (user + kernel)
+	// OverheadLimit is the overhead warning threshold, as a share of one core.
 	OverheadLimit = 0.05
 )
 
-// Overhead 估算一个探针在给定事件频率（次/秒，按入口计）下占用单核 CPU 的比例。
+// Overhead estimates the share of one CPU core a probe uses at the given event rate (per second, entries).
 func Overhead(p Probe, rate float64, stacks bool) float64 {
 	cost := costKernelEvent
 	if p.EntryPoint.IsUser() {
@@ -411,7 +415,7 @@ func Overhead(p Probe, rate float64, stacks bool) float64 {
 	if stacks {
 		cost += costStack
 	}
-	if p.Exit != "" { // 出口探针每次也要触发，不抓栈
+	if p.Exit != "" { // the exit probe fires every time too, without a stack
 		if p.ExitPoint.IsUser() {
 			cost += costUserEvent
 		} else {
@@ -421,7 +425,7 @@ func Overhead(p Probe, rate float64, stacks bool) float64 {
 	return rate * cost / 1e6
 }
 
-// SuggestEvery 返回让 count 模式的开销降到阈值以下所需的 sampling.every。
+// SuggestEvery returns the sampling.every that brings count-mode overhead under the threshold.
 func SuggestEvery(overhead float64) uint32 {
 	if overhead <= OverheadLimit {
 		return 1

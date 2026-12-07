@@ -115,7 +115,8 @@ func TestBuildTree(t *testing.T) {
 }
 
 func TestBuildTreeKeepsRolesApart(t *testing.T) {
-	// 同名帧在不同角色下不应合并（off-wake 中阻塞侧与唤醒侧可能都有 schedule）。
+	// Frames of the same name in different roles must not merge (both the blocked and the waker side of
+	// off-wake may have schedule).
 	p := &Profile{Samples: []Sample{
 		{Stack: []Frame{{Name: "f"}}, Value: 1},
 		{Stack: []Frame{{Name: "f", Role: RoleWaker}}, Value: 1},
@@ -155,7 +156,7 @@ func TestFormatValueCPUTime(t *testing.T) {
 			t.Errorf("FormatValue(%d) = %q, want %q", v, got, want)
 		}
 	}
-	// 频率未知、非法，或不是样本计数时，只显示原始数值。
+	// With an unknown or invalid frequency, or not sample counts, only the raw value is shown.
 	for _, q := range []*Profile{
 		{Unit: UnitSamples, Meta: map[string]string{}},
 		{Unit: UnitSamples, Meta: map[string]string{MetaFrequency: "fast"}},

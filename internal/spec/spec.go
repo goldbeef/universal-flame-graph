@@ -1,7 +1,9 @@
-// Package spec 定义 ProbeSpec：把任意 kprobe、uprobe、tracepoint 关联到栈的声明式描述（DESIGN §9.2），
-// 以及它的解析（YAML 与一行式）和与运行环境无关的静态校验。
+// Package spec defines ProbeSpec, a declarative description that ties any kprobe, uprobe or
+// tracepoint to stacks (DESIGN §9.2), with its parsing (YAML and one-liners) and the static checks
+// that do not depend on the system.
 //
-// 与运行环境相关的检查（符号是否存在、黑名单、预探测等，DESIGN §9.6）在 Linux 上进行，不在本包中。
+// Checks that depend on the system (do symbols exist, the blacklist, the precheck..., DESIGN §9.6)
+// run on Linux and are not in this file.
 package spec
 
 import (
@@ -16,32 +18,32 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// APIVersion 是当前支持的 ProbeSpec 版本。
+// APIVersion is the supported ProbeSpec version.
 const APIVersion = "ufg/v1"
 
-// 取值模式。
+// Value modes.
 const (
-	ModeCount   = "count"   // 事件次数 × sampling.every
-	ModeLatency = "latency" // 入口到返回（或 exit 事件）的耗时，栈在入口抓取
-	ModeArg     = "arg"     // 第 N 个参数的值
-	ModeRetval  = "retval"  // 返回值
-	ModeField   = "field"   // tracepoint 字段
+	ModeCount   = "count"   // number of events × sampling.every
+	ModeLatency = "latency" // time from entry to return (or the exit event), stack taken at entry
+	ModeArg     = "arg"     // value of argument N
+	ModeRetval  = "retval"  // the return value
+	ModeField   = "field"   // a tracepoint field
 )
 
-// 抓取哪些栈。
+// Which stacks to take.
 const (
 	StackUser   = "user"
 	StackKernel = "kernel"
 	StackBoth   = "user+kernel"
 )
 
-// MaxArg 是 arg 模式能读取的最大参数序号：x86_64 用寄存器传递前 6 个整数参数。
+// MaxArg is the highest argument arg mode can read: x86_64 passes the first 6 integer arguments in registers.
 const MaxArg = 6
 
-// MaxProbes 是一个 spec 中探针的上限（BPF 侧的 probe_id 表大小）。
+// MaxProbes caps the probes of one spec (the size of the probe_id table in BPF).
 const MaxProbes = 16
 
-// ProbeSpec 描述一次自定义探针采集。
+// ProbeSpec describes a custom-probe recording.
 type ProbeSpec struct {
 	APIVersion  string   `yaml:"apiVersion"`
 	Name        string   `yaml:"name"`
@@ -49,32 +51,32 @@ type ProbeSpec struct {
 	Probes      []Probe  `yaml:"probes"`
 	Value       Value    `yaml:"value"`
 	Unit        string   `yaml:"unit,omitempty"`
-	unitDerived bool     // Unit 由 Validate 推导，而不是 spec 或命令行给出
+	unitDerived bool     // Unit was derived by Validate, not given by the spec or command line
 	Stack       string   `yaml:"stack,omitempty"`
 	Filter      Filter   `yaml:"filter,omitempty"`
 	Sampling    Sampling `yaml:"sampling,omitempty"`
 	Palette     string   `yaml:"palette,omitempty"`
 }
 
-// Probe 是一个探针：单点（只有 entry），或入口与出口成对（latency 模式）。
+// Probe is one probe: a single point (entry only), or an entry/exit pair (latency mode).
 type Probe struct {
 	Name  string `yaml:"name"`
 	Entry string `yaml:"entry"`
 	Exit  string `yaml:"exit,omitempty"`
-	// Match 让 latency 的入口与出口按值配对，而不是按线程（DESIGN §9.4）：一到两个键，每个是
-	// tracepoint 字段名或 argN，入口和出口各自按同名读出，值相等的配成一对。
-	// 例如块设备请求 match: [dev, sector]。YAML 中可写成列表或逗号分隔的字符串。
+	// Match pairs latency entries and exits by value instead of by thread (DESIGN §9.4): one or two
+	// keys, each a tracepoint field name or argN, read by the same name at entry and exit; equal values pair.
+	// For block requests, match: [dev, sector]. In YAML, a list or a comma-separated string.
 	Match MatchList `yaml:"match,omitempty"`
 
-	EntryPoint Point      `yaml:"-"` // Validate 填写
-	ExitPoint  Point      `yaml:"-"` // Validate 填写；没有 exit 时为零值
-	MatchKeys  []MatchKey `yaml:"-"` // Validate 填写
+	EntryPoint Point      `yaml:"-"` // set by Validate
+	ExitPoint  Point      `yaml:"-"` // set by Validate; zero without exit
+	MatchKeys  []MatchKey `yaml:"-"` // set by Validate
 }
 
-// MaxMatch 是 match 最多的键数，与 bpf/probe.bpf.c 的 MAX_MATCH 一致。
+// MaxMatch is the most keys match may have, as MAX_MATCH in bpf/probe.bpf.c.
 const MaxMatch = 2
 
-// MatchList 是 match 的写法：YAML 列表，或逗号分隔的字符串。
+// MatchList is how match is written: a YAML list or a comma-separated string.
 type MatchList []string
 
 func (m *MatchList) UnmarshalYAML(n *yaml.Node) error {
@@ -95,7 +97,7 @@ func (m *MatchList) UnmarshalYAML(n *yaml.Node) error {
 	return nil
 }
 
-// MatchKey 是 match 的一个键：参数序号（Arg > 0）或 tracepoint 字段名。
+// MatchKey is one key of match: an argument number (Arg > 0) or a tracepoint field name.
 type MatchKey struct {
 	Arg   int
 	Field string
@@ -123,7 +125,7 @@ func parseMatchKey(s string) (MatchKey, error) {
 	return MatchKey{Field: s}, nil
 }
 
-// matchReadable 检查键能否在探针点 pt 上读出。
+// matchReadable checks that the key can be read at probe point pt.
 func matchReadable(k MatchKey, pt Point) error {
 	if k.Arg > 0 {
 		if !pt.HasArgs() {
@@ -137,36 +139,37 @@ func matchReadable(k MatchKey, pt Point) error {
 	return nil
 }
 
-// Value 描述样本的取值。
+// Value describes what a sample's value is.
 type Value struct {
 	Mode  string `yaml:"mode"`
-	Arg   int    `yaml:"arg,omitempty"`   // mode=arg：参数序号，从 1 开始
-	Field string `yaml:"field,omitempty"` // mode=field：tracepoint 字段名
+	Arg   int    `yaml:"arg,omitempty"`   // mode=arg: the argument number, from 1
+	Field string `yaml:"field,omitempty"` // mode=field: the tracepoint field
 }
 
-// Filter 限定采集范围与取值区间。
+// Filter limits what is recorded and the range of values.
 type Filter struct {
 	PID  uint32 `yaml:"pid,omitempty"`
 	TID  uint32 `yaml:"tid,omitempty"`
-	Comm string `yaml:"comm,omitempty"` // 线程名，精确匹配
-	// Min / Max：取值下限 / 上限（含）。latency 模式写时长（如 1ms），其他模式写整数。
+	Comm string `yaml:"comm,omitempty"` // thread name, exact match
+	// Min / Max: lower / upper bound of values (inclusive). Durations (such as 1ms) in latency mode,
+	// integers otherwise.
 	Min string `yaml:"min,omitempty"`
 	Max string `yaml:"max,omitempty"`
 
-	MinValue uint64 `yaml:"-"` // Validate 填写
-	MaxValue uint64 `yaml:"-"` // Validate 填写；0 表示不限
+	MinValue uint64 `yaml:"-"` // set by Validate
+	MaxValue uint64 `yaml:"-"` // set by Validate; 0 means no limit
 }
 
-// Sampling 控制采样。
+// Sampling controls sampling.
 type Sampling struct {
-	// Every：每 N 次事件记录一次，0 或 1 表示每次都记录。perf 探针由内核按此周期采样，
-	// 0 或 1 表示用该事件的默认采样（见 PerfEvents）。
+	// Every: record one event in N; 0 or 1 records every event. Perf probes are sampled by the kernel
+	// with this period, 0 or 1 meaning the event's default sampling (see PerfEvents).
 	Every uint32 `yaml:"every,omitempty"`
-	// Freq：perf 探针按频率采样（Hz），与 Every 二选一，只用于全部是 perf 探针的 spec。
+	// Freq: sample perf probes by frequency (Hz); exclusive with Every, only for specs of perf probes only.
 	Freq uint64 `yaml:"freq,omitempty"`
 }
 
-// Load 读取并校验 YAML 格式的 ProbeSpec 文件。
+// Load reads and validates a ProbeSpec YAML file.
 func Load(path string) (*ProbeSpec, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -179,7 +182,8 @@ func Load(path string) (*ProbeSpec, error) {
 	return s, nil
 }
 
-// Parse 解析并校验 YAML 格式的 ProbeSpec。未知字段视为错误，以免拼错的字段被悄悄忽略。
+// Parse parses and validates a ProbeSpec in YAML. Unknown fields are errors, so misspelled fields are
+// not silently ignored.
 func Parse(data []byte) (*ProbeSpec, error) {
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
@@ -196,19 +200,19 @@ func Parse(data []byte) (*ProbeSpec, error) {
 	return &s, nil
 }
 
-// OneLiner 是一行式写法的参数，例如
+// OneLiner holds the arguments of the one-line form, e.g.
 //
 //	ufg record 'uprobe:libc:malloc' --value arg1
 //	ufg record kprobe:vfs_fsync_range --exit kretprobe:vfs_fsync_range --value latency
 type OneLiner struct {
-	Entry string // 探针点
-	Exit  string // 可选：出口探针点
-	Value string // count（默认）| latency | argN | retval | field:NAME
-	Name  string // 可选：探针名，默认取符号名
+	Entry string // probe point
+	Exit  string // optional: exit probe point
+	Value string // count (default) | latency | argN | retval | field:NAME
+	Name  string // optional: probe name, the symbol by default
 }
 
-// FromOneLiner 把一行式写法转换为 ProbeSpec 并校验。
-// latency 模式省略 exit 时，对 kprobe / uprobe 自动补上对应的返回探针。
+// FromOneLiner turns the one-line form into a ProbeSpec and validates it.
+// In latency mode without exit, kprobes / uprobes get the matching return probe.
 func FromOneLiner(o OneLiner) (*ProbeSpec, error) {
 	v, err := ParseValue(o.Value)
 	if err != nil {
@@ -226,7 +230,7 @@ func FromOneLiner(o OneLiner) (*ProbeSpec, error) {
 		case KindUprobe:
 			exit = "uretprobe:" + p.Target + ":" + p.Symbol
 		default:
-			// usdt 是函数中间的一个点，没有「对应的返回」，必须显式给出出口（例如 *__done）。
+			// usdt is a point inside a function with no "matching return"; the exit must be given (e.g. *__done)
 			return nil, fmt.Errorf("--value latency needs --exit for %s probes", p.Kind)
 		}
 	}
@@ -241,7 +245,7 @@ func FromOneLiner(o OneLiner) (*ProbeSpec, error) {
 	return s, nil
 }
 
-// ParseValue 解析一行式的 --value：count | latency | argN | retval | field:NAME。
+// ParseValue parses the one-liner's --value: count | latency | argN | retval | field:NAME.
 func ParseValue(s string) (Value, error) {
 	switch s = strings.TrimSpace(s); {
 	case s == "" || s == ModeCount:
@@ -260,7 +264,7 @@ func ParseValue(s string) (Value, error) {
 	return Value{}, fmt.Errorf("--value %q: want count, latency, argN, retval or field:NAME", s)
 }
 
-// Validate 检查 spec 自身是否合法（不涉及运行环境），补全默认值，并填写解析结果
+// Validate checks the spec itself (not against the system), fills in defaults, and sets the parsed results
 // （Probe.EntryPoint / ExitPoint、Filter.MinValue / MaxValue）。
 func (s *ProbeSpec) Validate() error {
 	var errs []error
@@ -318,7 +322,8 @@ func (s *ProbeSpec) Validate() error {
 	if s.Name != "" && !validName(s.Name) {
 		fail("name %q: use letters, digits, '-', '_' and '.'", s.Name)
 	}
-	// 单位没写时按取值模式推导；推导出的单位在每次校验时重算（命令行参数可能改了采样方式）。
+	// Without a unit, derive it from the value mode; a derived unit is recomputed on every validation
+	// (command-line flags may have changed the sampling).
 	if s.Unit == "" || s.unitDerived {
 		s.Unit, s.unitDerived = s.defaultUnit(), true
 	} else if strings.ContainsAny(s.Unit, " \t\n;") {
@@ -351,7 +356,7 @@ func (s *ProbeSpec) Validate() error {
 		s.Sampling.Every = 1
 	}
 	if s.Sampling.Every > 1 && s.Value.Mode != ModeCount {
-		// 跳过的事件无法按取值补偿，只有计数可以乘回去。
+		// Skipped events cannot be compensated for by value; only counts can be multiplied back.
 		fail("sampling.every only works with mode count (other values cannot be scaled back)")
 	}
 	if s.Sampling.Freq > 0 {
@@ -427,12 +432,13 @@ func (s *ProbeSpec) validateProbe(p *Probe) error {
 		x := p.ExitPoint
 		switch entry.Kind {
 		case KindKprobe:
-			// 入口和出口按线程配对，出口通常是同一函数的 kretprobe，也可以是另一个内核点。
+			// entry and exit pair by thread; the exit is usually the same function's kretprobe, but may be
+			// another kernel point
 			if x.Kind != KindKretprobe && x.Kind != KindKprobe && x.Kind != KindTracepoint {
 				return fmt.Errorf("mode latency: exit %s cannot pair with a kernel entry", x)
 			}
 		case KindUprobe, KindUSDT:
-			// 例如 usdt query__start → usdt query__done，或 uprobe 入口 → usdt 出口。
+			// e.g. usdt query__start → usdt query__done, or a uprobe entry → a usdt exit
 			if x.Kind != KindUretprobe && x.Kind != KindUprobe && x.Kind != KindUSDT {
 				return fmt.Errorf("mode latency: exit %s cannot pair with a user entry", x)
 			}
@@ -460,7 +466,7 @@ func (s *ProbeSpec) validateProbe(p *Probe) error {
 	return nil
 }
 
-// threshold 解析 filter.min / max：latency 模式为时长，其他模式为非负整数。
+// threshold parses filter.min / max: durations in latency mode, non-negative integers otherwise.
 func (s *ProbeSpec) threshold(field, v string) (uint64, error) {
 	if v == "" {
 		return 0, nil
@@ -487,7 +493,7 @@ func (s *ProbeSpec) defaultUnit() string {
 	case ModeLatency:
 		return "ns"
 	case ModeCount:
-		// 全部是同一单位的 perf 探针时用它的单位；按频率采样时是样本数。
+		// perf probes that all share a unit use it; sampled by frequency, the unit is samples
 		if s.allPerf() {
 			if s.Sampling.Freq > 0 {
 				return "samples"
@@ -522,8 +528,8 @@ func (s *ProbeSpec) allPerf() bool {
 	return true
 }
 
-// PerfSampling 返回 perf 探针的采样方式：按频率（freq，Hz）或按周期（period，每 N 个事件一次），
-// 两者恰有一个非零。spec 未指定时用事件的默认值。
+// PerfSampling returns how perf probes are sampled: by frequency (freq, Hz) or by period (once every
+// N events); exactly one is non-zero. Without a spec setting, the event's default.
 func (s *ProbeSpec) PerfSampling(p Probe) (freq, period uint64) {
 	e, _ := LookupPerf(p.EntryPoint)
 	switch {
@@ -537,8 +543,8 @@ func (s *ProbeSpec) PerfSampling(p Probe) (freq, period uint64) {
 	return 0, e.DefaultPeriod
 }
 
-// Weight 返回探针每记录一次代表的数值（count 模式）：kprobe 等为 sampling.every，
-// perf 按周期采样时为周期，按频率采样时为 1（一个样本）。
+// Weight returns the value one record of the probe stands for (count mode): sampling.every for
+// kprobes and the like, the period for perf by period, 1 (one sample) for perf by frequency.
 func (s *ProbeSpec) Weight(p Probe) uint64 {
 	if p.EntryPoint.Kind == KindPerf {
 		if _, period := s.PerfSampling(p); period > 0 {
@@ -552,7 +558,7 @@ func (s *ProbeSpec) Weight(p Probe) uint64 {
 	return 1
 }
 
-// validName：探针名与 spec 名会出现在帧名和文件名中，限制为安全字符。
+// validName: probe and spec names appear in frame and file names, so only safe characters.
 func validName(s string) bool {
 	if s == "" || len(s) > 64 {
 		return false
@@ -568,7 +574,7 @@ func validName(s string) bool {
 	return true
 }
 
-// DisplayTitle 返回图的标题：spec 中给出的，或由 spec 推断。
+// DisplayTitle returns the graph title: the spec's, or one inferred from the spec.
 func (s *ProbeSpec) DisplayTitle() string {
 	if s.Title != "" {
 		return s.Title
@@ -583,10 +589,10 @@ func (s *ProbeSpec) DisplayTitle() string {
 	return fmt.Sprintf("Probe %s: %s by stack", s.Name, what)
 }
 
-// RootFrame 返回探针在图中的合成根帧名。
+// RootFrame returns the name of the probe's synthetic root frame in the graph.
 func RootFrame(probe string) string { return "[probe:" + probe + "]" }
 
-// HasPerf 报告 spec 中是否有 perf 探针。
+// HasPerf reports whether the spec has perf probes.
 func (s *ProbeSpec) HasPerf() bool {
 	for _, p := range s.Probes {
 		if p.EntryPoint.Kind == KindPerf {
@@ -596,5 +602,5 @@ func (s *ProbeSpec) HasPerf() bool {
 	return false
 }
 
-// SetUnit 显式设置单位（不再按取值模式推导）。
+// SetUnit sets the unit explicitly (no longer derived from the value mode).
 func (s *ProbeSpec) SetUnit(u string) { s.Unit, s.unitDerived = u, false }

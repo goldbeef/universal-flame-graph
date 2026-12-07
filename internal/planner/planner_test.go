@@ -18,7 +18,8 @@ import (
 	"ufg/internal/spec"
 )
 
-// fakeEnv 构造一个假的 /proc 与 tracefs：两个内核函数、块设备的两个 tracepoint、一个进程的映射。
+// fakeEnv builds a fake /proc and tracefs: two kernel functions, two block tracepoints, and one
+// process's mappings.
 func fakeEnv(t *testing.T) spec.Env {
 	t.Helper()
 	root := t.TempDir()
@@ -40,10 +41,10 @@ func fakeEnv(t *testing.T) spec.Env {
 	return spec.Env{ProcRoot: proc, TracingDirs: []string{tracing}}
 }
 
-// fakeAPI 按顺序返回预先写好的回复，并记下收到的请求。
+// fakeAPI returns canned replies in order and records the requests it gets.
 type fakeAPI struct {
 	mu      sync.Mutex
-	replies []string // chatResponse 的 JSON
+	replies []string // chatResponse JSON
 	reqs    []chatRequest
 	auth    []string
 	status  int
@@ -74,7 +75,7 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Write([]byte(reply))
 }
 
-// toolCalls 生成一条带工具调用的回复。
+// toolCalls makes a reply with tool calls.
 func toolCalls(calls ...[2]string) string {
 	type fn struct {
 		Name      string `json:"name"`
@@ -151,7 +152,7 @@ func TestPlanHappyPath(t *testing.T) {
 	if plan.Rounds != 3 || plan.Usage.Prompt != 300 || plan.Source != "llm:test-model" {
 		t.Errorf("rounds %d usage %+v source %s", plan.Rounds, plan.Usage, plan.Source)
 	}
-	// 请求：鉴权头、模型、工具定义，第一条是 system，用户描述中的主机名已脱敏。
+	// the request: auth header, model, tool definitions; system first, host name redacted in the description
 	r0 := api.reqs[0]
 	if api.auth[0] != "Bearer sk-test" || r0.Model != "test-model" || len(r0.Tools) != len(p.Tools.Defs()) || r0.Messages[0].Role != "system" {
 		t.Errorf("first request: auth %q model %q tools %d", api.auth[0], r0.Model, len(r0.Tools))
@@ -159,7 +160,7 @@ func TestPlanHappyPath(t *testing.T) {
 	if u := r0.Messages[1].Content; !strings.Contains(u, "<host>") || strings.Contains(u, "myhost.example") || !strings.Contains(u, "process 4242") {
 		t.Errorf("user prompt not redacted or missing target: %q", u)
 	}
-	// 第二个请求带回两个工具的结果，按 tool_call_id 对应；tracepoint 列表来自假环境。
+	// the second request carries the two tool results by tool_call_id; the tracepoint list is from the fake env
 	r1 := api.reqs[1].Messages
 	last2 := r1[len(r1)-2:]
 	if last2[0].Role != "tool" || !strings.HasPrefix(last2[0].ToolCallID, "call_search_recipes") || !strings.Contains(last2[0].Content, "block-io-latency") {
@@ -171,7 +172,7 @@ func TestPlanHappyPath(t *testing.T) {
 	if r2 := api.reqs[2].Messages; !strings.Contains(r2[len(r2)-1].Content, "field:sector_t sector") || strings.Contains(r2[len(r2)-1].Content, "common_type") {
 		t.Errorf("format result: %q", r2[len(r2)-1].Content)
 	}
-	// --show-prompt 看到的是发出的消息（system、user、两次的工具结果），不含模型自己的回复。
+	// --show-prompt sees the messages sent (system, user, both tool results), not the model's own replies
 	roles := ""
 	for _, m := range *traced {
 		roles += m.Role[:1]
@@ -196,7 +197,7 @@ func TestPlanRetriesInvalidSpec(t *testing.T) {
 	if plan.Rationale != "fixed" {
 		t.Errorf("rationale %q", plan.Rationale)
 	}
-	// 两次退回的错误都回传给了模型：字段不是整数；函数不存在并给出相近的名字。
+	// both rejections went back to the model: the field is not an integer; the function does not exist, with similar names
 	errs := []string{lastContent(api.reqs[1]), lastContent(api.reqs[2])}
 	if !strings.Contains(errs[0], "submit again") || !strings.Contains(errs[0], "not an integer") {
 		t.Errorf("first rejection: %q", errs[0])
@@ -217,7 +218,7 @@ func TestPlanGivesUp(t *testing.T) {
 		t.Errorf("err %v after %d requests", err, len(api.reqs))
 	}
 
-	// 模型不调用工具：提醒一次，仍不提交时把它的说明交给用户。
+	// the model calls no tool: remind it once, then hand its explanation to the user
 	api = &fakeAPI{replies: []string{textReply("Which process?"), textReply("I need the process name to plan this.")}}
 	p, _ = newPlanner(t, api)
 	_, err = p.Plan(context.Background(), Request{Description: "it is slow"})
@@ -228,7 +229,7 @@ func TestPlanGivesUp(t *testing.T) {
 		t.Errorf("nudge: %q", lastContent(api.reqs[1]))
 	}
 
-	// 调用次数上限。
+	// the call limit
 	loop := toolCalls([2]string{"list_tracepoints", `{}`})
 	api = &fakeAPI{replies: []string{loop, loop, loop}}
 	p, _ = newPlanner(t, api)
@@ -247,13 +248,15 @@ func TestPlanHTTPError(t *testing.T) {
 	}
 }
 
-// TestRedaction：工具结果中的用户目录换成占位符发出去，模型用占位符写的 uprobe 路径换回真实路径。
+// TestRedaction: user directories in tool results go out as placeholders, and uprobe paths the model
+// writes with placeholders are restored.
 func TestRedaction(t *testing.T) {
 	api := &fakeAPI{replies: []string{
 		toolCalls([2]string{"list_process_libs", `{}`}),
 	}}
 	p, _ := newPlanner(t, api)
-	// 第二轮提交用占位符写路径的 spec；目标文件不存在，环境检查会报错，借此确认路径已换回真实值。
+	// the second round submits a spec with a placeholder path; the file does not exist, so the check fails,
+	// which shows the path was restored
 	api.replies = append(api.replies, toolCalls(submit("apiVersion: ufg/v1\nprobes: [{entry: 'uprobe:/home/$USER/app/server:handle'}]\n", "r")))
 	api.replies = append(api.replies, textReply("giving up"), textReply("giving up"))
 	_, _ = p.Plan(context.Background(), Request{Description: "x", PID: 4242})
@@ -261,14 +264,15 @@ func TestRedaction(t *testing.T) {
 	if !strings.Contains(libs, "/home/$USER/app/server") || strings.Contains(libs, "alice") || strings.Contains(libs, "[heap]") || !strings.Contains(libs, "/usr/lib/libc.so.6") {
 		t.Errorf("process libs sent: %q", libs)
 	}
-	// 退回的错误里也不含真实用户名，但它说明检查用的是真实路径（找不到 /home/alice/... 时报的是该路径）。
+	// the returned error has no real user name either, yet shows the check used the real path (it
+	// reports /home/alice/... as not found)
 	rej := lastContent(api.reqs[2])
 	if strings.Contains(rej, "alice") || !strings.Contains(rej, "/home/$USER/app/server") {
 		t.Errorf("rejection: %q", rej)
 	}
 
 	r := &Redactor{}
-	r.Add("ab", "X") // 太短，不替换
+	r.Add("ab", "X") // too short, not replaced
 	r.Add("/home/bob/", "/home/$USER/")
 	r.Add("bobhost", "<host>")
 	in := "ab /home/bob/x on bobhost"
@@ -316,7 +320,7 @@ func TestTools(t *testing.T) {
 	if out, isErr := (&Tools{Env: fakeEnv(t)}).Run("list_process_libs", `{}`); !isErr || !strings.Contains(out, "--pid") {
 		t.Errorf("libs without pid: %q", out)
 	}
-	// 所有工具定义都是合法的 JSON Schema 对象，名字不重复。
+	// all tool definitions are valid JSON Schema objects with unique names
 	seen := map[string]bool{}
 	for _, d := range tools.Defs() {
 		if seen[d.Function.Name] || d.Function.Parameters["type"] != "object" || d.Function.Description == "" {

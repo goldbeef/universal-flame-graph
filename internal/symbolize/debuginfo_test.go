@@ -8,7 +8,8 @@ import (
 	"testing"
 )
 
-// testdata/debuginfo 由 gen.sh 生成：lib.so 已 strip，hidden_fn 只存在于 lib.so.debug 的 .symtab 中。
+// testdata/debuginfo is made by gen.sh: lib.so is stripped, and hidden_fn exists only in the .symtab of
+// lib.so.debug.
 const (
 	hiddenAddr   = 0x10334
 	exportedAddr = 0x10340
@@ -59,7 +60,7 @@ func TestStrippedFileMetadata(t *testing.T) {
 	}
 }
 
-// TestFindDebugFile 覆盖所有查找位置以及 CRC / build-id 不匹配时的拒绝。
+// TestFindDebugFile covers every lookup location and rejection on CRC / build-id mismatch.
 func TestFindDebugFile(t *testing.T) {
 	ef := loadELF(fixture("lib.so"))
 	if ef.err != nil || len(ef.buildID) == 0 || ef.debugLink == nil {
@@ -69,8 +70,8 @@ func TestFindDebugFile(t *testing.T) {
 	buildIDPath := func(id string) string { return fmt.Sprintf("/dbg/.build-id/%s/%s.debug", id[:2], id[2:]) }
 	cases := []struct {
 		name  string
-		place func(root string)        // 在 root 下放置文件（二进制固定在 root/bin/lib.so）
-		want  func(root string) string // 期望找到的路径，空表示找不到
+		place func(root string)        // places files under root (the binary is always root/bin/lib.so)
+		want  func(root string) string // the path expected, empty for none
 	}{
 		{"same dir",
 			func(r string) { copyFile(t, fixture("lib.so.debug"), r+"/bin/lib.so.debug") },
@@ -109,8 +110,8 @@ func TestFindDebugFile(t *testing.T) {
 		})
 	}
 
-	// build-id 路径上的文件，其自身 build-id 必须与二进制一致：把二进制的 build-id 改掉一个字节，
-	// 再把 lib.so.debug 放到新 build-id 对应的路径上，应当被拒绝。
+	// A file on a build-id path must have the binary's build-id itself: change a byte of the binary's
+	// build-id, put lib.so.debug at the path of the new build-id, and it must be rejected.
 	t.Run("build-id mismatch", func(t *testing.T) {
 		root := t.TempDir()
 		other := append([]byte(nil), ef.buildID...)
@@ -122,14 +123,15 @@ func TestFindDebugFile(t *testing.T) {
 	})
 }
 
-// TestResolveWithDebugFile 通过伪造的 /proc 端到端验证：被 strip 的库经调试文件还原出静态函数名。
+// TestResolveWithDebugFile checks end to end with a fake /proc: a stripped library gets its static
+// function names back through the debug file.
 func TestResolveWithDebugFile(t *testing.T) {
 	root := t.TempDir()
 	bin := root + "/lib/lib.so"
 	copyFile(t, fixture("lib.so"), bin)
 	copyFile(t, fixture("lib.so.debug"), root+"/lib/.debug/lib.so.debug")
 
-	// 按 PT_LOAD 构造一个映射：把包含 hidden_fn 的段（按页对齐）映射到 base。
+	// Build a mapping from PT_LOAD: the segment containing hidden_fn (page-aligned) mapped at base.
 	ef := loadELF(bin)
 	var mapOff, segOff, segVaddr uint64
 	for _, p := range ef.loads {
@@ -140,7 +142,7 @@ func TestResolveWithDebugFile(t *testing.T) {
 	const base = 0x7f0000000000
 	proc := root + "/proc"
 	maps := fmt.Sprintf("%x-%x r-xp %08x 08:01 7 %s\n", base, base+0x20000, mapOff, bin)
-	copyFile(t, fixture("lib.so"), proc+"/7/maps") // 先建目录
+	copyFile(t, fixture("lib.so"), proc+"/7/maps") // creates the directory first
 	if err := os.WriteFile(proc+"/7/maps", []byte(maps), 0o644); err != nil {
 		t.Fatal(err)
 	}

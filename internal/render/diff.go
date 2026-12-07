@@ -8,26 +8,27 @@ import (
 	"ufg/internal/profile"
 )
 
-// DiffOptions 控制差分火焰图。
+// DiffOptions control differential flame graphs.
 type DiffOptions struct {
 	Options
-	// ShapeBefore 按 before 的形状画图（帧宽取 before 的值）：after 中消失的路径仍然可见。
-	// 默认按 after 的形状画，after 中新出现的路径可见。
+	// ShapeBefore draws the graph in the shape of before (frame widths from before), so paths that
+	// disappeared in after stay visible. By default the shape is after's, so new paths are visible.
 	ShapeBefore bool
-	// Normalize 先把 before 按总量缩放到与 after 相同，再比较。两次采集的时长或负载不同时，
-	// 比较的是占比的变化而不是绝对值。
+	// Normalize scales before to after's total first. When the two recordings differ in length or
+	// load, this compares changes in share rather than absolute values.
 	Normalize bool
 }
 
-// DiffSVG 画差分火焰图：形状取一份 profile，每一帧按 after 与 before 的差着色。
-// 差值用帧的总量（含子孙）计算：红色表示 after 中更多，蓝色表示更少，颜色越深变化越大；
-// 两份中都一样的帧接近白色。
+// DiffSVG draws a differential flame graph: the shape comes from one profile, and each frame is
+// colored by the difference between after and before, computed on the frame's total (including
+// descendants). Red means more in after, blue less, darker for bigger changes; frames that are the
+// same in both are nearly white.
 func DiffSVG(w io.Writer, before, after *profile.Profile, opt DiffOptions) error {
 	if before.Unit != after.Unit {
 		return fmt.Errorf("cannot compare %s with %s", before.Unit, after.Unit)
 	}
 	bt, at := before.Total(), after.Total()
-	scale := 1.0 // before 的值乘以 scale 后与 after 比较
+	scale := 1.0 // before values are multiplied by scale before comparing with after
 	if opt.Normalize && bt > 0 && at > 0 {
 		scale = float64(at) / float64(bt)
 	}
@@ -40,15 +41,15 @@ func DiffSVG(w io.Writer, before, after *profile.Profile, opt DiffOptions) error
 	otherVals := map[*profile.Node]uint64{}
 	matchTree(root, profile.BuildTree(other), otherVals)
 
-	// 每一帧的 before / after（before 已缩放）
+	// before / after of each frame (before already scaled)
 	vals := func(n *profile.Node) (b, a float64) {
 		if opt.ShapeBefore {
 			return float64(n.Total) * scale, float64(otherVals[n])
 		}
 		return float64(otherVals[n]) * scale, float64(n.Total)
 	}
-	// 颜色深浅以最大的变化为满格。虚拟的根节点 all 不参与：不缩放时它的变化就是总量之差，
-	// 总会是最大的，会把其他帧的颜色都冲淡。
+	// The biggest change gets the full color. The virtual root "all" is left out: unscaled, its change
+	// is the difference of the totals, always the biggest, which would wash out every other frame.
 	maxDelta := 0.0
 	var walk func(n *profile.Node)
 	walk = func(n *profile.Node) {
@@ -73,7 +74,7 @@ func DiffSVG(w io.Writer, before, after *profile.Profile, opt DiffOptions) error
 	if opt.Title == "" {
 		opt.Title = "Differential Flame Graph"
 		if t, ok := profile.Types[after.Type]; ok {
-			opt.Title = "Differential " + t.Title // 例如 Differential On-CPU Flame Graph
+			opt.Title = "Differential " + t.Title // e.g. Differential On-CPU Flame Graph
 		}
 	}
 	if opt.Subtitle == "" {
@@ -88,13 +89,14 @@ func DiffSVG(w io.Writer, before, after *profile.Profile, opt DiffOptions) error
 		opt.Subtitle += " · widths: " + shapeName + " · red: more in after, blue: less"
 	}
 	if opt.Palette == "" {
-		opt.Palette = "hot" // 只用于 applyDefaults，颜色由 FrameColor 决定
+		opt.Palette = "hot" // only for applyDefaults; FrameColor decides the colors
 	}
 	opt.diff = true
 	return svgTree(w, shape, root, opt.Options)
 }
 
-// matchTree 沿相同的帧路径匹配两棵树，把 other 中对应节点的总量记到 vals[shape 节点]。
+// matchTree walks the two trees along identical frame paths, recording the total of the matching
+// node of other in vals[shape node].
 func matchTree(shape, other *profile.Node, vals map[*profile.Node]uint64) {
 	if other == nil {
 		return
@@ -109,25 +111,25 @@ func matchTree(shape, other *profile.Node, vals map[*profile.Node]uint64) {
 	}
 }
 
-// diffColor：delta > 0 为红，< 0 为蓝，深浅与 |delta| / max 成正比，0 为白色。
+// diffColor: red for delta > 0, blue for < 0, darker in proportion to |delta| / max, white for 0.
 func diffColor(delta, max float64) string {
 	t := 0.0
 	if max > 0 {
 		t = math.Min(1, math.Abs(delta)/max)
 	}
-	light := 255 - 175*t // 变化最大时 80
+	light := 255 - 175*t // 80 at the biggest change
 	if delta >= 0 {
 		return rgb(255, light, light)
 	}
 	return rgb(light, light, 255)
 }
 
-// formatScaled 按 p 的单位格式化一个（可能是缩放后的）值。
+// formatScaled formats a (possibly scaled) value in p's unit.
 func formatScaled(p *profile.Profile, v float64) string {
 	return p.FormatValue(uint64(math.Round(v)))
 }
 
-// signedChange 写出 after 相对 before 的变化，例如 "+12.5%"、"new"、"gone"。
+// signedChange describes the change from before to after, e.g. "+12.5%", "new", "gone".
 func signedChange(a, b float64) string {
 	switch {
 	case b == 0 && a == 0:

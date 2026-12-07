@@ -13,7 +13,8 @@ import (
 
 func init() { register("oncpu", func() Collector { return &onCPU{} }) }
 
-// onCPU 在每个 CPU 上按固定频率触发软件时钟事件，采样当时运行的线程栈（bpf/sampler.bpf.c）。
+// onCPU fires a software clock event on every CPU at a fixed frequency and samples the stack of the
+// running thread (bpf/sampler.bpf.c).
 type onCPU struct {
 	s    *bpfSession
 	opts Options

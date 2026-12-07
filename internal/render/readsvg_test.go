@@ -44,7 +44,7 @@ func TestReadSVGRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := range p.Samples {
-		p.Samples[i].Stack[0].Kind = profile.KindProcess // 像 record 一样：根部是进程帧
+		p.Samples[i].Stack[0].Kind = profile.KindProcess // like record: process frames at the root
 	}
 	q, info, _ := roundTrip(t, p, Options{MinWidth: -1})
 	if got, want := foldedOf(t, q), foldedOf(t, p); got != want {
@@ -59,7 +59,7 @@ func TestReadSVGRoundTrip(t *testing.T) {
 		}
 	}
 
-	// on-CPU：频率也要带回来
+	// on-CPU: the frequency comes back too
 	c, _ := profile.ReadFolded(strings.NewReader("app;_start;main;work 30\napp;_start;main;idle 3\n"), "oncpu")
 	c.Meta[profile.MetaFrequency] = "99Hz"
 	q, _, _ = roundTrip(t, c, Options{})
@@ -68,7 +68,7 @@ func TestReadSVGRoundTrip(t *testing.T) {
 	}
 }
 
-// 很窄的帧被裁掉时，权重算进父帧的 self，总量不变。
+// Frames too narrow to draw count toward the parent's self; the total is unchanged.
 func TestReadSVGPruned(t *testing.T) {
 	p, _ := profile.ReadFolded(strings.NewReader("app;main;big 1000000\napp;main;tiny 1\n"), "oncpu")
 	q, _, svg := roundTrip(t, p, Options{})
@@ -83,7 +83,8 @@ func TestReadSVGPruned(t *testing.T) {
 	}
 }
 
-// 早先生成的 SVG 没有 data-type / data-k 等属性：按标题认类型，从副标题读频率。
+// SVGs made earlier lack data-type / data-k and the like: the type comes from the title, the frequency
+// from the subtitle.
 func TestReadSVGOld(t *testing.T) {
 	c, _ := profile.ReadFolded(strings.NewReader("app;_start;main;work_[k] 30\n"), "oncpu")
 	c.Meta[profile.MetaFrequency] = "99Hz"

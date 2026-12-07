@@ -1,4 +1,4 @@
-// Package render 把 profile.Profile 渲染为 folded、SVG 等格式。
+// Package render renders a profile.Profile as folded, SVG and other formats.
 package render
 
 import (
@@ -10,10 +10,10 @@ import (
 	"ufg/internal/profile"
 )
 
-// Formats 列出支持的输出格式（交互式 HTML 在路线图中，见 DESIGN.md §11）。
+// Formats lists the supported output formats (interactive HTML is on the roadmap, see DESIGN.md §11).
 var Formats = []string{"svg", "folded", "pprof"}
 
-// FormatFromPath 按扩展名推断输出格式，无法推断时返回 svg。
+// FormatFromPath infers the output format from the extension, svg when it cannot tell.
 func FormatFromPath(path string) string {
 	lower := strings.ToLower(path)
 	if strings.HasSuffix(lower, ".pb.gz") {
@@ -29,7 +29,7 @@ func FormatFromPath(path string) string {
 	}
 }
 
-// Write 以指定格式输出 profile。
+// Write writes the profile in the given format.
 func Write(w io.Writer, p *profile.Profile, format string, opt Options) error {
 	switch format {
 	case "svg":

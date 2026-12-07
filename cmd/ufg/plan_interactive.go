@@ -21,9 +21,11 @@ import (
 	"ufg/internal/spec"
 )
 
-// planInteractive 是 ufg plan -i：模型可以先提问；方案交出后由用户确认、提修改意见或手工编辑，
-// 直到采用（y）或放弃（q）。返回采用的方案；放弃时返回 nil。中途按 Ctrl-C 会保存最后一份通过校验的方案。
-// seed 非空时从这个（关键词匹配到的）配方开始：先显示它，不调用模型；提修改意见时才交给模型。
+// planInteractive is ufg plan -i: the model may ask questions first; once it submits a plan, the
+// user accepts it (y), asks for changes, edits it by hand, or quits (q). It returns the accepted
+// plan, or nil if the user quit. Ctrl-C saves the last plan that passed validation.
+// With a non-nil seed (a recipe the keyword matcher picked), that recipe is the first plan, shown
+// without calling the model; the model is only asked once the user requests changes.
 func planInteractive(pl *planner.LLMPlanner, req planner.Request, text, out string, seed *recipe.Recipe, matched []string) (*planner.Plan, error) {
 	in := bufio.NewReader(os.Stdin)
 	readLine := func() (string, error) {
@@ -34,7 +36,7 @@ func planInteractive(pl *planner.LLMPlanner, req planner.Request, text, out stri
 		return strings.TrimSpace(line), nil
 	}
 	pl.Ask = func(q string, options []string) (string, error) {
-		fmt.Fprintf(os.Stderr, "\n模型提问：%s\n", q)
+		fmt.Fprintf(os.Stderr, "\nThe model asks: %s\n", q)
 		for i, o := range options {
 			fmt.Fprintf(os.Stderr, "  %d) %s\n", i+1, o)
 		}
@@ -49,7 +51,7 @@ func planInteractive(pl *planner.LLMPlanner, req planner.Request, text, out stri
 		return a, nil
 	}
 
-	// Ctrl-C：保存最后一份通过校验的方案再退出
+	// Ctrl-C: save the last plan that passed validation, then exit
 	var mu sync.Mutex
 	var last *planner.Plan
 	sig := make(chan os.Signal, 1)
@@ -86,7 +88,7 @@ func planInteractive(pl *planner.LLMPlanner, req planner.Request, text, out stri
 	var plan *planner.Plan
 	var err error
 	if seed != nil {
-		why := fmt.Sprintf("关键词匹配到配方 %s（%s）：%s", seed.Name, strings.Join(matched, ", "), seed.Summary)
+		why := fmt.Sprintf("The keyword matcher picked recipe %s (%s): %s", seed.Name, strings.Join(matched, ", "), seed.Summary)
 		if plan, err = s.CheckRecipe(seed.Name, nil, why); err != nil {
 			return nil, err
 		}
@@ -98,9 +100,9 @@ func planInteractive(pl *planner.LLMPlanner, req planner.Request, text, out stri
 		setLast(plan)
 		showPlan(plan, s)
 		if plan.Spec != nil {
-			fmt.Fprint(os.Stderr, "\n[y] 采用  [e] 编辑 YAML  [q] 放弃  或直接输入修改意见\n> ")
-		} else { // 内置火焰图没有 YAML 可编辑
-			fmt.Fprint(os.Stderr, "\n[y] 采用  [q] 放弃  或直接输入修改意见\n> ")
+			fmt.Fprint(os.Stderr, "\n[y] accept  [e] edit the YAML  [q] quit  or type the changes you want\n> ")
+		} else { // a builtin flame graph has no YAML to edit
+			fmt.Fprint(os.Stderr, "\n[y] accept  [q] quit  or type the changes you want\n> ")
 		}
 		a, err := readLine()
 		if err != nil {
@@ -115,7 +117,7 @@ func planInteractive(pl *planner.LLMPlanner, req planner.Request, text, out stri
 			return nil, nil
 		case "e", "edit":
 			if plan.Spec == nil {
-				fmt.Fprintf(os.Stderr, "A builtin flame graph has no YAML to edit; type the change instead (e.g. \"只看 D 状态\", \"采样频率改成 199\").\n")
+				fmt.Fprintf(os.Stderr, "A builtin flame graph has no YAML to edit; type the change instead (e.g. \"only the D state\", \"sample at 199 Hz\").\n")
 				continue
 			}
 			if plan.Kind == planner.KindRecipe {
@@ -150,7 +152,7 @@ func planInteractive(pl *planner.LLMPlanner, req planner.Request, text, out stri
 	}
 }
 
-// showPlan 把方案列成表：每个探针的类型与名字、取值、过滤条件，再附上理由与警告。
+// showPlan shows a plan as a table (each probe's type and name, value, filters), then the rationale and warnings.
 func showPlan(p *planner.Plan, s *planner.Session) {
 	usage, calls := s.Usage()
 	fmt.Fprintf(os.Stderr, "\nPlan (%s; %d model calls, %d+%d tokens so far)\n", p.Source, calls, usage.Prompt, usage.Completion)
@@ -163,7 +165,8 @@ func showPlan(p *planner.Plan, s *planner.Session) {
 	}
 }
 
-// describePlan 按方案的形式显示：内置火焰图的类型与参数、配方的名字与参数（及展开后的探针）、自定义探针。
+// describePlan shows a plan by its kind: a builtin graph with its flags, a recipe with its params (and
+// the expanded probes), or custom probes.
 func describePlan(p *planner.Plan) string {
 	var b strings.Builder
 	switch p.Kind {
@@ -199,7 +202,7 @@ func describePlan(p *planner.Plan) string {
 	return b.String()
 }
 
-// probeTable 把探针列成表：每个探针的名字、类型、入口、出口、配对键，下面是取值与过滤条件。
+// probeTable lists the probes: name, kind, entry, exit and match keys of each, then the value and filters.
 func probeTable(sp *spec.ProbeSpec) string {
 	var b strings.Builder
 	tw := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
@@ -239,7 +242,7 @@ func probeTable(sp *spec.ProbeSpec) string {
 	if sp.Filter.Max != "" {
 		f = append(f, "max="+sp.Filter.Max)
 	}
-	if sp.Sampling.Every > 1 { // 1 是默认值
+	if sp.Sampling.Every > 1 { // 1 is the default
 		f = append(f, fmt.Sprintf("every=%d", sp.Sampling.Every))
 	}
 	if sp.Sampling.Freq > 0 {
@@ -251,7 +254,7 @@ func probeTable(sp *spec.ProbeSpec) string {
 	return b.String() + "  " + v + "\n"
 }
 
-// editText 用 $VISUAL / $EDITOR（默认 vi）编辑一段文本。
+// editText edits text with $VISUAL / $EDITOR (vi by default).
 func editText(text string) (string, error) {
 	f, err := os.CreateTemp("", "ufg-plan-*.yaml")
 	if err != nil {
@@ -270,7 +273,7 @@ func editText(text string) (string, error) {
 	if editor == "" {
 		editor = "vi"
 	}
-	args := strings.Fields(editor) // 例如 "code -w"
+	args := strings.Fields(editor) // e.g. "code -w"
 	cmd := exec.Command(args[0], append(args[1:], f.Name())...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	if err := cmd.Run(); err != nil {

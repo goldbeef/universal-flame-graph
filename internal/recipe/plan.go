@@ -7,50 +7,52 @@ import (
 	"unicode/utf8"
 )
 
-// Candidate 是规划结果中的一个配方。
+// Candidate is a recipe in a planning result.
 type Candidate struct {
 	Recipe   *Recipe
 	Score    float64
-	Matched  []string // 命中的关键词
-	specific bool     // 至少命中一个具体（非泛泛）的关键词
+	Matched  []string // the keywords that matched
+	specific bool     // at least one specific (not generic) keyword matched
 }
 
-// genericWords 是几乎对每个性能问题都成立的词：它们只说明「有问题」，不说明是哪类问题。
-// 命中时只算一半分，并且单凭它们不会直接选中配方（例如「数据库提交时偶尔卡顿」不应因为
-// 「卡顿」就选中内存回收）。
+// genericWords fit almost any performance problem: they say there is a problem, not which kind. They
+// score half, and never pick a recipe on their own (e.g. "数据库提交时偶尔卡顿", "database commits
+// sometimes stall", must not pick memory reclaim just because of 卡顿, "stall").
 var genericWords = map[string]bool{
 	"慢": true, "卡": true, "卡顿": true, "卡住": true, "停顿": true, "延迟": true, "耗时": true, "等待": true,
 	"高": true, "性能": true, "热点": true, "负载": true, "占用": true, "增长": true,
 	"slow": true, "latency": true, "stall": true, "wait": true, "hot": true, "perf": true, "growth": true,
 }
 
-// Plan 是 RecipePlanner 的结果：把一句描述匹配到配方（不依赖大模型，DESIGN §9.4）。
+// Plan is the result of the RecipePlanner: a description matched to recipes (no model, DESIGN §9.4).
 type Plan struct {
-	// Chosen 非空表示有一个配方明显胜出；否则看 Candidates（可能为空：完全没命中）。
+	// Chosen is set when one recipe clearly wins; otherwise see Candidates (empty: nothing matched).
 	Chosen     *Candidate
-	Candidates []Candidate // 按分数从高到低，最多 3 个
-	Ignored    []string    // 因为否定（如「CPU 不高」）没有参与匹配的小句
-	all        []Candidate // 命中任何关键词的配方（不设分数线），按分数排序
+	Candidates []Candidate // best first, at most 3
+	Ignored    []string    // clauses left out of matching because they are negated (e.g. "CPU 不高")
+	all        []Candidate // recipes matching any keyword (no threshold), best first
 }
 
-// Search 返回命中任何关键词的全部配方，按分数排序。与 PlanFor 不同，没有分数线：
-// 搜索是用户（或模型）主动查找，「锁」这样的单字也应当找到 futex-wait；分数线只用来
-// 决定 ufg plan 是否替用户选配方。
+// Search returns every recipe that matches any keyword, best first. Unlike PlanFor there is no
+// threshold: a search is the user (or the model) looking on purpose, and a single character such as
+// 锁 (lock) should find futex-wait; the threshold only decides whether ufg plan picks a recipe itself.
 func Search(text string) []Candidate { return PlanFor(text).all }
 
 const (
-	asciiWordWeight = 2   // 一个英文词约等于两个汉字的信息量
-	minScore        = 2   // 低于它视为没有命中
-	leadRatio       = 1.5 // 第一名至少是第二名的这么多倍才直接选中
+	asciiWordWeight = 2   // an English word carries about as much as two Chinese characters
+	minScore        = 2   // below this counts as no match
+	leadRatio       = 1.5 // the best must beat the second by this factor to be picked
 	maxCandidates   = 3
 )
 
-// PlanFor 按关键词给每个配方打分并选择。
+// PlanFor scores every recipe by keyword and picks one.
 //
-// 中文关键词按子串匹配，分数是字数（越长越具体）；英文关键词按单词匹配（不少于 4 个字母的
-// 词允许词尾变化，如 retransmits 匹配 retransmit），每个词 2 分。配方名中的单词也算关键词。
-// 泛泛的词（genericWords）只算一半，并且最高分的配方至少命中一个具体的关键词才直接选中。
-// 否定的小句（「CPU 不高」「不是锁的问题」，见 negation.go）先去掉，不参与匹配。
+// Chinese keywords match as substrings and score their length in characters (longer is more
+// specific); English keywords match whole words (keywords of 4+ letters allow suffixes, so
+// retransmits matches retransmit), 2 points per word. The words of the recipe name count as
+// keywords too. Generic words (genericWords) score half, and the best recipe must match at least
+// one specific keyword to be picked. Negated clauses ("CPU 不高", "not a lock problem", see
+// negation.go) are removed before matching.
 func PlanFor(text string) Plan {
 	text, ignored := dropNegated(strings.ToLower(text))
 	words := asciiWords(text)
@@ -109,7 +111,7 @@ func keywordScore(kw, text string, words []string) float64 {
 		if len(kwWords) == 0 {
 			return 0
 		}
-		// 多词关键词（如 page fault）要求连续出现。
+		// multi-word keywords (such as page fault) must appear in sequence
 		for i := 0; i+len(kwWords) <= len(words); i++ {
 			ok := true
 			for j, w := range kwWords {
@@ -130,9 +132,9 @@ func keywordScore(kw, text string, words []string) float64 {
 	return 0
 }
 
-// wordMatches：完全相同，或关键词不少于 4 个字母且是该词的前缀、多出的部分不超过 4 个字母
-// （retransmits ≈ retransmit，faults ≈ fault，contended ≈ contend）。拼写变了的不算：
-// retransmission 不以 retransmit 开头。
+// wordMatches: equal, or the keyword has 4+ letters and is a prefix of the word with at most 4 extra
+// letters (retransmits ≈ retransmit, faults ≈ fault, contended ≈ contend). Changed spellings do not
+// count: retransmission does not start with retransmit.
 func wordMatches(word, kw string) bool {
 	if word == kw {
 		return true
@@ -140,7 +142,8 @@ func wordMatches(word, kw string) bool {
 	return len(kw) >= 4 && strings.HasPrefix(word, kw) && len(word)-len(kw) <= 4
 }
 
-// asciiWords 取出文本中的英文单词与数字（小写），中文等其他字符作为分隔。
+// asciiWords extracts the English words and numbers of the text (lowercased); other characters,
+// Chinese included, separate them.
 func asciiWords(s string) []string {
 	return strings.FieldsFunc(s, func(r rune) bool {
 		return r > unicode.MaxASCII || !(unicode.IsLetter(r) || unicode.IsDigit(r) || r == '/')

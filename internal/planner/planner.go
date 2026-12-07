@@ -1,9 +1,12 @@
-// Package planner 是大模型规划器（DESIGN §9.5）：把一句自然语言描述翻译成 ProbeSpec。
+// Package planner is the model planner (DESIGN §9.5): it turns a natural-language description into
+// a recording plan: a builtin graph, a recipe, or a ProbeSpec.
 //
-// 模型只输出 ProbeSpec（经 submit_plan 工具），绝不生成 BPF 代码；它通过只读工具查询本机的
-// 真实环境（内核函数、tracepoint、BTF 签名、ELF 符号、配方库），提交的 spec 走与手写 spec
-// 相同的校验（spec.Parse + Env.Check），失败时把错误回传给模型重试。发送的内容先脱敏：
-// 主机名与路径中的用户名换成占位符，模型提交的 spec 再换回来。
+// The model only submits plans (through the submit_plan tool) and never writes BPF code. It looks
+// up the real environment of this machine with read-only tools (kernel functions, tracepoints, BTF
+// signatures, ELF symbols, the recipe library); submitted specs go through the same checks as
+// hand-written ones (spec.Parse + Env.Check), and failures go back to the model to retry. Messages
+// are redacted first: the host name and user names in paths become placeholders, which are restored
+// in what the model submits.
 package planner
 
 import (
@@ -22,26 +25,27 @@ import (
 	"ufg/internal/spec"
 )
 
-// Chatter 是对话接口，由 *Client 实现；测试中可替换。
+// Chatter is the chat interface, implemented by *Client; tests can replace it.
 type Chatter interface {
 	Chat(ctx context.Context, msgs []Message, tools []ToolDef) (Message, string, Usage, error)
 }
 
-// Request 是一次规划请求。
+// Request is one planning request.
 type Request struct {
 	Description string
-	PID         uint32 // 目标进程，0 表示全系统
-	Kernel      string // 内核版本（uname -r）
+	PID         uint32 // the target process; 0 for the whole system
+	Kernel      string // kernel release (uname -r)
 	Arch        string // GOARCH
-	BTF         bool   // /sys/kernel/btf/vmlinux 是否存在
+	BTF         bool   // whether /sys/kernel/btf/vmlinux exists
 	Root        bool
 }
 
-// Plan 是规划结果，三种形式之一（Kind）：
+// Plan is the result of planning, one of three kinds (Kind):
 //
-//	builtin  内置火焰图：Builtin 是类型，Args 是 record 参数（类型在前）
-//	recipe   配方：Recipe、Params；基于探针的配方 Spec 是展开后的 spec，指向内置图的配方 Builtin/Args 同上
-//	spec     自定义探针：Spec、SpecYAML
+//	builtin  a builtin flame graph: Builtin is the type, Args record's arguments (the type first)
+//	recipe   a recipe: Recipe, Params; Spec is the expanded spec of probe-based recipes, and recipes
+//	         that are builtin graphs set Builtin/Args as above
+//	spec     custom probes: Spec, SpecYAML
 type Plan struct {
 	Kind      string
 	Builtin   string
@@ -49,34 +53,36 @@ type Plan struct {
 	Recipe    string
 	Params    map[string]string
 	Spec      *spec.ProbeSpec
-	SpecYAML  string // kind spec：模型提交（已换回脱敏占位符）并通过校验的 spec 原文
+	SpecYAML  string // kind spec: the spec text the model submitted (placeholders restored) that passed the checks
 	Rationale string
-	Warnings  []spec.Finding // 环境检查的警告（错误会被退回模型，不会出现在这里）
+	Warnings  []spec.Finding // warnings from the environment check (errors go back to the model, never here)
 	Source    string         // "llm:<model>"
-	Usage     Usage          // 累计 token
-	Rounds    int            // 模型调用次数
+	Usage     Usage          // tokens so far
+	Rounds    int            // model calls
 }
 
-// LLMPlanner 驱动模型与工具的循环。
+// LLMPlanner drives the loop between the model and the tools.
 type LLMPlanner struct {
 	Chat  Chatter
-	Model string // 只用于 Plan.Source
+	Model string // only for Plan.Source
 	Tools *Tools
-	// MaxRounds 是模型调用次数上限；MaxInvalid 是提交未通过校验的次数上限（DESIGN：最多 3 轮）。
+	// MaxRounds caps the model calls; MaxInvalid caps submissions that fail the checks (DESIGN: 3).
 	MaxRounds, MaxInvalid int
-	// Trace 非空时收到每条发出的消息（脱敏后），用于 --show-prompt。
+	// Trace, when set, receives every message sent (after redaction), for --show-prompt.
 	Trace func(Message)
-	// Progress 非空时收到每一轮的进度：开始等模型、模型回复了（耗时、token、调用了哪些工具）、
-	// 工具执行完。推理模型一轮常要十几秒到一分钟，没有进度时看起来像卡住了。
+	// Progress, when set, receives each round's progress: waiting for the model, the reply (time,
+	// tokens, tools called), tools done. A reasoning model often takes ten seconds to a minute per
+	// round, which looks like a hang without progress.
 	Progress func(ProgressEvent)
-	// Redactor 为 nil 时用 DefaultRedactor()。
+	// Redactor defaults to DefaultRedactor() when nil.
 	Redactor *Redactor
-	// Ask 非空时为交互模式：模型可以调用 ask_user 向用户提问（以及用文字提问），由 Ask 取得回答；
-	// options 可以为空。
+	// Ask, when set, makes the session interactive: the model may ask the user questions with
+	// ask_user (or in plain text), and Ask gets the answer; options may be empty.
 	Ask func(question string, options []string) (string, error)
 }
 
-// ErrNoPlan 表示模型没有给出方案（例如认为描述不足以规划）；Error() 带上模型的说明。
+// ErrNoPlan means the model gave no plan (e.g. it found the description too vague); Error() includes
+// the model's explanation.
 var ErrNoPlan = errors.New("the model did not submit a plan")
 
 const systemPrompt = `You plan eBPF profiling sessions for ufg, a flame graph tool. The user describes a performance problem; you answer with a plan by calling submit_plan. ufg records a stack at each event and draws a flame graph whose width is the chosen value.
@@ -113,20 +119,22 @@ Rules: mode arg needs a kprobe or uprobe entry (argN from get_function_signature
 Pitfalls: on newer kernels syscalls:sys_enter_* events that copy user buffers (e.g. sys_enter_write) miss most events in BPF; prefer sys_exit_*, raw_syscalls:sys_enter or a kprobe. pid/tid filtering comes from the command line (-p/-t), not from the spec.
 The process, library and file paths you see may contain the placeholders <host> and $USER; keep them as they are in the spec.`
 
-// Plan 运行一次性的规划：模型可以多次调用查询工具，交出第一份通过校验的方案即结束。
+// Plan runs one-shot planning: the model may call the lookup tools many times; the first plan that
+// passes the checks ends it.
 func (p *LLMPlanner) Plan(ctx context.Context, req Request) (*Plan, error) {
 	return p.Start(req).Next(ctx)
 }
 
-// Session 是一次规划对话。交互模式（LLMPlanner.Ask 非空）下，模型可以先向用户提问；
-// 交出方案后用户可以提修改意见（Revise）或手工编辑（Check + Edited），对话在同一上下文中继续。
+// Session is one planning conversation. In interactive mode (LLMPlanner.Ask set) the model may ask the
+// user questions first; after a plan, the user may ask for changes (Revise) or edit it by hand
+// (Check + Edited), and the conversation continues in the same context.
 type Session struct {
 	p     *LLMPlanner
 	req   Request
 	red   *Redactor
 	msgs  []Message
 	sent  int
-	note  string // 下一条用户消息之前要告诉模型的事（例如用户手工改过 spec）
+	note  string // to tell the model before the next user message (e.g. the user edited the spec)
 	usage Usage
 	calls int
 }
@@ -137,7 +145,7 @@ This is an interactive session: the user is at a terminal.
 - If the description is ambiguous in a way that changes which probes to use (which process, which operation, which kind of latency), call ask_user with one short question and a few options. Ask at most two questions before the first plan; prefer finding facts with the tools over asking.
 - After submit_plan is accepted, the user reviews the plan and may ask for changes (another probe type, other probe points, a different value or filter). Then revise the spec and call submit_plan again with the complete new spec.`
 
-// Start 开始一次规划对话。
+// Start starts a planning conversation.
 func (p *LLMPlanner) Start(req Request) *Session {
 	red := p.Redactor
 	if red == nil {
@@ -153,10 +161,10 @@ func (p *LLMPlanner) Start(req Request) *Session {
 	}}
 }
 
-// Usage 返回本次对话累计的 token 与模型调用次数。
+// Usage returns the tokens and model calls of the conversation so far.
 func (s *Session) Usage() (Usage, int) { return s.usage, s.calls }
 
-// Revise 把用户对方案的修改意见加入对话；之后调用 Next 得到修改后的方案。
+// Revise adds the user's requested changes to the conversation; call Next for the revised plan.
 func (s *Session) Revise(feedback string) {
 	s.msgs = append(s.msgs, Message{Role: "user", Content: s.red.Redact(s.note +
 		"The user reviewed the plan and asks for changes:\n" + strings.TrimSpace(feedback) +
@@ -164,12 +172,13 @@ func (s *Session) Revise(feedback string) {
 	s.note = ""
 }
 
-// Edited 记下用户手工改过的 spec（已用 Check 校验过）；在下一次 Revise 时告诉模型，修改在它的基础上进行。
+// Edited records a spec the user edited by hand (already checked with Check); the next Revise tells
+// the model to build on it.
 func (s *Session) Edited(specYAML string) {
 	s.note = "The user edited the plan by hand; the current spec is:\n" + specYAML + "\n\n"
 }
 
-// Check 不经过模型，校验一份 spec（例如用户手工编辑的），通过时返回方案。
+// Check checks a spec without the model (e.g. one the user edited) and returns a plan if it passes.
 func (s *Session) Check(specYAML, rationale string) (*Plan, error) {
 	sp, findings, errText := s.validate(specYAML)
 	if errText != "" {
@@ -179,7 +188,7 @@ func (s *Session) Check(specYAML, rationale string) (*Plan, error) {
 		Source: "llm:" + s.p.Model + " (edited by hand)", Usage: s.usage, Rounds: s.calls}, nil
 }
 
-// Next 让对话继续，直到模型交出一份通过校验的方案。
+// Next continues the conversation until the model submits a plan that passes the checks.
 func (s *Session) Next(ctx context.Context) (*Plan, error) {
 	p := s.p
 	maxRounds, maxInvalid := p.MaxRounds, p.MaxInvalid
@@ -222,11 +231,11 @@ func (s *Session) Next(ctx context.Context) (*Plan, error) {
 		}
 		reply.Role = "assistant"
 		s.msgs = append(s.msgs, reply)
-		s.sent = len(s.msgs) // 模型自己的回复不算「发送」
+		s.sent = len(s.msgs) // the model's own replies do not count as "sent"
 		if len(reply.ToolCalls) == 0 {
 			text := strings.TrimSpace(reply.Content)
 			if p.Ask != nil && text != "" {
-				// 交互模式：模型用文字提问或说明，交给用户回答
+				// interactive: the model asked or explained in plain text; let the user answer
 				answer, err := p.Ask(s.red.Restore(text), nil)
 				if err != nil {
 					return nil, err
@@ -234,7 +243,7 @@ func (s *Session) Next(ctx context.Context) (*Plan, error) {
 				s.msgs = append(s.msgs, Message{Role: "user", Content: s.red.Redact(answer)})
 				continue
 			}
-			// 模型直接回答而没有提交方案：提醒一次，再不提交就把它的说明交给用户。
+			// the model answered without submitting a plan: remind it once, then hand its explanation to the user
 			if nudged {
 				return nil, fmt.Errorf("%w: %s", ErrNoPlan, text)
 			}
@@ -242,7 +251,7 @@ func (s *Session) Next(ctx context.Context) (*Plan, error) {
 			s.msgs = append(s.msgs, Message{Role: "user", Content: "Please call submit_plan with a ProbeSpec. If the description is too vague to plan, submit the most likely useful spec and say what you assumed in the rationale."})
 			continue
 		}
-		// 每个工具调用都要有回复（对话之后还要继续），所以先处理完这一轮的全部调用
+		// every tool call needs a reply (the conversation may go on), so handle all of this round's calls first
 		var accepted *Plan
 		var lastErr string
 		var toolTime time.Duration
@@ -308,7 +317,7 @@ func (s *Session) Next(ctx context.Context) (*Plan, error) {
 	return nil, fmt.Errorf("no valid plan after %d model calls", maxRounds)
 }
 
-// flush 把尚未发出的消息交给 Trace（--show-prompt）。
+// flush hands the messages not yet sent to Trace (--show-prompt).
 func (s *Session) flush() {
 	if s.p.Trace != nil {
 		for _, m := range s.msgs[s.sent:] {
@@ -318,7 +327,7 @@ func (s *Session) flush() {
 	s.sent = len(s.msgs)
 }
 
-// submit 校验模型提交的方案；通过时返回方案，否则返回给模型的错误说明。
+// submit checks a plan the model submitted: it returns the plan, or an error text for the model.
 func (s *Session) submit(argsJSON string) (*Plan, string) {
 	var a struct {
 		Kind      string            `json:"kind"`
@@ -371,7 +380,8 @@ func (s *Session) submit(argsJSON string) (*Plan, string) {
 	return plan, ""
 }
 
-// recipePlan 校验配方与参数：内核版本、参数，基于探针的配方再按本机环境检查展开后的 spec。
+// recipePlan checks a recipe and its params: kernel version, params, and for probe-based recipes the
+// expanded spec against this machine.
 func (s *Session) recipePlan(name string, params map[string]string) (*Plan, string) {
 	r, err := recipe.Get(name)
 	if err != nil {
@@ -401,12 +411,13 @@ func (s *Session) recipePlan(name string, params map[string]string) (*Plan, stri
 	return p, ""
 }
 
-// SeedRecipe 把不经模型得到的配方方案（关键词匹配）作为对话的起点：之后的修改意见会带上它。
+// SeedRecipe makes a recipe plan obtained without the model (by keyword) the starting point of the
+// conversation: the next change request mentions it.
 func (s *Session) SeedRecipe(p *Plan, summary string) {
 	s.note = fmt.Sprintf("ufg's keyword matcher picked recipe %s (%s) without asking you; the user reviewed it.\n\n", p.Recipe, summary)
 }
 
-// CheckRecipe 不经过模型，校验一个配方方案（例如关键词匹配到的配方）。
+// CheckRecipe checks a recipe plan without the model (e.g. a keyword-matched recipe).
 func (s *Session) CheckRecipe(name string, params map[string]string, rationale string) (*Plan, error) {
 	p, errText := s.recipePlan(name, params)
 	if errText != "" {
@@ -416,7 +427,7 @@ func (s *Session) CheckRecipe(name string, params map[string]string, rationale s
 	return p, nil
 }
 
-// validate 解析并按本机环境检查 spec；不通过时返回错误说明（未脱敏）。
+// validate parses a spec and checks it against this machine, returning an error text (not redacted).
 func (s *Session) validate(y string) (*spec.ProbeSpec, []spec.Finding, string) {
 	sp, err := spec.Parse([]byte(y))
 	if err != nil {
@@ -451,7 +462,7 @@ func userPrompt(req Request) string {
 	return b.String()
 }
 
-// NewRequest 按本机环境填好请求的环境信息。
+// NewRequest fills in a request with this machine's environment.
 func NewRequest(desc string, pid uint32) Request {
 	r := Request{Description: desc, PID: pid, Arch: runtime.GOARCH, Root: os.Geteuid() == 0}
 	if b, err := os.ReadFile("/proc/sys/kernel/osrelease"); err == nil {
@@ -462,12 +473,13 @@ func NewRequest(desc string, pid uint32) Request {
 	return r
 }
 
-// Redactor 把发送给模型的文本中的主机名与用户名换成占位符，并能把模型的输出换回来。
+// Redactor replaces the host name and user names in text sent to the model with placeholders, and
+// restores them in the model's output.
 type Redactor struct {
-	pairs [][2]string // {真实值, 占位符}，按真实值长度从长到短
+	pairs [][2]string // {real value, placeholder}, longest real value first
 }
 
-// DefaultRedactor 用本机的主机名与当前用户名（以及 SUDO_USER）构造脱敏器。
+// DefaultRedactor redacts this machine's host name and the current user (and SUDO_USER).
 func DefaultRedactor() *Redactor {
 	var r Redactor
 	if h, err := os.Hostname(); err == nil {
@@ -490,7 +502,7 @@ func currentUser() string {
 	return ""
 }
 
-// Add 增加一对替换；太短的值（少于 3 个字符）不替换，免得误伤普通单词。
+// Add adds a replacement; values shorter than 3 characters are skipped so ordinary words survive.
 func (r *Redactor) Add(real, placeholder string) {
 	if len(real) < 3 {
 		return
@@ -506,7 +518,7 @@ func (r *Redactor) Add(real, placeholder string) {
 	}
 }
 
-// Redact 把真实值换成占位符。
+// Redact replaces real values with placeholders.
 func (r *Redactor) Redact(s string) string {
 	for _, p := range r.pairs {
 		s = strings.ReplaceAll(s, p[0], p[1])
@@ -514,7 +526,7 @@ func (r *Redactor) Redact(s string) string {
 	return s
 }
 
-// Restore 把占位符换回真实值。
+// Restore replaces placeholders with the real values.
 func (r *Redactor) Restore(s string) string {
 	for _, p := range r.pairs {
 		s = strings.ReplaceAll(s, p[1], p[0])
@@ -522,24 +534,24 @@ func (r *Redactor) Restore(s string) string {
 	return s
 }
 
-// 进度事件的阶段。
+// Phases of progress events.
 const (
-	PhaseWaiting = "waiting" // 开始等模型回复
-	PhaseReply   = "reply"   // 模型回复了
-	PhaseFailed  = "failed"  // 调用出错（错误另行返回）
-	PhaseTools   = "tools"   // 这一轮的工具执行完
+	PhaseWaiting = "waiting" // started waiting for the model
+	PhaseReply   = "reply"   // the model replied
+	PhaseFailed  = "failed"  // the call failed (the error is returned separately)
+	PhaseTools   = "tools"   // this round's tools are done
 )
 
-// ProgressEvent 是一轮规划的进度（见 LLMPlanner.Progress）。
+// ProgressEvent is the progress of a planning round (see LLMPlanner.Progress).
 type ProgressEvent struct {
-	Round   int // 第几次调用模型，从 1 开始
+	Round   int // which model call, from 1
 	Phase   string
-	Elapsed time.Duration // reply / failed：等模型的时间；tools：执行工具的时间
-	Usage   Usage         // reply：这一次调用的 token
-	Calls   []string      // reply：模型调用的工具（名字与简短参数）；回复文字时为 "(text)"
+	Elapsed time.Duration // reply / failed: time waiting for the model; tools: time running the tools
+	Usage   Usage         // reply: tokens of this call
+	Calls   []string      // reply: the tools the model called (name and short arguments); "(text)" for a text reply
 }
 
-// describeCalls 把一次回复里的工具调用写成简短的说明，供进度显示（还原了脱敏占位符）。
+// describeCalls describes the tool calls of a reply briefly, for progress (placeholders restored).
 func (s *Session) describeCalls(reply Message) []string {
 	if len(reply.ToolCalls) == 0 {
 		return []string{"(text)"}

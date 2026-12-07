@@ -21,27 +21,27 @@ import (
 	"ufg/internal/symbolize"
 )
 
-const maxStackDepth = 127 // 与 bpf/common.h 的 MAX_STACK_DEPTH 一致
+const maxStackDepth = 127 // MAX_STACK_DEPTH in bpf/common.h
 
-// countsPerStack 是聚合 map 容量与栈表容量之比。
+// countsPerStack is the ratio of the aggregation map size to the stack table size.
 const countsPerStack = 4
 
-// stackKey 与 bpf/common.h 中的 struct stack_key 布局一致。
+// stackKey has the layout of struct stack_key in bpf/common.h.
 type stackKey struct {
 	TGID        uint32
 	TID         uint32
 	UserStackID int32
 	KernStackID int32
-	Comm        [16]byte // 线程名
-	PComm       [16]byte // 进程名
-	UserLR      uint64   // 用户态链接寄存器，见 insertLeafCaller
-	UserHash    uint64   // UserStackID 为 ustackDWARF 时：栈在 ustacks 中的键
+	Comm        [16]byte // thread name
+	PComm       [16]byte // process name
+	UserLR      uint64   // user-space link register, see insertLeafCaller
+	UserHash    uint64   // when UserStackID is ustackDWARF: the key of the stack in ustacks
 }
 
 func (k *stackKey) comm() string  { return cString(k.Comm[:]) }
 func (k *stackKey) pcomm() string { return cString(k.PComm[:]) }
 
-// cString 截取到第一个 NUL 为止。
+// cString cuts at the first NUL.
 func cString(b []byte) string {
 	for i, c := range b {
 		if c == 0 {
@@ -51,20 +51,21 @@ func cString(b []byte) string {
 	return string(b)
 }
 
-// bpfSession 持有一次采集用到的 BPF 对象、挂载点和读取时的缓存。
+// bpfSession holds the BPF objects, links and read caches of one recording.
 type bpfSession struct {
 	coll    *ebpf.Collection
 	links   []link.Link
 	perfFDs []int
 	stacks  map[int32][]uint64
-	ustacks map[uint64][]uint64 // .eh_frame 展开的用户栈（键为整条栈的哈希）
-	unw     *unwinder           // --unwind dwarf：目标进程的展开规则
-	comm    string              // --comm，见 commFrames
-	// extra 是共用 coll 的 map、另行加载的 object（probe 采集器每个探针一份，见 bpf/probe.bpf.c）。
+	ustacks map[uint64][]uint64 // user stacks unwound by .eh_frame (keyed by the hash of the whole stack)
+	unw     *unwinder           // --unwind dwarf: the unwind rules of the target process
+	comm    string              // --comm, see commFrames
+	// extra are objects loaded separately that share coll's maps (one per probe in the probe collector,
+	// see bpf/probe.bpf.c).
 	extra []*ebpf.Collection
 }
 
-// commonVars 返回 bpf/common.h 中所有程序共享的 .rodata 参数。
+// commonVars returns the .rodata parameters shared by all programs in bpf/common.h.
 func commonVars(o Options) map[string]any {
 	return map[string]any{
 		"targ_tgid":     o.PID,
@@ -75,7 +76,7 @@ func commonVars(o Options) map[string]any {
 	}
 }
 
-// schedVars 在 commonVars 基础上加入调度类程序的阻塞过滤参数。
+// schedVars adds the blocking filters of the scheduler programs to commonVars.
 func schedVars(o Options) map[string]any {
 	v := commonVars(o)
 	maxNS := uint64(math.MaxUint64)
@@ -88,7 +89,7 @@ func schedVars(o Options) map[string]any {
 	return v
 }
 
-// load 写入 .rodata 参数、调整栈表容量并加载 BPF 对象。
+// load sets the .rodata parameters, sizes the stack table and loads the BPF objects.
 func load(spec *ebpf.CollectionSpec, vars map[string]any, o Options) (*bpfSession, error) {
 	if err := ValidComm(o.Comm); err != nil {
 		return nil, err
@@ -111,11 +112,12 @@ func load(spec *ebpf.CollectionSpec, vars map[string]any, o Options) (*bpfSessio
 	return s, nil
 }
 
-// loadShared 再加载一份 object，其中与 s.coll 同名的 map 换成 s.coll 的，结果汇总到同一处。
+// loadShared loads another object, replacing its maps with s.coll's maps of the same name, so the
+// results land in one place.
 func (s *bpfSession) loadShared(spec *ebpf.CollectionSpec, vars map[string]any, o Options) (*ebpf.Collection, error) {
 	repl := map[string]*ebpf.Map{}
 	for name := range spec.Maps {
-		if m, ok := s.coll.Maps[name]; ok && !strings.HasPrefix(name, ".") { // .rodata 等各自保留
+		if m, ok := s.coll.Maps[name]; ok && !strings.HasPrefix(name, ".") { // .rodata and the like stay separate
 			repl[name] = m
 		}
 	}
@@ -138,19 +140,20 @@ func loadCollection(spec *ebpf.CollectionSpec, vars map[string]any, o Options, r
 				ms.MaxEntries = o.StackStorage
 			}
 		}
-		// 聚合 map 的 key 引用栈 id，不同的 key 通常多于不同的栈（同一栈对应多个线程或唤醒者）。
+		// aggregation keys refer to stack ids, and there are usually more keys than stacks (one stack for
+		// several threads or wakers)
 		if ms, ok := spec.Maps["counts"]; ok {
 			ms.MaxEntries = countsPerStack * o.StackStorage
 		}
 	}
-	// 5.11 以前的内核用 RLIMIT_MEMLOCK 计算 BPF 内存，新内核上这是空操作。
+	// Kernels before 5.11 charge BPF memory to RLIMIT_MEMLOCK; on newer kernels this is a no-op.
 	if err := rlimit.RemoveMemlock(); err != nil {
 		return nil, fmt.Errorf("remove memlock limit: %w", err)
 	}
 	for name, val := range vars {
 		vs, ok := spec.Variables[name]
 		if !ok {
-			continue // 未被该程序使用的变量会被编译器丢弃
+			continue // variables the program does not use are dropped by the compiler
 		}
 		if err := vs.Set(val); err != nil {
 			return nil, fmt.Errorf("set %s: %w", name, err)
@@ -186,7 +189,7 @@ func (s *bpfSession) bpfMap(name string) (*ebpf.Map, error) {
 	return m, nil
 }
 
-// attachTracing 挂载 tp_btf / fentry 类程序。
+// attachTracing attaches tp_btf / fentry programs.
 func (s *bpfSession) attachTracing(name string) error {
 	prog, err := s.program(name)
 	if err != nil {
@@ -200,7 +203,7 @@ func (s *bpfSession) attachTracing(name string) error {
 	return nil
 }
 
-// openPerfEvents 在每个在线 CPU 上打开 perf 事件并挂上 BPF 程序。
+// openPerfEvents opens a perf event on every online CPU and attaches the BPF program.
 func (s *bpfSession) openPerfEvents(name string, attr unix.PerfEventAttr) error {
 	prog, err := s.program(name)
 	if err != nil {
@@ -209,7 +212,7 @@ func (s *bpfSession) openPerfEvents(name string, attr unix.PerfEventAttr) error 
 	return s.openPerfEventsProg(prog, attr)
 }
 
-// openPerfEventsProg 同 openPerfEvents，程序可以来自 loadShared 加载的集合。
+// openPerfEventsProg is openPerfEvents for a program that may come from a collection loadShared loaded.
 func (s *bpfSession) openPerfEventsProg(prog *ebpf.Program, attr unix.PerfEventAttr) error {
 	data, err := os.ReadFile("/sys/devices/system/cpu/online")
 	if err != nil {
@@ -237,7 +240,7 @@ func (s *bpfSession) openPerfEventsProg(prog *ebpf.Program, attr unix.PerfEventA
 	return nil
 }
 
-// stop 卸载所有挂载点，map 保持可读。
+// stop detaches everything; the maps stay readable.
 func (s *bpfSession) stop() error {
 	var errs []error
 	for _, fd := range s.perfFDs {
@@ -273,7 +276,7 @@ func (s *bpfSession) close() error {
 	return err
 }
 
-// stack 读取栈表中的一条栈，结果以叶子为首；id < 0 或读取失败返回 nil。
+// stack reads a stack from the stack table, leaf first; nil for id < 0 or a failed read.
 func (s *bpfSession) stack(id int32) []uint64 {
 	if id < 0 {
 		return nil
@@ -294,13 +297,13 @@ func (s *bpfSession) stack(id int32) []uint64 {
 	return st
 }
 
-// lostReasons 与 bpf/common.h 中 enum ufg_err 的顺序一致。
+// lostReasons follow the order of enum ufg_err in bpf/common.h.
 var lostReasons = []string{"stack_collision", "counts_full", "start_full"}
 
-// unwindStopReasons 与 bpf/unwind.h 中 UNW_* 的顺序一致。
+// unwindStopReasons follow the order of UNW_* in bpf/unwind.h.
 var unwindStopReasons = []string{"end", "max_depth", "no_rule", "lr_not_leaf", "read_ra", "read_fp", "fp_step", "bad_cfa"}
 
-// unwindStats 把 --unwind dwarf 的停止原因写进 meta（键为 unwind.<原因>）。
+// unwindStats records why --unwind dwarf stopped in meta (keys unwind.<reason>).
 func (s *bpfSession) unwindStats(meta map[string]string) {
 	if s.unw == nil {
 		return
@@ -324,9 +327,10 @@ func (s *bpfSession) unwindStats(meta map[string]string) {
 	}
 }
 
-// lost 汇总 errors（per-CPU 数组）中的丢失计数，并把非零的分类写入 meta（键为 lost.<原因>）。
+// lost sums the loss counters in errors (a per-CPU array) and records non-zero ones in meta (keys
+// lost.<reason>).
 func (s *bpfSession) lost(meta map[string]string) uint64 {
-	s.unwindStats(meta) // 不是丢失，但同样在采集结束时读出
+	s.unwindStats(meta) // not losses, but also read at the end of recording
 	m, err := s.bpfMap("errors")
 	if err != nil {
 		return 0
@@ -349,12 +353,12 @@ func (s *bpfSession) lost(meta map[string]string) uint64 {
 	return total
 }
 
-// frames 把一段「线程 + 栈」展开为根 → 叶的帧序列：
-// 进程名 ; 线程名 ; user[n-1] … user[0] ; kern[m-1] … kern[0]（根部按 --comm，见 commFrames）
+// frames expands a thread and its stacks into frames from root to leaf:
+// process ; thread ; user[n-1] … user[0] ; kern[m-1] … kern[0] (the root per --comm, see commFrames)
 func (s *bpfSession) frames(sym symbolize.Symbolizer, k *stackKey) []profile.Frame {
 	raw := s.stack(k.UserStackID)
 	if k.UserStackID == ustackDWARF {
-		// 按 .eh_frame 展开；只有最内层帧没有规则（JIT 代码等）时 BPF 才记下 UserLR
+		// unwound by .eh_frame; BPF records UserLR only when the innermost frame has no rule (JIT code etc.)
 		raw = s.ustack(k.UserHash)
 	}
 	user := insertLeafCaller(raw, k.UserLR, func(ip uint64) profile.Frame { return sym.User(k.TGID, ip) })
@@ -371,7 +375,7 @@ func (s *bpfSession) frames(sym symbolize.Symbolizer, k *stackKey) []profile.Fra
 	return append(out[:start], trimTracingLeaf(out[start:])...)
 }
 
-// stackCounts 读取以 stack_key 为键的 counts map，value 乘以 scale。
+// stackCounts reads a counts map keyed by stack_key, multiplying values by scale.
 func (s *bpfSession) stackCounts(sym symbolize.Symbolizer, scale uint64) ([]profile.Sample, error) {
 	m, err := s.bpfMap("counts")
 	if err != nil {
@@ -389,7 +393,7 @@ func (s *bpfSession) stackCounts(sym symbolize.Symbolizer, scale uint64) ([]prof
 	return samples, it.Err()
 }
 
-// countsPIDs 返回 counts map（stack_key 为键）中出现过的 tgid。
+// countsPIDs returns the tgids seen in a counts map (keyed by stack_key).
 func (s *bpfSession) countsPIDs() ([]uint32, error) {
 	m, err := s.bpfMap("counts")
 	if err != nil {

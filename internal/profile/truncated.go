@@ -1,14 +1,15 @@
 package profile
 
-// entryPoints 是用户栈最外层的正常入口：主线程从 _start 开始，其他线程从 clone 的入口开始。
-// 栈回溯到这里说明是完整的；没有帧指针的程序，回溯常在半路断掉，最外层是某个普通函数。
+// entryPoints are the normal outermost frames of user stacks: the main thread starts at _start, other
+// threads at the clone entry. A stack that reaches one is complete; in programs without frame
+// pointers the walk often stops halfway, and the outermost frame is some ordinary function.
 var entryPoints = map[string]bool{
 	"_start":                 true,
 	"__libc_start_main":      true,
 	"__libc_start_call_main": true,
 	"_dl_start_user":         true,
 	"start_thread":           true,
-	"thread_start":           true, // glibc 的 clone3 入口（arm64）
+	"thread_start":           true, // glibc's clone3 entry (arm64)
 	"clone":                  true,
 	"clone3":                 true,
 	"__clone":                true,
@@ -21,15 +22,18 @@ var entryPoints = map[string]bool{
 	"runtime.main":           true,
 }
 
-// TruncatedUserStacks 估计有多少用户栈不完整（按权重）。两种情况：
+// TruncatedUserStacks estimates how many user stacks are incomplete (by weight). Two cases:
 //
-//   - 没有回溯到入口：最外层是某个普通函数（x86_64 上没有帧指针的程序常见）；
-//   - 跳过了中间的帧：主线程的栈经过 __libc_start_main，但紧接着的不是 main 或
-//     __libc_start_call_main。arm64 上叶子沿 x29 回溯时会直接跳到 libc 保存的帧记录，
-//     最外层仍是 _start，中间的 main 等却不见了。
+//   - the walk did not reach an entry: the outermost frame is an ordinary function (common for
+//     programs without frame pointers on x86_64);
+//   - frames in the middle were skipped: the main thread's stack goes through __libc_start_main,
+//     but the next frame is not main or __libc_start_call_main. On arm64, walking x29 from a leaf
+//     can jump straight to a frame record saved by libc: the outermost frame is still _start, but
+//     main and the frames around it are gone.
 //
-// 只看每条栈的第一段用户态帧（进程名之后、内核帧之前）；最外层帧无法符号化的样本
-// （去掉符号表的程序、JIT 代码）判断不了，不计入。返回值 truncated <= judged。
+// Only the first run of user frames in each stack is looked at (after the process name, before kernel
+// frames); samples whose outermost frame cannot be symbolized (stripped programs, JIT code) cannot
+// be judged and are not counted. truncated <= judged.
 func TruncatedUserStacks(p *Profile) (truncated, judged uint64) {
 	for _, s := range p.Samples {
 		root := -1
@@ -53,8 +57,8 @@ func TruncatedUserStacks(p *Profile) (truncated, judged uint64) {
 	return truncated, judged
 }
 
-// skipsMain 报告从入口往里，__libc_start_main 之后是否直接跳到了 main 以外的函数。
-// user 从最外层的用户帧开始。
+// skipsMain reports whether, going inward from the entry, __libc_start_main is followed by a function
+// other than main. user starts at the outermost user frame.
 func skipsMain(user []Frame) bool {
 	for i, f := range user {
 		if f.Kind != KindUser && f.Kind != KindUnknown && f.Kind != KindJIT {
@@ -68,18 +72,21 @@ func skipsMain(user []Frame) bool {
 		}
 		next := user[i+1]
 		if next.Kind != KindUser {
-			return false // 下一层无法符号化（去掉符号的 libc），判断不了
+			return false // the next frame is not symbolized (a stripped libc): cannot tell
 		}
 		return next.Name != "__libc_start_call_main" && next.Name != "main"
 	}
 	return false
 }
 
-// InferProcessFrames 为从 folded 读回的 profile 补上进程 / 线程帧的类型。folded 不记录帧的类型，
-// 栈根部的进程名、线程名读回来是普通的用户帧，会被当成函数（也让 TruncatedUserStacks 误判）。
-// 推断方法：完整的栈里，入口函数（_start、start_thread 等）之前的前一两帧就是进程 / 线程名；
-// 这样认出来的名字，在其他（不完整的）栈的根部出现时也按进程 / 线程帧处理。
-// 返回改动的样本数；profile 已经有进程帧（来自 ufg record）时不改动。
+// InferProcessFrames marks the process / thread frames of a profile read from a folded file. Folded
+// files do not record frame kinds, so the process and thread names at the root come back as user
+// frames and look like functions (which also misleads TruncatedUserStacks).
+// Inference: in complete stacks, the one or two frames before the entry function (_start,
+// start_thread, ...) are the process / thread names; names found this way are treated as process /
+// thread frames at the root of other (incomplete) stacks too.
+// It returns the number of samples changed; profiles that already have process frames (from ufg
+// record) are left alone.
 func InferProcessFrames(p *Profile) int {
 	roots := map[string]bool{}
 	for _, s := range p.Samples {

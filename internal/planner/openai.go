@@ -13,28 +13,30 @@ import (
 	"time"
 )
 
-// OpenAI 兼容的 Chat Completions 接口（带工具调用）。直接用 net/http：请求格式稳定，不引入新依赖，
-// 测试时把 BaseURL 指向本地的假服务器即可。OpenAI 之外，Ollama、vLLM、llama.cpp 的 llama-server、
-// LM Studio 等都提供同样的接口，所以用本地模型只需把 OPENAI_BASE_URL 指过去。
+// The OpenAI-compatible Chat Completions API (with tool calls). Plain net/http: the request format is
+// stable, no new dependency is needed, and tests point BaseURL at a local fake server. Besides
+// OpenAI, Ollama, vLLM, llama.cpp's llama-server, LM Studio and others serve the same API, so a local
+// model only needs OPENAI_BASE_URL pointed at it.
 
 const (
 	DefaultBaseURL = "https://api.openai.com/v1"
-	// DefaultModel 是 --llm cloud 未指定 --llm-model / UFG_LLM_MODEL 时使用的模型。
+	// DefaultModel is the model --llm cloud uses without --llm-model / UFG_LLM_MODEL.
 	DefaultModel = "gpt-5"
 )
 
-// Client 调用 OpenAI 兼容的 Chat Completions 接口。
+// Client calls an OpenAI-compatible Chat Completions API.
 type Client struct {
-	BaseURL string // 例如 https://api.openai.com/v1
-	APIKey  string // 为空时不发 Authorization 头
+	BaseURL string // e.g. https://api.openai.com/v1
+	APIKey  string // no Authorization header when empty
 	Model   string
-	// Effort 非空时作为 reasoning_effort 发送（OpenAI 推理模型：minimal、low、medium、high）。
-	// 推理越少回复越快、token 越少；为空时用服务的默认值（gpt-5 为 medium）。
+	// Effort, when set, is sent as reasoning_effort (OpenAI reasoning models: minimal, low, medium,
+	// high). Less reasoning means faster replies and fewer tokens; empty means the server's default
+	// (medium for gpt-5).
 	Effort string
 	HTTP   *http.Client
 }
 
-// Server 描述客户端连到哪里，用于提示信息，例如 "OpenAI API" 或 "http://127.0.0.1:11434/v1"。
+// Server names where the client connects, for messages: "OpenAI API" or e.g. "http://127.0.0.1:11434/v1".
 func (c *Client) Server() string {
 	if c.BaseURL == DefaultBaseURL {
 		return "OpenAI API"
@@ -42,14 +44,16 @@ func (c *Client) Server() string {
 	return c.BaseURL
 }
 
-// NewClientFromEnv 按环境变量构造客户端（与 OpenAI 官方 SDK 的约定相同）：
+// NewClientFromEnv builds a client from environment variables (the same conventions as OpenAI's SDKs):
 //
-//	OPENAI_BASE_URL  服务地址，默认 api.openai.com；指向本地或自建的兼容服务即可用本地模型，
-//	                 例如 http://127.0.0.1:11434/v1（Ollama）、http://gpu-box:8000/v1（vLLM）
-//	OPENAI_API_KEY   OpenAI 必需；自建服务大多不校验，可以不设
-//	UFG_LLM_MODEL    模型（--llm-model 优先）。OpenAI 默认 DefaultModel；自建服务没有通用的默认值，
-//	                 都没给时问服务有哪些模型，只有一个就用它，否则报错并列出来
-//	UFG_LLM_EFFORT   推理强度（--llm-effort 优先），作为 reasoning_effort 发送；不设就不发
+//	OPENAI_BASE_URL  the server, api.openai.com by default; point it at a local or self-hosted
+//	                 compatible server for a local model, e.g. http://127.0.0.1:11434/v1 (Ollama),
+//	                 http://gpu-box:8000/v1 (vLLM)
+//	OPENAI_API_KEY   required for OpenAI; most self-hosted servers do not check it
+//	UFG_LLM_MODEL    the model (--llm-model wins). DefaultModel on OpenAI; self-hosted servers have
+//	                 no common default, so without one ufg asks the server for its models and uses
+//	                 the only one, or fails listing them
+//	UFG_LLM_EFFORT   reasoning effort (--llm-effort wins), sent as reasoning_effort; not sent if unset
 func NewClientFromEnv(ctx context.Context, model string) (*Client, error) {
 	if model == "" {
 		model = os.Getenv("UFG_LLM_MODEL")
@@ -83,7 +87,7 @@ func NewClientFromEnv(ctx context.Context, model string) (*Client, error) {
 	return c, nil
 }
 
-// onlyModel 问服务有哪些模型（GET /models）；恰好一个时返回它。
+// onlyModel asks the server for its models (GET /models) and returns the model if there is exactly one.
 func (c *Client) onlyModel(ctx context.Context) (string, error) {
 	var models struct {
 		Data []struct {
@@ -133,7 +137,7 @@ func (c *Client) auth(req *http.Request) {
 	}
 }
 
-// Message 是对话中的一条消息（system / user / assistant / tool）。
+// Message is one message of the conversation (system / user / assistant / tool).
 type Message struct {
 	Role       string     `json:"role"`
 	Content    string     `json:"content"`
@@ -141,7 +145,7 @@ type Message struct {
 	ToolCallID string     `json:"tool_call_id,omitempty"`
 }
 
-// ToolCall 是模型发起的一次函数调用；Arguments 是 JSON 字符串。
+// ToolCall is a function call made by the model; Arguments is a JSON string.
 type ToolCall struct {
 	ID       string `json:"id"`
 	Type     string `json:"type"`
@@ -151,13 +155,13 @@ type ToolCall struct {
 	} `json:"function"`
 }
 
-// ToolDef 是提供给模型的函数定义。
+// ToolDef is a function definition offered to the model.
 type ToolDef struct {
 	Type     string      `json:"type"`
 	Function FunctionDef `json:"function"`
 }
 
-// FunctionDef 描述一个函数：名字、说明与 JSON Schema 形式的参数。
+// FunctionDef describes a function: name, description, and parameters as JSON Schema.
 type FunctionDef struct {
 	Name        string         `json:"name"`
 	Description string         `json:"description"`
@@ -188,14 +192,14 @@ type chatResponse struct {
 	} `json:"error"`
 }
 
-// Usage 是一次调用消耗的 token 数。
+// Usage is the tokens one call used.
 type Usage struct{ Prompt, Completion int }
 
-// Chat 发送一轮对话，返回模型的回复消息。
+// Chat sends one round of the conversation and returns the model's reply.
 func (c *Client) Chat(ctx context.Context, msgs []Message, tools []ToolDef) (Message, string, Usage, error) {
 	creq := chatRequest{Model: c.Model, Messages: msgs, Tools: tools, ReasoningEffort: c.Effort}
 	if len(tools) > 0 {
-		creq.ToolChoice = "auto" // 没有工具时不能带 tool_choice，OpenAI 会拒绝
+		creq.ToolChoice = "auto" // OpenAI rejects tool_choice without tools
 	}
 	body, err := json.Marshal(creq)
 	if err != nil {

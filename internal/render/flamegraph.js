@@ -1,6 +1,6 @@
 "use strict";
-// 由 svg.go 嵌入 SVG。外部注入的变量：width, xpad, fontSize, minWidth, total。
-// 每个帧是 <g class="f" data-n=名称 data-s=起始偏移 data-v=值 data-d=深度>。
+// Embedded in the SVG by svg.go. Variables injected from outside: width, xpad, fontSize, minWidth, total.
+// Each frame is <g class="f" data-n=name data-s=start offset data-v=value data-d=depth>.
 var frames, details, unzoomBtn, searchBtn, matchedTxt, curTerm = "";
 
 function init() {
@@ -28,7 +28,7 @@ function init() {
 
 function num(g, k) { return +g.getAttribute("data-" + k); }
 
-// 与 svg.go 中 fitText 相同的截断算法。
+// The same truncation as fitText in svg.go.
 function fit(g) {
   var r = g.querySelector("rect"), t = g.querySelector("text");
   var w = +r.getAttribute("width"), name = g.getAttribute("data-n");
@@ -37,7 +37,8 @@ function fit(g) {
   t.textContent = m < 3 ? "" : (name.length <= m ? name : name.substring(0, m - 2) + "..");
 }
 
-// 以值域 [s0, s0+v0) 为可视范围重新布局；深度小于 d0 的是被缩放节点的祖先，半透明显示。
+// Lay out again with the value range [s0, s0+v0) as the view; frames shallower than d0 are ancestors
+// of the zoomed node and drawn translucent.
 function layout(s0, v0, d0) {
   var scale = (width - 2 * xpad) / v0;
   frames.forEach(function (g) {
@@ -86,7 +87,7 @@ function search() {
     g.querySelector("rect").setAttribute("fill", "rgb(230,0,230)");
     iv.push([num(g, "s"), num(g, "s") + num(g, "v")]);
   });
-  // 合并重叠区间，避免祖先与子孙同时命中时重复计算占比。
+  // Merge overlapping ranges, so a match in both an ancestor and a descendant is not counted twice.
   iv.sort(function (a, b) { return a[0] - b[0]; });
   var sum = 0, end = -1;
   iv.forEach(function (x) {

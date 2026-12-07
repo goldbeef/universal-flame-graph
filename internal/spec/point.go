@@ -5,7 +5,7 @@ import (
 	"strings"
 )
 
-// Kind 是探针点的类型。
+// Kind is the kind of a probe point.
 type Kind string
 
 const (
@@ -14,29 +14,30 @@ const (
 	KindUprobe     Kind = "uprobe"
 	KindUretprobe  Kind = "uretprobe"
 	KindTracepoint Kind = "tracepoint"
-	KindUSDT       Kind = "usdt" // 用户态静态探针（.note.stapsdt），挂在探针所在的地址上
-	KindPerf       Kind = "perf" // perf 事件（软件 / 硬件计数器），按周期或频率采样
+	KindUSDT       Kind = "usdt" // user-space static probe (.note.stapsdt), attached at the probe's address
+	KindPerf       Kind = "perf" // perf event (software / hardware counter), sampled by period or frequency
 )
 
-// Point 是解析后的探针点，例如 kprobe:vfs_fsync_range、uprobe:/usr/lib/libc.so.6:malloc、
+// Point is a parsed probe point, e.g. kprobe:vfs_fsync_range, uprobe:/usr/lib/libc.so.6:malloc,
 // tracepoint:block:block_rq_issue、usdt:/usr/sbin/mysqld:mysql:query__start。
 type Point struct {
 	Kind Kind
-	// kprobe / kretprobe：内核函数名。
-	// uprobe / uretprobe：符号名。
-	// tracepoint：事件名（NAME）。
-	// usdt：探针名（NAME）。
+	// kprobe / kretprobe: the kernel function.
+	// uprobe / uretprobe: the symbol.
+	// tracepoint: the event name (NAME).
+	// usdt: the probe name (NAME).
 	Symbol string
-	// uprobe / uretprobe / usdt：可执行文件或库。可以是绝对路径、库名（如 libc，按目标进程的映射或
-	// 系统库目录解析），或 pid:N（该进程的主程序）。
-	// tracepoint：类别（CAT）。
-	// perf：sw 或 hw。
+	// uprobe / uretprobe / usdt: the executable or library: an absolute path, a library name (such as
+	// libc, resolved in the target process's mappings or the system library dirs), or pid:N (that
+	// process's main program).
+	// tracepoint: the category (CAT).
+	// perf: sw or hw.
 	Target string
 	// usdt：provider。
 	Provider string
 }
 
-// ParsePoint 解析探针点。
+// ParsePoint parses a probe point.
 func ParsePoint(s string) (Point, error) {
 	s = strings.TrimSpace(s)
 	kind, rest, ok := strings.Cut(s, ":")
@@ -51,7 +52,7 @@ func ParsePoint(s string) (Point, error) {
 		}
 		p.Symbol = rest
 	case KindUprobe, KindUretprobe:
-		// 符号在最后一个冒号之后；路径可以是 pid:N，自身含一个冒号。
+		// the symbol follows the last colon; the path may be pid:N, which has a colon of its own
 		i := strings.LastIndex(rest, ":")
 		if i <= 0 || i == len(rest)-1 {
 			return Point{}, fmt.Errorf("probe point %q: want %s:PATH:SYMBOL (PATH may be a library name or pid:N)", s, kind)
@@ -67,7 +68,7 @@ func ParsePoint(s string) (Point, error) {
 		}
 		p.Target, p.Symbol = cat, name
 	case KindUSDT:
-		// 最后两段是 provider 和名字；路径可以是 pid:N，自身含一个冒号。
+		// the last two parts are provider and name; the path may be pid:N, which has a colon of its own
 		parts := strings.Split(rest, ":")
 		n := len(parts)
 		if n < 3 || parts[n-1] == "" || parts[n-2] == "" || strings.Join(parts[:n-2], ":") == "" {
@@ -92,7 +93,7 @@ func ParsePoint(s string) (Point, error) {
 		if _, ok := PerfEvents[typ][name]; !ok {
 			return Point{}, fmt.Errorf("probe point %q: unknown %s event (known: %s)", s, typ, strings.Join(PerfEventNames(typ), ", "))
 		}
-		// 事件名含 '-'，不走下面的符号名检查。
+		// event names contain '-', so skip the symbol name check below
 		return Point{Kind: KindPerf, Target: typ, Symbol: name}, nil
 	case "builtin":
 		return Point{}, fmt.Errorf("probe point %q: builtin graphs are used as recipes (ufg record --recipe NAME), not as probes", s)
@@ -115,15 +116,15 @@ func (p Point) String() string {
 	return string(p.Kind) + ":" + p.Symbol
 }
 
-// IsReturn 报告探针点是否在函数返回时触发。
+// IsReturn reports whether the probe point fires on function return.
 func (p Point) IsReturn() bool { return p.Kind == KindKretprobe || p.Kind == KindUretprobe }
 
-// IsUser 报告探针点是否在用户态。
+// IsUser reports whether the probe point is in user space.
 func (p Point) IsUser() bool {
 	return p.Kind == KindUprobe || p.Kind == KindUretprobe || p.Kind == KindUSDT
 }
 
-// HasArgs 报告探针点能否读取函数参数。
+// HasArgs reports whether the probe point can read function arguments.
 func (p Point) HasArgs() bool { return p.Kind == KindKprobe || p.Kind == KindUprobe }
 
 func isDigits(s string) bool {
@@ -138,7 +139,7 @@ func isDigits(s string) bool {
 	return true
 }
 
-// validSymbol 接受 C 标识符以及 .（如 foo.isra.0）、$、@（如 malloc@GLIBC_2.17）。
+// validSymbol accepts C identifiers plus . (foo.isra.0), $ and @ (malloc@GLIBC_2.17).
 func validSymbol(s string) bool {
 	if s == "" {
 		return false

@@ -66,7 +66,7 @@ func TestELFLookup(t *testing.T) {
 		{0x0fff, "", false},
 		{0x1000, "first", true},
 		{0x10ff, "first", true},
-		{0x1100, "", false}, // first 的范围之外、small 之前
+		{0x1100, "", false}, // past first, before small
 		{0x200f, "small", true},
 		{0x9999, "unsized", true},
 	}
@@ -84,7 +84,7 @@ func TestELFLookup(t *testing.T) {
 	}
 }
 
-// TestResolveSpecialAndMissing 用伪造的 /proc 验证不依赖 ELF 的分支。
+// TestResolveSpecialAndMissing checks the branches that do not need ELF files, with a fake /proc.
 func TestResolveSpecialAndMissing(t *testing.T) {
 	root := t.TempDir()
 	dir := filepath.Join(root, "42")
@@ -99,7 +99,7 @@ func TestResolveSpecialAndMissing(t *testing.T) {
 	cases := map[uint64]profile.Frame{
 		0x7ffd00000010: {Name: "[vdso]", Kind: profile.KindUser},
 		0x7f0000200010: unknown,
-		0x55d0c7a00010: {Name: "[my app]", Kind: profile.KindUnknown}, // 文件不存在
+		0x55d0c7a00010: {Name: "[my app]", Kind: profile.KindUnknown}, // the file does not exist
 		0x10:           unknown,
 	}
 	for ip, want := range cases {
@@ -112,7 +112,8 @@ func TestResolveSpecialAndMissing(t *testing.T) {
 	}
 }
 
-// TestAliasChoice 用 glibc 中真实存在的别名组合验证显示名的选择，并且与符号读入顺序无关。
+// TestAliasChoice checks the choice of display name with real glibc alias groups, independent of the
+// order symbols are read in.
 func TestAliasChoice(t *testing.T) {
 	g, w, l := elf.STB_GLOBAL, elf.STB_WEAK, elf.STB_LOCAL
 	cases := []struct {
@@ -124,8 +125,8 @@ func TestAliasChoice(t *testing.T) {
 		{"__pthread_mutex_unlock_usercnt", []usym{{name: "__GI___pthread_mutex_unlock_usercnt", bind: l}, {name: "__pthread_mutex_unlock_usercnt", bind: g}}},
 		{"__lll_lock_wake", []usym{{name: "__GI___lll_lock_wake", bind: l}, {name: "__lll_lock_wake", bind: g}}},
 		{"local_fn", []usym{{name: "local_fn", bind: l}, {name: "__local_fn", bind: g}}},
-		{"_ZN3FooC1Ev", []usym{{name: "_ZN3FooC2Ev", bind: w}, {name: "_ZN3FooC1Ev", bind: w}}}, // 构造函数 C1/C2 同址：按字典序
-		{"sized", []usym{{name: "a", bind: g}, {name: "sized", bind: l, size: 8}}},              // 有大小者优先
+		{"_ZN3FooC1Ev", []usym{{name: "_ZN3FooC2Ev", bind: w}, {name: "_ZN3FooC1Ev", bind: w}}}, // constructors C1/C2 at one address: lexical order
+		{"sized", []usym{{name: "a", bind: g}, {name: "sized", bind: l, size: 8}}},              // the one with a size wins
 	}
 	for _, c := range cases {
 		for i := range c.alias {
@@ -134,7 +135,7 @@ func TestAliasChoice(t *testing.T) {
 				c.alias[i].size = 16
 			}
 		}
-		// 每一种读入顺序（轮转）都应选出同一个名字。
+		// every reading order (rotation) must pick the same name
 		for r := range c.alias {
 			ef := &elfFile{syms: append(append([]usym(nil), c.alias[r:]...), c.alias[:r]...)}
 			ef.finish()

@@ -8,9 +8,10 @@ import (
 	"ufg/internal/profile"
 )
 
-// tracingPrefixes 是 BPF 跟踪基础设施自身的内核函数。tp_btf / kprobe 程序里抓到的内核栈，
-// 叶子端会带上这几层（例如 __bpf_trace_sched_switch → bpf_trace_run4 → bpf_prog_xxx），
-// 它们是采集器的痕迹而不是被观测线程的行为。层数随内核版本与架构变化，因此按名称剥离。
+// tracingPrefixes are kernel functions of the BPF tracing machinery itself. Kernel stacks taken in
+// tp_btf / kprobe programs end with these frames (e.g. __bpf_trace_sched_switch → bpf_trace_run4 →
+// bpf_prog_xxx): traces of the collector, not behavior of the observed thread. How many there are
+// depends on the kernel version and architecture, so they are stripped by name.
 var tracingPrefixes = []string{
 	"bpf_prog_",
 	"bpf_trace_run",
@@ -31,12 +32,13 @@ func isTracingFrame(name string) bool {
 	return false
 }
 
-// dropRepeatedLeaf 去掉内核栈叶子端重复的一个地址。kern 的顺序为叶 → 根。
+// dropRepeatedLeaf drops a repeated address at the leaf of a kernel stack. kern runs leaf → root.
 //
-// tracepoint 上的栈来自 perf_fetch_caller_regs：pc 取的是 perf_trace_* 的返回地址，回溯又从
-// perf_trace_* 自己的帧开始，帧记录里的返回地址还是它，于是叶子端出现两个完全相同的地址
-// （例如 try_to_free_pages 出现两次）。真实的栈里，叶子的 pc 不会等于它调用者帧里的返回地址，
-// 所以只比较最靠叶子的两个地址，相等时去掉一个；递归调用在更深处的重复地址不受影响。
+// Stacks at tracepoints come from perf_fetch_caller_regs: the pc is perf_trace_*'s return address,
+// and the walk starts at perf_trace_*'s own frame, whose frame record holds that same return address,
+// so the leaf shows the same address twice (try_to_free_pages twice, say). In a real stack the leaf's
+// pc never equals the return address in its caller's frame, so only the two leafmost addresses are
+// compared, and one is dropped if equal; repeated addresses deeper down (recursion) are untouched.
 func dropRepeatedLeaf(kern []uint64) []uint64 {
 	if len(kern) >= 2 && kern[0] == kern[1] {
 		return kern[1:]
@@ -44,14 +46,15 @@ func dropRepeatedLeaf(kern []uint64) []uint64 {
 	return kern
 }
 
-// tracingWindow 是叶子端检查跟踪框架帧的范围。
+// tracingWindow is how many leaf frames are checked for tracing machinery.
 const tracingWindow = 8
 
-// trimTracingLeaf 去掉叶子端的跟踪基础设施帧。kern 的顺序为根 → 叶。
+// trimTracingLeaf removes the tracing machinery frames at the leaf. kern runs root → leaf.
 //
-// 在最靠叶子的 tracingWindow 帧内，找到离根最近的跟踪框架帧，把它及其后的帧全部去掉。
-// 不能只剥离名字匹配的帧：符号表若在 BPF 程序加载前读取，bpf_prog_<tag> 的 JIT 地址
-// 会被就近解析成别的符号（如 kprobe_insn_page），名字无法识别，但它们总在框架帧之后。
+// Within the tracingWindow leafmost frames, find the tracing frame closest to the root and drop it and
+// everything after it. Dropping only frames whose names match is not enough: if the symbol table was
+// read before the BPF programs loaded, bpf_prog_<tag> JIT addresses resolve to nearby symbols (such
+// as kprobe_insn_page) with unrecognizable names, but they always come after the machinery frames.
 func trimTracingLeaf(kern []profile.Frame) []profile.Frame {
 	cut := len(kern)
 	for i := len(kern) - 1; i >= 0 && i >= len(kern)-tracingWindow; i-- {
@@ -62,21 +65,29 @@ func trimTracingLeaf(kern []profile.Frame) []profile.Frame {
 	return kern[:cut]
 }
 
-// userAddrMask 去掉 arm64 指针认证（PAC）与地址标签占用的高位：用户态地址不超过 48 位。
-// 内核在回溯帧记录时已对栈中的返回地址做了同样的处理，寄存器里的 LR 则可能仍带签名。
+// userAddrMask clears the high bits used by arm64 pointer authentication (PAC) and address tags: user
+// addresses fit in 48 bits.
+// The kernel already does this for return addresses on the stack when walking frame records, but
+// the LR register may still be signed.
 const userAddrMask = 1<<48 - 1
 
-// insertLeafCaller 在需要时把链接寄存器补成用户栈的第二帧。user 以叶子为首，lr 为 0 表示没有取得。
-// x86_64 上 lr 是栈顶 [sp] 中、前面紧挨一条 call 指令的值（BPF 侧已检查，见 bpf/common.h）。
+// insertLeafCaller inserts the link register as the second frame of a user stack when needed. user is
+// leaf first; lr 0 means it was not captured.
+// On x86_64, lr is the value at [sp] that directly follows a call instruction (checked in BPF, see
+// bpf/common.h).
 //
-// 内核沿帧指针回溯用户栈：user[0] 是 PC，其后是各帧记录中的返回地址。叶子函数若没有建立
-// 帧记录（libc 中的 __lll_lock_wake 这类小函数、手写汇编，或处在序言/尾声中），它的调用者
-// 只出现在 LR 里，回溯结果会直接从叶子跳到调用者的调用者。判断规则：
-//   - lr 等于 user[1]：叶子有帧记录且 LR 未变，user[1] 就是调用者，不补（否则会重复一帧）；
-//   - lr 落在叶子函数自身：叶子有帧记录并且调用过别的函数，LR 已是陈旧值，不补；
-//   - lr 不在任何映射中：不可信，不补。
+// The kernel walks user stacks by frame pointer: user[0] is the PC, followed by the return addresses
+// in the frame records. When the leaf function has no frame record (small libc functions such as
+// __lll_lock_wake, hand-written assembly, or a function in its prologue/epilogue), its caller is only
+// in the LR, and the walk jumps from the leaf straight to the caller's caller. Rules:
+//   - lr equals user[1]: the leaf has a frame record and the LR is unchanged, user[1] is the caller;
+//     do not insert (it would duplicate a frame);
+//   - lr is inside the leaf function itself: the leaf has a frame record and has called other
+//     functions, so the LR is stale; do not insert;
+//   - lr is in no mapping: not trustworthy; do not insert.
 //
-// 叶子与 lr 都只能解析成同一个 [模块] 时无法区分前两种情况，保守起见也不补。
+// When the leaf and lr both resolve only to the same [module], the first two cases cannot be told
+// apart, so do not insert either.
 func insertLeafCaller(user []uint64, lr uint64, resolve func(uint64) profile.Frame) []uint64 {
 	lr &= userAddrMask
 	if lr == 0 || len(user) == 0 || (len(user) > 1 && user[1] == lr) {
@@ -94,17 +105,17 @@ func insertLeafCaller(user []uint64, lr uint64, resolve func(uint64) profile.Fra
 	return append(out, user[1:]...)
 }
 
-// 栈根部的名字（--comm）。
+// Names at the root of stacks (--comm).
 const (
-	CommBoth    = "both"    // 进程名 → 线程名；两者相同时只保留进程名
-	CommProcess = "process" // 只用进程名（线程组 leader 的 comm）
-	CommThread  = "thread"  // 只用线程名（与 BCC / perf 的 folded 输出一致）
+	CommBoth    = "both"    // process → thread; only the process when they are the same
+	CommProcess = "process" // only the process name (the comm of the thread group leader)
+	CommThread  = "thread"  // only the thread name (as in BCC / perf folded output)
 )
 
-// CommModes 是 --comm 的可选值。
+// CommModes are the values of --comm.
 var CommModes = []string{CommBoth, CommProcess, CommThread}
 
-// ValidComm 检查 --comm 的取值。
+// ValidComm checks a --comm value.
 func ValidComm(mode string) error {
 	if slices.Contains(CommModes, mode) {
 		return nil
@@ -112,11 +123,12 @@ func ValidComm(mode string) error {
 	return fmt.Errorf("invalid --comm %q (want %s)", mode, strings.Join(CommModes, "|"))
 }
 
-// commFrames 生成栈根部的进程/线程帧。pcomm 为进程名，comm 为线程名；
-// pcomm 为空（读取失败）时退化为线程名。
+// commFrames makes the process / thread frames at the root of a stack. pcomm is the process name,
+// comm the thread name; an empty pcomm (could not be read) falls back to the thread name.
 //
-// 默认（both）先按进程合并，展开后再按线程区分：多线程程序不会在根部散成几十块，
-// 线程分工（IO 线程、工作线程）也依然可见；单线程程序线程名等于进程名，不会多出一层。
+// The default (both) merges by process first, then splits by thread: multi-threaded programs do not
+// scatter into dozens of boxes at the root, the roles of threads (I/O threads, workers) stay
+// visible, and single-threaded programs, whose thread name is the process name, get no extra level.
 func commFrames(mode, pcomm, comm string) []profile.Frame {
 	if pcomm == "" {
 		pcomm = comm

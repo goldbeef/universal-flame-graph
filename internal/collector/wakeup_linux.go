@@ -9,17 +9,18 @@ import (
 
 func init() { register("wakeup", func() Collector { return &wakeUp{} }) }
 
-// wakeUp 记录唤醒者的栈，以被唤醒线程（wakee）的阻塞时长加权（bpf/wakeup.bpf.c）。
-// 帧序列：wakee 的 comm → 唤醒者 comm → 唤醒者栈（根 → 叶）。
+// wakeUp records the waker's stack, weighted by how long the woken thread (the wakee) was blocked
+// (bpf/wakeup.bpf.c).
+// Frames: the wakee's comm → the waker's comm → the waker's stack (root → leaf).
 type wakeUp struct {
 	s *bpfSession
 }
 
-// wakeupKey 与 bpf/wakeup.bpf.c 中的 struct wakeup_key 布局一致。
+// wakeupKey has the layout of struct wakeup_key in bpf/wakeup.bpf.c.
 type wakeupKey struct {
 	Waker       stackKey
-	TargetComm  [16]byte // 被唤醒线程的线程名
-	TargetPComm [16]byte // 被唤醒线程的进程名
+	TargetComm  [16]byte // thread name of the woken thread
+	TargetPComm [16]byte // process name of the woken thread
 }
 
 func (c *wakeUp) Start(opts Options) error {

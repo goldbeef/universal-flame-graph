@@ -1,4 +1,4 @@
-// Command ufg 是通用火焰图生成器。设计见 DESIGN.md。
+// Command ufg is a universal flame graph generator. See DESIGN.md for the design.
 package main
 
 import (
@@ -27,22 +27,27 @@ var version = "0.2.0-dev"
 const usage = `ufg — universal flame graph generator
 
 Usage:
-  ufg list                              列出内置火焰图类型
-  ufg record <type> [flags]             采集并渲染（Linux，需要 root 或 CAP_BPF+CAP_PERFMON）
-  ufg record -f spec.yaml [flags]       按 ProbeSpec 采集自定义探针
-  ufg record <probe> [--value V] [flags]  一行式自定义探针，例如 'uprobe:libc:malloc' --value arg1
-  ufg record --recipe NAME [--set K=V,...] [flags]  按配方采集（常见排查场景）
-  ufg recipes [search WORDS... | show NAME]       列出 / 搜索 / 查看配方
-  ufg plan [--run] [--llm cloud] "描述" [record flags]  把一句描述变成采集方案：先匹配配方，
-                                                  --llm cloud 时配方不命中就交给大模型规划
-                                                  （OpenAI；OPENAI_BASE_URL 可指向本地模型服务）
-  ufg probe ls kernel|tracepoint [GLOB]   列出可用的内核函数 / tracepoint
-  ufg probe ls perf [GLOB]                  列出 perf 事件（perf:sw:* / perf:hw:*）
-  ufg probe ls user TARGET [GLOB] [-p PID]  列出可执行文件或库中的函数
-  ufg probe ls usdt TARGET [GLOB] [-p PID]  列出可执行文件或库中的 USDT 探针
-  ufg render [flags] [input.folded]     把 folded 文件渲染为火焰图（跨平台）
-  ufg explain [flags] FILE.folded|.svg  让大模型解读火焰图（folded 或 ufg 生成的 SVG；摘要经脱敏后发给 OPENAI_BASE_URL 的模型）
-  ufg diff [flags] BEFORE AFTER         差分火焰图：比较两份 folded，红色变多、蓝色变少（跨平台）
+  ufg list                                 list the builtin flame graph types
+  ufg record <type> [flags]                record and render (Linux; needs root or CAP_BPF+CAP_PERFMON)
+  ufg record -f spec.yaml [flags]          record custom probes from a ProbeSpec
+  ufg record <probe> [--value V] [flags]   a one-line custom probe, e.g. 'uprobe:libc:malloc' --value arg1
+  ufg record --recipe NAME [--set K=V,...] [flags]
+                                           record with a recipe (common troubleshooting scenarios)
+  ufg recipes [search WORDS... | show NAME]
+                                           list, search or show recipes
+  ufg plan [--run] [--llm cloud] ["DESCRIPTION"] [record flags]
+                                           turn a description into a recording plan: match a recipe
+                                           first; with --llm cloud, let a model plan when none fits
+                                           (OpenAI; OPENAI_BASE_URL may point at a local model server)
+  ufg probe ls kernel|tracepoint [GLOB]    list kernel functions / tracepoints
+  ufg probe ls perf [GLOB]                 list perf events (perf:sw:* / perf:hw:*)
+  ufg probe ls user TARGET [GLOB] [-p PID] list the functions of an executable or library
+  ufg probe ls usdt TARGET [GLOB] [-p PID] list the USDT probes of an executable or library
+  ufg render [flags] [input.folded]        render a folded file as a flame graph (any OS)
+  ufg explain [flags] FILE.folded|.svg     let a model explain a flame graph (folded, or an SVG made by ufg;
+                                           a redacted summary goes to the model at OPENAI_BASE_URL)
+  ufg diff [flags] BEFORE AFTER            differential flame graph of two folded files: red grew,
+                                           blue shrank (any OS)
   ufg version
 
 Run 'ufg <command> -h' for command flags.
@@ -105,7 +110,7 @@ func runList(w io.Writer) error {
 	return nil
 }
 
-// outputFlags 是 render 与 record 共用的输出参数。
+// outputFlags are the output flags shared by render and record.
 type outputFlags struct {
 	output, format, title, palette string
 	width                          int
@@ -256,7 +261,7 @@ func runRecord(args []string) error {
 		fs.PrintDefaults()
 	}
 
-	// 类型名可以出现在 flag 前或后。
+	// The type may come before or after the flags.
 	var typ string
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		typ, args = args[0], args[1:]
@@ -279,7 +284,7 @@ func runRecord(args []string) error {
 		return errors.New("--user-only and --kernel-only are mutually exclusive")
 	}
 
-	// 自定义探针：-f spec.yaml，或类型位置上写的是探针点（含冒号）。
+	// Custom probes: -f spec.yaml, or a probe point (with a colon) where the type would go.
 	var ps *spec.ProbeSpec
 	if len(sets) > 0 && *recipeName == "" {
 		return errors.New("--set is for --recipe")
@@ -298,7 +303,7 @@ func runRecord(args []string) error {
 	}
 	switch {
 	case ps != nil:
-		// 配方
+		// a recipe
 	case *specFile != "" && typ != "":
 		return fmt.Errorf("give either -f or a type/probe, not both (got %q)", typ)
 	case *specFile != "":
@@ -333,7 +338,7 @@ func runRecord(args []string) error {
 		if out.palette == "" && ps.Palette != "" {
 			out.palette = ps.Palette
 		}
-		// spec 中的 pid / tid / stack 是默认值，命令行给出时以命令行为准。
+		// pid / tid / stack in the spec are defaults; the command line overrides them.
 		if !flagSet(fs, "p") {
 			*pid = uint(ps.Filter.PID)
 		}
@@ -431,7 +436,8 @@ func runRecord(args []string) error {
 		shallowStackHint(p, opts)
 	}
 	if opts.Unwind == collector.UnwindDWARF {
-		// 展开在哪里停下：end 是正常到达栈底，其余说明规则缺失或栈读不出来（见 bpf/unwind.h）
+		// where unwinding stopped: end means it reached the bottom of the stack; the others mean a missing
+		// rule or an unreadable stack (see bpf/unwind.h)
 		var stops []string
 		for k, v := range p.Meta {
 			if r, ok := strings.CutPrefix(k, "unwind."); ok {
@@ -464,8 +470,9 @@ func runRecord(args []string) error {
 	return nil
 }
 
-// shallowStackHint 在多数用户栈不完整时提示改用 --unwind dwarf：没有帧指针的程序（或库），
-// 沿帧指针回溯常在半路断掉或跳过几层（见 profile.TruncatedUserStacks）。
+// shallowStackHint suggests --unwind dwarf when most user stacks are incomplete: in programs (or
+// libraries) without frame pointers, the frame pointer walk often stops halfway or skips frames
+// (see profile.TruncatedUserStacks).
 func shallowStackHint(p *profile.Profile, opts collector.Options) {
 	tr, judged := profile.TruncatedUserStacks(p)
 	if judged == 0 || tr*2 <= judged {
@@ -479,15 +486,15 @@ func shallowStackHint(p *profile.Profile, opts collector.Options) {
 		"  the program or its libraries may be built without frame pointers. Try %s.\n", 100*float64(tr)/float64(judged), how)
 }
 
-// probeFlags 是可以覆盖 ProbeSpec 中对应字段的命令行参数。
+// probeFlags are the command-line flags that override the matching ProbeSpec fields.
 type probeFlags struct {
 	min, max string
 	every    uint
 	unit     string
-	freq     uint64 // -F：perf 探针按频率采样
+	freq     uint64 // -F: sample perf probes by frequency
 }
 
-// applyProbeFlags 用命令行参数覆盖 spec 的字段并重新校验。
+// applyProbeFlags overrides spec fields with command-line flags and validates the spec again.
 func applyProbeFlags(ps *spec.ProbeSpec, fs *flag.FlagSet, f probeFlags) error {
 	if flagSet(fs, "min") {
 		ps.Filter.Min = f.min
@@ -510,15 +517,16 @@ func applyProbeFlags(ps *spec.ProbeSpec, fs *flag.FlagSet, f probeFlags) error {
 	return ps.Validate()
 }
 
-// flagSet 报告命令行上是否给出了 name。
+// flagSet reports whether name was given on the command line.
 func flagSet(fs *flag.FlagSet, name string) bool {
 	set := false
 	fs.Visit(func(f *flag.Flag) { set = set || f.Name == name })
 	return set
 }
 
-// checkProbes 在正式采集前检查探针（DESIGN §9.6）：先查符号、黑名单、tracepoint 字段等，
-// 有错误时停止；再做预探测，测出事件频率并估算开销，过高时给出建议。
+// checkProbes checks the probes before recording (DESIGN §9.6): symbols, the blacklist, tracepoint
+// fields and so on, stopping on errors; then a precheck measures event rates and estimates the
+// overhead, with advice when it is too high.
 func checkProbes(ps *spec.ProbeSpec, opts collector.Options, sym symbolize.Symbolizer, precheck time.Duration) error {
 	findings := spec.DefaultEnv().Check(ps, opts.PID)
 	for _, f := range findings {
@@ -537,7 +545,7 @@ func checkProbes(ps *spec.ProbeSpec, opts collector.Options, sym symbolize.Symbo
 	}
 	stacks := opts.UserStacks || opts.KernelStacks
 	for _, p := range ps.Probes {
-		rate := rates[p.Name] / float64(ps.Weight(p)) // 采样后实际抓栈的频率
+		rate := rates[p.Name] / float64(ps.Weight(p)) // stacks actually taken per second, after sampling
 		over := spec.Overhead(p, rate, stacks)
 		what := "events/s"
 		if freq, _ := ps.PerfSampling(p); p.EntryPoint.Kind == spec.KindPerf && freq > 0 {
@@ -574,7 +582,7 @@ func runProbe(args []string) error {
 		fmt.Fprintln(fs.Output(), "                                         TARGET is a path, a library name such as libc, or pid:N")
 		fs.PrintDefaults()
 	}
-	// flag 可以出现在位置参数之间。
+	// Flags may appear between positional arguments.
 	var pos []string
 	rest := args[1:]
 	for {
@@ -608,7 +616,7 @@ func runProbe(args []string) error {
 		}
 		switch kind {
 		case "perf":
-			// 固定的事件表：sw:NAME 与 hw:NAME。硬件事件在虚拟机里常常不可用。
+			// A fixed table of events: sw:NAME and hw:NAME. Hardware events are often unavailable in VMs.
 			for _, typ := range []string{"sw", "hw"} {
 				for _, n := range spec.PerfEventNames(typ) {
 					names = append(names, typ+":"+n)
@@ -666,8 +674,9 @@ func runProbe(args []string) error {
 	return nil
 }
 
-// hostPath 把 /proc/<pid>/root/<path> 换成 <path>，前提是本机同一路径上就是同一个文件：
-// 这样列出的探针点不依赖某个进程是否还活着。容器内的文件保持原样。
+// hostPath turns /proc/<pid>/root/<path> into <path> when the same path on the host is the same
+// file, so the listed probe points do not depend on that process staying alive. Files inside
+// containers are kept as they are.
 func hostPath(p string) string {
 	rest, ok := strings.CutPrefix(p, "/proc/")
 	if !ok {
@@ -686,8 +695,8 @@ func hostPath(p string) string {
 	return host
 }
 
-// usdtNames 返回文件中的 USDT 探针（PROVIDER:NAME，去重）；位置数与信号量写到 stderr，
-// 标准输出保持每行一个可直接使用的探针点。
+// usdtNames returns the USDT probes in a file (PROVIDER:NAME, deduplicated); location counts and
+// semaphores go to stderr, so stdout keeps one usable probe point per line.
 func usdtNames(file string) ([]string, error) {
 	probes, err := spec.USDTProbes(file)
 	if err != nil {

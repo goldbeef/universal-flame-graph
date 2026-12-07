@@ -6,38 +6,39 @@ import (
 	"slices"
 )
 
-// CFAType 是紧凑规则中 CFA 的算法。BPF 侧只认这几种；其余（DWARF 表达式、以别的寄存器为基准）
-// 记为 CFAUnknown，展开到这里就停下。
+// CFAType is how a compact rule computes the CFA. BPF knows only these; anything else (DWARF
+// expressions, other base registers) becomes CFAUnknown, where unwinding stops.
 type CFAType uint8
 
 const (
-	CFAUnknown CFAType = iota // 无规则：不在任何 FDE 内，或规则无法表达
+	CFAUnknown CFAType = iota // no rule: outside every FDE, or not expressible
 	CFASP                     // CFA = SP + Off
-	CFAFP                     // CFA = FP + Off（x86_64 的 RBP，arm64 的 x29）
-	CFAPLT                    // x86_64 PLT 桩：CFA = SP + Off + ((IP & 15) >= PLT ? 8 : 0)
-	CFAEnd                    // 最外层帧（返回地址为 undefined，如 _start、线程入口）
+	CFAFP                     // CFA = FP + Off (RBP on x86_64, x29 on arm64)
+	CFAPLT                    // x86_64 PLT stubs: CFA = SP + Off + ((IP & 15) >= PLT ? 8 : 0)
+	CFAEnd                    // the outermost frame (undefined return address, as in _start or thread entry)
 )
 
-// RAInLR 是 arm64 上 RAOff 的特殊值：返回地址仍在链接寄存器 x30 中，只在最内层帧可用。
+// RAInLR is a special RAOff on arm64: the return address is still in the link register x30, usable
+// only in the innermost frame.
 const RAInLR = 0
 
-// Entry 是从 PC 起适用的一条紧凑规则，地址为 ELF 虚拟地址。
+// Entry is a compact rule that applies from PC on; addresses are ELF virtual addresses.
 type Entry struct {
 	PC     uint64
 	CFA    CFAType
-	PLT    uint8 // CFAPLT 的阈值（glibc 的 .plt 为 11，.plt.sec 等为 10）
+	PLT    uint8 // the CFAPLT threshold (11 for glibc's .plt, 10 for .plt.sec and the like)
 	CFAOff int32
-	FPOff  int16 // 0：帧指针寄存器未保存（值不变）；否则保存在 [CFA+FPOff]
-	RAOff  int16 // 返回地址保存在 [CFA+RAOff]；arm64 上 RAInLR 表示仍在 x30。x86_64 恒为 -8
+	FPOff  int16 // 0: the frame pointer is not saved (unchanged); otherwise saved at [CFA+FPOff]
+	RAOff  int16 // the return address is saved at [CFA+RAOff]; RAInLR on arm64 means still in x30. Always -8 on x86_64
 }
 
-// Stats 统计生成紧凑表时各类行的数量。
+// Stats counts the kinds of rows seen while building a compact table.
 type Stats struct {
-	Rows        int // CFI 行数
-	Unsupported int // 无法表达、记为 CFAUnknown 的行
+	Rows        int // CFI rows
+	Unsupported int // rows not expressible, recorded as CFAUnknown
 }
 
-// 各架构的 DWARF 寄存器号
+// DWARF register numbers per architecture
 const (
 	x86RBP = 6
 	x86RSP = 7
@@ -48,8 +49,8 @@ const (
 	arm64SP = 31
 )
 
-// Compact 把 FDE 行表转换成按 PC 排序的紧凑规则。FDE 之间的空隙记为 CFAUnknown，
-// 相邻且相同的规则合并成一条。
+// Compact turns FDE rows into compact rules sorted by PC. Gaps between FDEs become CFAUnknown, and
+// adjacent identical rules merge into one.
 func Compact(fdes []FDE, arch Arch) ([]Entry, Stats) {
 	fdes = slices.Clone(fdes)
 	slices.SortFunc(fdes, func(a, b FDE) int {
@@ -153,7 +154,7 @@ func convert(r Row, f FDE, arch Arch) Entry {
 		}
 		e.RAOff = int16(raRule.Off)
 		if arch == ArchX86_64 && e.RAOff != -8 {
-			return Entry{} // x86_64 的返回地址总在 CFA-8；别的写法 BPF 侧不处理
+			return Entry{} // the x86_64 return address is always at CFA-8; BPF handles nothing else
 		}
 	case RuleUnset, RuleSameValue:
 		if arch != ArchARM64 {
@@ -178,12 +179,12 @@ func convert(r Row, f FDE, arch Arch) Entry {
 
 func fits16(v int64) bool { return v == int64(int16(v)) }
 
-// matchPLT 识别 x86_64 PLT 桩的 CFA 表达式：
+// matchPLT recognizes the CFA expression of x86_64 PLT stubs:
 //
 //	DW_OP_breg7 (rsp) OFF; DW_OP_breg16 (rip) 0; DW_OP_lit15; DW_OP_and;
 //	DW_OP_litN; DW_OP_ge; DW_OP_lit3; DW_OP_shl; DW_OP_plus
 //
-// 含义是 CFA = RSP + OFF + ((RIP & 15) >= N ? 8 : 0)：桩的后半段已经压入了一个参数。
+// meaning CFA = RSP + OFF + ((RIP & 15) >= N ? 8 : 0): the second half of a stub has pushed an argument.
 func matchPLT(expr []byte) (off int32, plt uint8, ok bool) {
 	const (
 		opBreg7  = 0x77
@@ -216,7 +217,7 @@ func matchPLT(expr []byte) (off int32, plt uint8, ok bool) {
 	return int32(o), n - opLit0, true
 }
 
-// Lookup 返回覆盖 pc 的规则（表须按 PC 升序）；pc 落在第一条之前时返回 false。
+// Lookup returns the rule covering pc (the table must be sorted by PC); false when pc precedes the first.
 func Lookup(table []Entry, pc uint64) (Entry, bool) {
 	i, found := slices.BinarySearchFunc(table, pc, func(e Entry, pc uint64) int {
 		switch {

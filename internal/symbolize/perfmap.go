@@ -11,17 +11,18 @@ import (
 	"time"
 )
 
-// JIT 运行时（Java 的 perf-map-agent / -XX:+DumpPerfMapAtExit、Node 的 --perf-basic-prof、
-// .NET 的 DOTNET_PerfMapEnabled、LuaJIT 等）把生成的代码写进 /tmp/perf-<pid>.map，每行：
+// JIT runtimes (Java's perf-map-agent / -XX:+DumpPerfMapAtExit, Node's --perf-basic-prof,
+// .NET's DOTNET_PerfMapEnabled, LuaJIT, ...) write their generated code to /tmp/perf-<pid>.map, one
+// line each:
 //
-//	<起始地址, 十六进制> <长度, 十六进制> <名字>
+//	<start, hex> <length, hex> <name>
 //
-// 名字可以含空格。JIT 代码位于匿名映射中，ELF 符号表里找不到。
+// Names may contain spaces. JIT code lives in anonymous mappings, not in any ELF symbol table.
 
-// perfMapMaxSize 限制读取的文件大小：文件由被观测进程写入，不能信任其大小。
+// perfMapMaxSize limits how much is read: the observed process writes the file, so its size is untrusted.
 const perfMapMaxSize = 256 << 20
 
-// perfMapMaxName 限制单个名字的长度。
+// perfMapMaxName limits the length of one name.
 const perfMapMaxName = 512
 
 type perfMap struct {
@@ -31,7 +32,7 @@ type perfMap struct {
 	path    string
 }
 
-// lookup 返回包含 addr 的 JIT 符号。
+// lookup returns the JIT symbol containing addr.
 func (pm *perfMap) lookup(addr uint64) (string, bool) {
 	i := sort.Search(len(pm.syms), func(i int) bool { return pm.syms[i].addr > addr })
 	if i == 0 {
@@ -44,8 +45,8 @@ func (pm *perfMap) lookup(addr uint64) (string, bool) {
 	return s.name, true
 }
 
-// parsePerfMap 解析 perf map 内容；格式错误的行被跳过。后写入的条目覆盖先写入的同址条目
-// （JIT 会重新编译同一段内存）。
+// parsePerfMap parses perf map content, skipping malformed lines. Later entries replace earlier ones
+// at the same address (JITs recompile into the same memory).
 func parsePerfMap(data []byte) []usym {
 	var syms []usym
 	sc := bufio.NewScanner(bytes.NewReader(data))
@@ -66,7 +67,7 @@ func parsePerfMap(data []byte) []usym {
 		}
 		syms = append(syms, usym{addr: start, size: size, name: name})
 	}
-	// 同址条目只保留最后写入的一个（稳定排序保持文件中的先后顺序）。
+	// keep only the last entry at each address (the stable sort keeps file order)
 	sort.SliceStable(syms, func(i, j int) bool { return syms[i].addr < syms[j].addr })
 	out := syms[:0]
 	for i, s := range syms {
@@ -78,8 +79,8 @@ func parsePerfMap(data []byte) []usym {
 	return out
 }
 
-// nsPID 返回进程在自己 PID 命名空间里的 pid（/proc/<pid>/status 中 NSpid 的最后一项）：
-// 容器里的 JIT 运行时用这个 pid 命名 perf map。读取失败时返回宿主机 pid。
+// nsPID returns the process's pid in its own PID namespace (the last NSpid item in /proc/<pid>/status):
+// JIT runtimes in containers name the perf map by it. On failure, the host pid.
 func nsPID(procRoot string, tgid uint32) uint32 {
 	data, err := os.ReadFile(fmt.Sprintf("%s/%d/status", procRoot, tgid))
 	if err != nil {
@@ -98,7 +99,7 @@ func nsPID(procRoot string, tgid uint32) uint32 {
 	return tgid
 }
 
-// procUID 返回进程的真实 uid；失败时返回 -1。
+// procUID returns the real uid of the process, or -1 on failure.
 func procUID(procRoot string, tgid uint32) int64 {
 	data, err := os.ReadFile(fmt.Sprintf("%s/%d/status", procRoot, tgid))
 	if err != nil {
@@ -116,7 +117,8 @@ func procUID(procRoot string, tgid uint32) int64 {
 	return -1
 }
 
-// perfMapCandidates 列出 perf map 的可能位置：先进入进程的挂载命名空间（容器内的 /tmp），再看宿主机。
+// perfMapCandidates lists where the perf map may be: the process's mount namespace first (/tmp in a
+// container), then the host.
 func perfMapCandidates(procRoot string, tgid uint32) []string {
 	ns := nsPID(procRoot, tgid)
 	return []string{
@@ -125,9 +127,9 @@ func perfMapCandidates(procRoot string, tgid uint32) []string {
 	}
 }
 
-// loadPerfMap 读取进程的 perf map。与 perf 一样，只接受属于该进程用户或 root 的文件：
-// /tmp 人人可写，别的用户可以抢先创建 perf-<pid>.map 来伪造符号名。
-// 文件不存在时返回 nil。
+// loadPerfMap reads a process's perf map. Like perf, it only accepts files owned by the process's user
+// or root: /tmp is world-writable, and another user could create perf-<pid>.map first to fake names.
+// nil when there is no file.
 func loadPerfMap(procRoot string, tgid uint32) *perfMap {
 	uid := procUID(procRoot, tgid)
 	for _, p := range perfMapCandidates(procRoot, tgid) {
@@ -147,7 +149,7 @@ func loadPerfMap(procRoot string, tgid uint32) *perfMap {
 	return nil
 }
 
-// stale 判断 perf map 文件自读取后是否被追加过（JIT 不断写入新编译的方法）。
+// stale reports whether the perf map grew since it was read (JITs keep appending newly compiled methods).
 func (pm *perfMap) stale() bool {
 	fi, err := os.Stat(pm.path)
 	return err == nil && (fi.Size() != pm.size || !fi.ModTime().Equal(pm.modTime))

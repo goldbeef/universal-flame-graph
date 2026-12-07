@@ -19,7 +19,7 @@ func folded(t *testing.T, s string) *profile.Profile {
 	return p
 }
 
-// fills 返回每个帧名对应的填充色与悬停说明。
+// fills returns the fill color and hover text of each frame name.
 func fills(t *testing.T, svg string) map[string][2]string {
 	t.Helper()
 	re := regexp.MustCompile(`data-n="([^"]*)"[^>]*><title>([^<]*)</title><rect [^>]*fill="([^"]*)"`)
@@ -42,12 +42,12 @@ func TestDiffSVG(t *testing.T) {
 		return fills(t, b.String())
 	}
 
-	// 不缩放：main +25（最大，最深的红），slow +20（红），fast 不变（白），new 是新出现的（红）
+	// not scaled: main +25 (largest, deepest red), slow +20 (red), fast unchanged (white), new is new (red)
 	f := render(DiffOptions{})
 	if got := f["main"][0]; got != rgb(255, 80, 80) {
 		t.Errorf("main fill = %s, want the deepest red", got)
 	}
-	if got := f["slow"][0]; got != rgb(255, 114, 114) { // 255-175*0.8，rgb 取整
+	if got := f["slow"][0]; got != rgb(255, 114, 114) { // 255-175*0.8, rounded
 		t.Errorf("slow fill = %s, want red at 20/25", got)
 	}
 	if got := f["fast"][0]; got != rgb(255, 255, 255) {
@@ -60,13 +60,13 @@ func TestDiffSVG(t *testing.T) {
 		t.Error("after-shaped graph should not draw frames that only exist in before")
 	}
 
-	// 缩放：before 总量 25 → 50（×2），fast 10→20 对 10，变少（蓝）
+	// scaled: before totals 25 → 50 (×2), fast 10→20 vs 10, so fewer (blue)
 	f = render(DiffOptions{Normalize: true})
 	if got := f["fast"][0]; !strings.HasPrefix(got, "rgb(") || got == rgb(255, 255, 255) || !isBlue(got) {
 		t.Errorf("normalized fast fill = %s, want blue", got)
 	}
 
-	// before 的形状：gone 可见，并标为消失（蓝）
+	// the shape of before: gone is visible and marked as gone (blue)
 	f = render(DiffOptions{ShapeBefore: true})
 	if g, ok := f["gone"]; !ok || !isBlue(g[0]) || !strings.Contains(g[1], "gone") {
 		t.Errorf("before-shaped gone = %v, want a blue frame marked gone", g)

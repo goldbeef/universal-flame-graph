@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-// fakeEnv 构造一个假的 /proc、tracefs 与 debugfs。
+// fakeEnv builds a fake /proc, tracefs and debugfs.
 func fakeEnv(t *testing.T) Env {
 	t.Helper()
 	root := t.TempDir()
@@ -46,7 +46,7 @@ func TestCheck(t *testing.T) {
 	env := fakeEnv(t)
 	cases := []struct {
 		yaml string
-		want []string // 每条期望的结果（子串），按出现顺序；空表示没有任何结果
+		want []string // each expected finding (a substring), in order; empty means no findings
 	}{
 		{"probes: [{entry: 'kprobe:vfs_read'}]\n", nil},
 		{"probes: [{entry: 'kprobe:mod_fn'}]\n", nil},
@@ -63,21 +63,21 @@ func TestCheck(t *testing.T) {
 		{"probes: [{entry: 'tracepoint:block:block_rq_issue'}]\nvalue: {mode: field, field: rwbs}\n", []string{"not an integer"}},
 		{"probes: [{entry: 'tracepoint:block:rq_issue'}]\n", []string{"tracepoint not found; did you mean: block:block_rq_issue"}},
 		{"probes: [{entry: 'uprobe:lib:exported_fn'}]\n", nil},
-		// hidden_fn 只在单独的调试文件里：uprobe 只看文件本身的符号表。
+		// hidden_fn is only in the separate debug file: uprobes only see the file's own symbol table.
 		{"probes: [{entry: 'uprobe:lib:hidden_fn'}]\n", []string{"symbol not found", "the file is stripped"}},
 		{"probes: [{entry: 'uprobe:lib:exported'}]\n", []string{"did you mean: exported_fn"}},
 		{"probes: [{entry: 'uprobe:nolib:f'}]\n", []string{"uprobe target nolib"}},
 		{"probes: [{entry: 'usdt:" + abs(t, usdtFixture) + ":fix:start'}]\n", nil},
 		{"probes: [{entry: 'usdt:" + abs(t, usdtFixture) + ":fix:tock'}]\n", []string{"no USDT probe fix:tock", "did you mean: fix:tick"}},
 		{"probes: [{entry: 'usdt:lib:fix:start'}]\n", []string{"has no USDT probes"}},
-		// match 的字段在入口、出口两边都要有，且是整数。
+		// match fields must exist at both entry and exit, and be integers.
 		{"probes: [{entry: 'tracepoint:block:block_rq_issue', exit: 'tracepoint:block:block_rq_complete', match: [dev, sector]}]\nvalue: {mode: latency}\n", nil},
 		{"probes: [{entry: 'tracepoint:block:block_rq_issue', exit: 'tracepoint:block:block_rq_complete', match: [dev, bytes]}]\nvalue: {mode: latency}\n", []string{"block_rq_complete", "match:", "bytes"}},
 		{"probes: [{entry: 'tracepoint:block:block_rq_issue', exit: 'tracepoint:block:block_rq_complete', match: rwbs}]\nvalue: {mode: latency}\n", []string{"block_rq_issue", "not an integer", "block_rq_complete", "not an integer"}},
-		// 带 __data_loc 的系统调用入口事件：警告会漏事件，给出替代。
+		// a syscall entry event with __data_loc: warn about missed events and suggest an alternative.
 		{"probes: [{entry: 'tracepoint:syscalls:sys_enter_write'}]\n", []string{"warning:", "miss", "syscalls:sys_exit_write"}},
 		{"probes: [{entry: 'tracepoint:syscalls:sys_exit_read'}]\n", nil},
-		// 两个探针各自报告。
+		// two probes report separately.
 		{"probes: [{name: a, entry: 'kprobe:nope1'}, {name: b, entry: 'kprobe:nope2'}]\n", []string{"probe a:", "probe b:"}},
 	}
 	for _, c := range cases {
@@ -110,7 +110,7 @@ func TestCheckSeverity(t *testing.T) {
 	if f := env.Check(mustParse(t, "probes: [{entry: 'kprobe:nope'}]\n"), 0); !HasErrors(f) {
 		t.Errorf("missing function should be an error: %v", f)
 	}
-	// 读不到 kallsyms 时只给警告，不阻止采集。
+	// Without readable kallsyms there is only a warning; recording is not blocked.
 	env.ProcRoot = t.TempDir()
 	if f := env.Check(mustParse(t, "probes: [{entry: 'kprobe:vfs_read'}]\n"), 0); HasErrors(f) || len(f) != 1 || !strings.Contains(f[0].Message, "cannot check kernel symbols") {
 		t.Errorf("unreadable kallsyms: %v", f)
@@ -157,9 +157,9 @@ func TestOverhead(t *testing.T) {
 		want   float64
 	}{
 		{kp, 10000, true, 0.02},   // 10k/s × 2µs
-		{kp, 10000, false, 0.005}, // 不抓栈（预探测）
+		{kp, 10000, false, 0.005}, // no stacks (precheck)
 		{up, 10000, true, 0.045},  // 10k/s × 4.5µs
-		{lat, 10000, true, 0.075}, // 再加出口 3µs
+		{lat, 10000, true, 0.075}, // plus 3µs for the exit
 	} {
 		if got := Overhead(c.p, c.rate, c.stacks); got < c.want*0.999 || got > c.want*1.001 {
 			t.Errorf("Overhead(%s, %.0f/s, stacks=%v) = %.4f, want %.4f", c.p.Entry, c.rate, c.stacks, got, c.want)

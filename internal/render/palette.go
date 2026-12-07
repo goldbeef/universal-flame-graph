@@ -7,20 +7,21 @@ import (
 	"ufg/internal/profile"
 )
 
-// 颜色由「帧名哈希 → 色系内偏移」决定：同一函数在多次运行、多张图中颜色一致，便于对比。
+// Colors come from a hash of the frame name, mapped into the palette's range: a function keeps its color
+// across runs and graphs, which makes comparing them easier.
 //
-// 色系（见 DESIGN.md §5.4）：
+// Palettes (see DESIGN.md §5.4):
 //
-//	hot     on-cpu     用户态红→黄，内核橙，JIT 绿
-//	io      off-cpu    蓝
-//	wakeup  wakeup     青
-//	offwake off-wake   主体蓝、唤醒者青
-//	mem     pagefault  绿
+//	hot     on-cpu     user red→yellow, kernel orange, JIT green
+//	io      off-cpu    blue
+//	wakeup  wakeup     aqua
+//	offwake off-wake   blue for the subject, aqua for the waker
+//	mem     pagefault  green
 
-// Palettes 列出可用的配色名。
+// Palettes lists the palette names.
 var Palettes = []string{"hot", "io", "wakeup", "offwake", "mem"}
 
-// ValidPalette 报告 name 是否为已知配色。
+// ValidPalette reports whether name is a known palette.
 func ValidPalette(name string) bool {
 	for _, p := range Palettes {
 		if p == name {
@@ -30,7 +31,7 @@ func ValidPalette(name string) bool {
 	return false
 }
 
-// hash3 把名字映射为 [0,1) 区间内的三个伪随机数。
+// hash3 maps a name to three pseudo-random numbers in [0,1).
 func hash3(name string) (a, b, c float64) {
 	h := fnv.New64a()
 	h.Write([]byte(name))
@@ -46,7 +47,7 @@ func rgb(r, g, b float64) string {
 	return fmt.Sprintf("rgb(%d,%d,%d)", int(r), int(g), int(b))
 }
 
-// Color 返回帧在指定配色下的填充色。
+// Color returns the fill color of a frame in the given palette.
 func Color(palette string, f profile.Frame) string {
 	a, b, c := hash3(f.Name)
 	switch f.Kind {

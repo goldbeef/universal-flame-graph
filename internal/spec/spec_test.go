@@ -113,7 +113,7 @@ func TestDefaults(t *testing.T) {
 	}
 }
 
-// TestInvalid 覆盖所有静态校验规则：每条 spec 只违反一条规则，错误信息要指出它。
+// TestInvalid covers every static rule: each spec breaks one rule, and the error must name it.
 func TestInvalid(t *testing.T) {
 	const head = "apiVersion: ufg/v1\n"
 	cases := []struct{ yaml, want string }{
@@ -147,7 +147,7 @@ func TestInvalid(t *testing.T) {
 		{head + "probes: [{entry: 'kprobe:f'}]\nvalue: {mode: field, field: bytes}\n", "tracepoint entry"},
 		{head + "probes: [{entry: 'tracepoint:a:b'}]\nvalue: {mode: field}\n", "value.field \"\""},
 		{head + "probes: [{entry: 'tracepoint:a:b'}]\nvalue: {mode: count, field: x}\n", "only used with mode field"},
-		// 其他字段
+		// other fields
 		{head + "probes: [{entry: 'kprobe:f'}]\nstack: both\n", "stack \"both\""},
 		{head + "probes: [{entry: 'kprobe:f'}]\nunit: 'k b'\n", "single word"},
 		{head + "probes: [{entry: 'kprobe:f'}]\nfilter: {comm: abcdefghijklmnop}\n", "at most 15 bytes"},
@@ -168,7 +168,7 @@ func TestInvalid(t *testing.T) {
 			t.Errorf("spec:\n%s\nerror = %v\nwant it to mention %q", c.yaml, err, c.want)
 		}
 	}
-	// 多条错误一次报出，不必一条条改。
+	// Several errors are reported at once, so they need not be fixed one by one.
 	_, err := Parse([]byte(head + "probes: [{entry: 'kprobe:f'}]\nstack: x\nunit: 'a b'\n"))
 	if err == nil || !strings.Contains(err.Error(), "stack") || !strings.Contains(err.Error(), "unit") {
 		t.Errorf("want both errors reported, got %v", err)
@@ -202,7 +202,7 @@ func TestOneLiner(t *testing.T) {
 	if s.Value != (Value{Mode: ModeArg, Arg: 1}) || s.Probes[0].Name != "malloc" || s.APIVersion != APIVersion {
 		t.Errorf("arg1: %+v", s)
 	}
-	// latency 省略 exit 时自动补上返回探针。
+	// latency without exit gets the return probe.
 	for entry, exit := range map[string]string{
 		"kprobe:vfs_fsync_range": "kretprobe:vfs_fsync_range",
 		"uprobe:libc:fsync":      "uretprobe:libc:fsync",
@@ -235,13 +235,13 @@ func TestOneLiner(t *testing.T) {
 }
 
 func TestPerfSpec(t *testing.T) {
-	// 别名归一化到标准名。
+	// Aliases normalize to the standard name.
 	if p, err := ParsePoint("perf:hw:cycles"); err != nil || p.Symbol != "cpu-cycles" {
 		t.Errorf("alias: %+v %v", p, err)
 	}
 	parse := func(y string) (*ProbeSpec, error) { return Parse([]byte("apiVersion: ufg/v1\n" + y)) }
 
-	// 默认采样：cpu-clock 按 99 Hz（样本），page-faults 每次一个事件。
+	// Default sampling: cpu-clock at 99 Hz (samples), page-faults one event each.
 	s, err := parse("probes: [{entry: 'perf:sw:cpu-clock'}]\n")
 	if err != nil {
 		t.Fatal(err)
@@ -267,7 +267,7 @@ func TestPerfSpec(t *testing.T) {
 	if err != nil || s.Unit != "samples" || s.Weight(s.Probes[0]) != 1 {
 		t.Errorf("freq: %v %+v", err, s)
 	}
-	// 推导出的单位在重新校验时重算；显式给出的不变。
+	// Derived units are recomputed on revalidation; explicit ones stay.
 	s, _ = parse("probes: [{entry: 'perf:sw:page-faults'}]\n")
 	s.Sampling.Freq = 49
 	if err := s.Validate(); err != nil || s.Unit != "samples" {
@@ -277,7 +277,7 @@ func TestPerfSpec(t *testing.T) {
 	if err := s.Validate(); err != nil || s.Unit != "hits" {
 		t.Errorf("explicit unit: %v unit %s", err, s.Unit)
 	}
-	// 混合单位退回 events。
+	// Mixed units fall back to events.
 	s, err = parse("probes: [{name: a, entry: 'perf:sw:page-faults'}, {name: b, entry: 'perf:sw:context-switches'}]\n")
 	if err != nil || s.Unit != "events" {
 		t.Errorf("mixed units: %v %s", err, s.Unit)

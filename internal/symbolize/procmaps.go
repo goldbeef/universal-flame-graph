@@ -8,18 +8,18 @@ import (
 	"strings"
 )
 
-// mapping 是 /proc/<pid>/maps 中的一个可执行映射。
+// mapping is an executable mapping in /proc/<pid>/maps.
 type mapping struct {
 	start, end uint64
-	offset     uint64 // 文件内偏移
-	path       string // 为空表示匿名映射（如 JIT 代码）；以 '[' 开头表示特殊映射（[vdso] 等）
-	deleted    bool   // 映射的文件已被删除（升级后的二进制等）
+	offset     uint64 // offset in the file
+	path       string // empty for anonymous mappings (JIT code etc.); starting with '[' for special ones ([vdso] etc.)
+	deleted    bool   // the mapped file was deleted (an upgraded binary, say)
 	file       *elfFile
 }
 
 func (m *mapping) special() bool { return strings.HasPrefix(m.path, "[") }
 
-// parseMaps 解析 /proc/<pid>/maps，只保留可执行映射，按起始地址排序。
+// parseMaps parses /proc/<pid>/maps, keeping executable mappings sorted by start address.
 //
 //	55d0c7a00000-55d0c7a2e000 r-xp 00002000 08:01 1835014    /usr/bin/bash
 func parseMaps(data []byte) []mapping {
@@ -43,7 +43,7 @@ func parseMaps(data []byte) []mapping {
 		}
 		m := mapping{start: start, end: end, offset: off}
 		if len(fields) >= 6 {
-			// 路径可能包含空格，取第 6 列起的全部内容。
+			// paths may contain spaces: take everything from the 6th column on
 			m.path = strings.Join(fields[5:], " ")
 			if p, ok := strings.CutSuffix(m.path, " (deleted)"); ok {
 				m.path, m.deleted = p, true
@@ -55,7 +55,7 @@ func parseMaps(data []byte) []mapping {
 	return out
 }
 
-// findMapping 返回包含 ip 的映射。
+// findMapping returns the mapping containing ip.
 func findMapping(maps []mapping, ip uint64) *mapping {
 	i := sort.Search(len(maps), func(i int) bool { return maps[i].end > ip })
 	if i < len(maps) && maps[i].start <= ip {

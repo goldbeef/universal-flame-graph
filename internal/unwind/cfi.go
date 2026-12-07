@@ -1,9 +1,11 @@
-// Package unwind 解析 ELF 中的调用帧信息（.eh_frame），生成 BPF 侧栈展开用的紧凑规则表。
+// Package unwind parses the call frame information (.eh_frame) of ELF files into compact rule tables
+// for stack unwinding in BPF.
 //
-// 没有帧指针的程序，仅靠帧指针回溯只能拿到一两层用户栈（DESIGN §7.3）。.eh_frame 是 C++ 异常
-// 处理所需，几乎所有 ELF 都带着它，即使编译时去掉了帧指针。它为每段代码说明「当前帧的 CFA
-// （调用前的栈指针）怎么算、返回地址与各寄存器保存在哪」。本包先把它解释成完整的 DWARF CFI
-// 行表（Row），再按架构压缩成 BPF 能直接使用的规则（见 table.go）。
+// For programs without frame pointers, a frame-pointer walk gets only one or two user frames (DESIGN
+// §7.3). C++ exception handling needs .eh_frame, so almost every ELF file has it even without frame
+// pointers. For each range of code it says how to compute the CFA (the stack pointer before the call)
+// and where the return address and registers are saved. This package interprets it into full DWARF
+// CFI rows (Row), then compresses them per architecture into rules BPF can use directly (table.go).
 package unwind
 
 import (
@@ -12,21 +14,21 @@ import (
 	"fmt"
 )
 
-// RuleKind 是一个寄存器在某一行上的恢复规则（DWARF 5 §6.4.1）。
+// RuleKind is how a register is recovered in a row (DWARF 5 §6.4.1).
 type RuleKind uint8
 
 const (
-	RuleUnset         RuleKind = iota // 未出现在 CFI 中：按架构默认（通常等同 same value）
-	RuleUndefined                     // 值不可恢复；返回地址为 undefined 表示栈底
-	RuleSameValue                     // 与内层帧相同
-	RuleOffset                        // 保存在 [CFA+Off]
-	RuleValOffset                     // 值就是 CFA+Off
-	RuleRegister                      // 保存在寄存器 Reg 中
-	RuleExpression                    // 保存在 [Expr 的结果]
-	RuleValExpression                 // 值是 Expr 的结果
+	RuleUnset         RuleKind = iota // not in the CFI: the architecture default (usually same value)
+	RuleUndefined                     // not recoverable; an undefined return address marks the stack bottom
+	RuleSameValue                     // same as in the inner frame
+	RuleOffset                        // saved at [CFA+Off]
+	RuleValOffset                     // the value is CFA+Off
+	RuleRegister                      // saved in register Reg
+	RuleExpression                    // saved at [the result of Expr]
+	RuleValExpression                 // the value is the result of Expr
 )
 
-// Rule 是一个寄存器的恢复规则。
+// Rule is how a register is recovered.
 type Rule struct {
 	Kind RuleKind
 	Off  int64
@@ -34,25 +36,25 @@ type Rule struct {
 	Expr []byte
 }
 
-// CFARule 说明 CFA 怎么算：Expr 为空时是 Reg+Off，否则是 DWARF 表达式。
+// CFARule says how to compute the CFA: Reg+Off when Expr is empty, otherwise a DWARF expression.
 type CFARule struct {
 	Reg  uint64
 	Off  int64
 	Expr []byte
 }
 
-// Row 是 CFI 表的一行：从 PC 起（直到下一行或 FDE 结束）适用的规则。
+// Row is a row of the CFI table: the rules from PC on (until the next row or the end of the FDE).
 type Row struct {
 	PC   uint64
 	CFA  CFARule
 	Regs map[uint64]Rule
 }
 
-// FDE 是一段连续代码 [Start, End) 的 CFI 表。
+// FDE is the CFI table of a contiguous range of code [Start, End).
 type FDE struct {
 	Start, End uint64
-	RAReg      uint64 // 返回地址所在的列（x86_64 为 16，arm64 为 30）
-	Signal     bool   // 信号帧（CIE 增强串中的 S）
+	RAReg      uint64 // the column of the return address (16 on x86_64, 30 on arm64)
+	Signal     bool   // a signal frame (S in the CIE augmentation string)
 	Rows       []Row
 }
 
@@ -62,11 +64,11 @@ type cie struct {
 	raReg     uint64
 	fdeEnc    byte
 	signal    bool
-	zAug      bool // 增强串以 'z' 开头：FDE 带增强数据长度
+	zAug      bool // the augmentation string starts with 'z': FDEs carry an augmentation data length
 	initial   []byte
 }
 
-// 指针编码（DW_EH_PE_*）
+// Pointer encodings (DW_EH_PE_*)
 const (
 	peAbsptr  = 0x00
 	peUleb128 = 0x01
@@ -194,7 +196,8 @@ func (r *reader) bytes(n uint64) []byte {
 	return v
 }
 
-// ptr 读出一个按 enc 编码的指针；secAddr 是 .eh_frame 的装载地址（pcrel 相对于字段自身的地址）。
+// ptr reads a pointer encoded per enc; secAddr is the load address of .eh_frame (pcrel is relative to
+// the field's own address).
 func (r *reader) ptr(enc byte, secAddr uint64, ptrSize int) uint64 {
 	if enc == peOmit {
 		return 0
@@ -233,7 +236,7 @@ func (r *reader) ptr(enc byte, secAddr uint64, ptrSize int) uint64 {
 	case pePcrel:
 		v += fieldAddr
 	default:
-		// datarel / textrel / funcrel 在 x86_64 与 arm64 的 .eh_frame 中不会出现
+		// datarel / textrel / funcrel do not occur in .eh_frame on x86_64 and arm64
 		r.fail("unsupported pointer application %#x", enc&0x70)
 	}
 	if enc&peIndir != 0 {
@@ -242,8 +245,8 @@ func (r *reader) ptr(enc byte, secAddr uint64, ptrSize int) uint64 {
 	return v
 }
 
-// ParseEHFrame 解析 .eh_frame 节的内容。secAddr 是该节在 ELF 中的虚拟地址，
-// 返回的地址都是 ELF 虚拟地址（未加装载偏移）。ptrSize 为 4 或 8。
+// ParseEHFrame parses the content of an .eh_frame section. secAddr is the section's ELF virtual
+// address; returned addresses are ELF virtual addresses (without the load bias). ptrSize is 4 or 8.
 func ParseEHFrame(data []byte, secAddr uint64, order binary.ByteOrder, ptrSize int) ([]FDE, error) {
 	cies := map[int]*cie{}
 	var fdes []FDE
@@ -251,7 +254,7 @@ func ParseEHFrame(data []byte, secAddr uint64, order binary.ByteOrder, ptrSize i
 	for off := 0; off+4 <= len(data); {
 		r := &reader{b: data, off: off, order: order}
 		length := uint64(r.u32())
-		if length == 0 { // 终止项
+		if length == 0 { // terminator
 			break
 		}
 		hdr := 4
@@ -334,15 +337,15 @@ func parseCIE(r *reader, secAddr uint64, ptrSize int) (*cie, error) {
 				c.fdeEnc = r.u8()
 			case 'P':
 				enc := r.u8()
-				r.ptr(enc&^peIndir, secAddr, ptrSize) // 个人例程地址：不需要，只跳过（间接位不影响长度）
+				r.ptr(enc&^peIndir, secAddr, ptrSize) // personality routine: not needed, skip it (the indirect bit does not change the length)
 			case 'L':
 				r.u8()
 			case 'S':
 				c.signal = true
 			case 'B', 'G':
-				// AArch64 BTI / MTE 标记，没有数据
+				// AArch64 BTI / MTE markers, no data
 			default:
-				// 不认识的增强：长度已知，整体跳过
+				// unknown augmentation: the length is known, skip it all
 				r.off = augEnd
 			}
 		}
@@ -363,7 +366,7 @@ func parseFDE(r *reader, c *cie, secAddr uint64, ptrSize int) (FDE, error) {
 	start := r.ptr(c.fdeEnc, secAddr, ptrSize)
 	n := r.ptr(c.fdeEnc&0x0f, secAddr, ptrSize)
 	f := FDE{Start: start, End: start + n, RAReg: c.raReg, Signal: c.signal}
-	if c.zAug { // 'z' 增强的 CIE：FDE 带增强数据（LSDA 指针等），只跳过
+	if c.zAug { // a 'z' CIE: the FDE carries augmentation data (LSDA pointer etc.); skip it
 		l := r.uleb()
 		r.bytes(l)
 	}

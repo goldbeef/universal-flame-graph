@@ -13,9 +13,9 @@ import (
 	"testing"
 )
 
-// TestAgainstDwarfdump 用 llvm-dwarfdump 对照解析结果：每个 FDE 的每一行都要一致。
-// 需要 llvm-dwarfdump 与待测的 ELF（默认是交叉编译用的 Ubuntu sysroot 里的 libc，
-// 可用 UFG_UNWIND_ELFS 指定，冒号分隔），缺少时跳过。
+// TestAgainstDwarfdump compares the parse with llvm-dwarfdump: every row of every FDE must match.
+// It needs llvm-dwarfdump and the ELF files to test (by default libc from the Ubuntu sysroot used for
+// cross builds, or UFG_UNWIND_ELFS, colon-separated); it skips without them.
 func TestAgainstDwarfdump(t *testing.T) {
 	dd := findDwarfdump()
 	if dd == "" {
@@ -119,7 +119,8 @@ func compareFile(t *testing.T, dd, path string) {
 	t.Logf("%d FDEs, %d lines match", len(fdes), len(exp)-bad)
 }
 
-// normalizeExprRules 把寄存器规则中的 DWARF 表达式写成 <expr>（只对照 CFA 与位置类规则）。
+// normalizeExprRules writes DWARF expressions in register rules as <expr> (only CFA and location rules
+// are compared).
 func normalizeExprRules(s string) string {
 	parts := strings.Split(s, ", ")
 	for i, p := range parts {
@@ -132,7 +133,7 @@ func normalizeExprRules(s string) string {
 	return strings.Join(parts, ", ")
 }
 
-// TestCompactCoverage 检查真实 libc 中能表达成紧凑规则的行的比例。
+// TestCompactCoverage checks the share of rows in a real libc that compact rules can express.
 func TestCompactCoverage(t *testing.T) {
 	m, _ := filepath.Glob("../../bin/sysroot-*/lib/*/libc.so.6")
 	if len(m) == 0 {

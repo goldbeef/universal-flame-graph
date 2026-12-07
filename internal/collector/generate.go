@@ -1,14 +1,16 @@
 package collector
 
-// BPF 程序由 bpf2go 编译为 BPF object，连同加载代码生成到本包（*_bpfel.go / *_bpfel.o，
-// 仅在 Linux 下参与构建）。生成物入库，因此普通构建不需要 clang。
+// bpf2go compiles the BPF programs into BPF objects and generates them with their loaders into this
+// package (*_bpfel.go / *_bpfel.o, built on Linux only). The generated files are committed, so normal
+// builds do not need clang.
 //
-// 重新生成需要支持 BPF 目标的 clang（macOS 上用 Homebrew 的 llvm）和 bpf/vmlinux.h：
+// Regenerating needs a clang with the BPF target (Homebrew's llvm on macOS) and bpf/vmlinux.h:
 //
 //	make generate
 //
-// vmlinux.h 只用于提供内核类型定义；CO-RE 重定位让同一份 object 能在其他内核上运行。
-// arm64 和 amd64 分别生成，以便将来使用依赖架构的 PT_REGS 宏。
+// vmlinux.h only provides kernel type definitions; CO-RE relocations let the same object run on
+// other kernels.
+// arm64 and amd64 are generated separately, for the architecture-specific PT_REGS macros.
 
 //go:generate go tool bpf2go -tags linux -target amd64,arm64 -cflags "-O2 -g -Wall -Werror" sampler ../../bpf/sampler.bpf.c -- -I../../bpf/include -I../../bpf
 //go:generate go tool bpf2go -tags linux -target amd64,arm64 -cflags "-O2 -g -Wall -Werror" offcpu ../../bpf/offcpu.bpf.c -- -I../../bpf/include -I../../bpf

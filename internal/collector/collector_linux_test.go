@@ -17,10 +17,10 @@ import (
 	"ufg/internal/symbolize"
 )
 
-// 这些测试真正加载并挂载 BPF 程序，需要 root；采集范围限定为测试进程自身。
+// These tests really load and attach BPF programs and need root; recording is limited to the test process.
 
-// requireRoot 在非 root 下跳过测试；设置 UFG_REQUIRE_ROOT_TESTS=1 时改为失败，
-// 以免 CI 中 sudo 没有生效时这些测试被悄悄跳过、却显示为通过。
+// requireRoot skips the test when not root; with UFG_REQUIRE_ROOT_TESTS=1 it fails instead, so tests
+// are not silently skipped (and shown as passing) when sudo did not take effect in CI.
 func requireRoot(t *testing.T) {
 	t.Helper()
 	if os.Geteuid() == 0 {
@@ -45,8 +45,9 @@ func record(t *testing.T, c Collector, opts Options, d time.Duration) *profile.P
 	return p
 }
 
-// afterStart 在 c 的 Start 返回（探针已挂好）后再等 50ms 关闭返回的通道。负载应等它再开始：
-// 加载、挂载 BPF 在慢机器上可能超过一秒，固定等待几百毫秒不够。
+// afterStart closes the returned channel 50ms after c's Start returns (probes attached). Workloads
+// should wait for it: loading and attaching BPF can take over a second on slow machines, so a fixed
+// few hundred milliseconds is not enough.
 func afterStart(c Collector) (Collector, <-chan struct{}) {
 	n := notifyStart(c)
 	ready := make(chan struct{})
@@ -61,7 +62,7 @@ func afterStart(c Collector) (Collector, <-chan struct{}) {
 	return n, ready
 }
 
-// weightOf 返回包含指定帧（按名称子串匹配）的样本权重之和。
+// weightOf returns the total weight of samples containing the frame (matched by name substring).
 func weightOf(p *profile.Profile, substr string, kind profile.FrameKind) uint64 {
 	var total uint64
 	for _, s := range p.Samples {
@@ -97,7 +98,7 @@ func TestOnCPU(t *testing.T) {
 
 	got := weightOf(p, "collector.spin", profile.KindUser)
 	t.Logf("total %d samples, spin %d, lost %d", p.Total(), got, p.Lost)
-	// 99Hz × 1.5s ≈ 148 个样本，留足余量。
+	// 99Hz × 1.5s ≈ 148 samples, with plenty of margin.
 	if got < 75 {
 		t.Errorf("spin has %d samples, want >= 75", got)
 	}
@@ -117,7 +118,7 @@ func TestOffCPU(t *testing.T) {
 	go func() {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
-		<-ready // 等探针挂好再开始，之前的睡眠不会被记到
+		<-ready // start once the probes are attached; sleeps before that are not recorded
 		for i := 0; i < 10; i++ {
 			ts := unix.NsecToTimespec(int64(100 * time.Millisecond))
 			unix.Nanosleep(&ts, nil)
@@ -131,7 +132,7 @@ func TestOffCPU(t *testing.T) {
 	kern := weightOf(p, "nanosleep", profile.KindKernel)
 	t.Logf("total %s, Nanosleep (user) %s, *nanosleep* (kernel) %s, lost %d",
 		p.Unit.Format(p.Total()), p.Unit.Format(user), p.Unit.Format(kern), p.Lost)
-	// 10 × 100ms 的睡眠应当几乎全部被计入。
+	// 10 × 100ms of sleep should almost all be counted.
 	if user < uint64(800*time.Millisecond) {
 		t.Errorf("Nanosleep blocked time %s, want >= 800ms", time.Duration(user))
 	}
@@ -144,7 +145,7 @@ func TestOffCPUStateFilter(t *testing.T) {
 	requireRoot(t)
 	opts := DefaultOptions()
 	opts.PID = uint32(os.Getpid())
-	opts.StateMask = StateD // nanosleep 是 S 状态，应被过滤掉
+	opts.StateMask = StateD // nanosleep is state S and must be filtered out
 	go func() {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
@@ -165,7 +166,7 @@ func touchPages(n int) error {
 		return err
 	}
 	for i := 0; i < n; i++ {
-		mem[i*page] = 1 // 每页首次写入触发一次 minor fault
+		mem[i*page] = 1 // the first write to each page is one minor fault
 	}
 	return unix.Munmap(mem)
 }
@@ -180,7 +181,7 @@ func TestPageFault(t *testing.T) {
 	}{
 		{"all", pages * 9 / 10, pages * 2},
 		{"minor", pages * 9 / 10, pages * 2},
-		{"major", 0, pages / 100}, // 匿名内存只产生 minor fault
+		{"major", 0, pages / 100}, // anonymous memory only takes minor faults
 	} {
 		t.Run(tc.fault, func(t *testing.T) {
 			opts := DefaultOptions()
@@ -232,17 +233,18 @@ func TestPageFaultPeriod(t *testing.T) {
 	}
 }
 
-// pipePingPong 让 reader 线程在阻塞管道上反复等待，writer 线程每隔 gap 写一个字节唤醒它。
+// pipePingPong has a reader thread wait on a blocking pipe again and again, and a writer thread wake
+// it with a byte every gap.
 func pipePingPong(t *testing.T, ready <-chan struct{}, rounds int, gap time.Duration) {
 	t.Helper()
 	var fds [2]int
-	if err := unix.Pipe2(fds[:], unix.O_CLOEXEC); err != nil { // 阻塞模式
+	if err := unix.Pipe2(fds[:], unix.O_CLOEXEC); err != nil { // blocking mode
 		t.Fatal(err)
 	}
 	done := make(chan struct{})
 	go pipeReader(fds[0], rounds, done)
 	go func() {
-		<-ready // 等待探针挂好再开始唤醒
+		<-ready // start waking once the probes are attached
 		pipeWriter(fds[1], rounds, gap)
 	}()
 	t.Cleanup(func() {
@@ -276,7 +278,7 @@ func pipeWriter(fd, rounds int, gap time.Duration) {
 func TestWakeup(t *testing.T) {
 	requireRoot(t)
 	opts := DefaultOptions()
-	opts.PID = uint32(os.Getpid()) // 过滤作用于被唤醒者：本进程
+	opts.PID = uint32(os.Getpid()) // the filter applies to the wakee: this process
 	c, ready := afterStart(&wakeUp{})
 	pipePingPong(t, ready, 10, 50*time.Millisecond)
 	p := record(t, c, opts, 1500*time.Millisecond)
@@ -285,7 +287,7 @@ func TestWakeup(t *testing.T) {
 	kern := weightOf(p, "pipe_write", profile.KindKernel)
 	t.Logf("total %s, waker pipeWriter %s, kernel pipe_write %s, lost %d",
 		p.Unit.Format(p.Total()), time.Duration(user), time.Duration(kern), p.Lost)
-	// reader 每轮阻塞约 50ms，10 轮；第一轮还包含等待探针挂好的时间。
+	// the reader blocks ~50ms per round, 10 rounds; the first also includes waiting for the probes
 	if user < uint64(400*time.Millisecond) {
 		t.Errorf("waker pipeWriter weight %s, want >= 400ms", time.Duration(user))
 	}
@@ -340,7 +342,7 @@ func TestOffWake(t *testing.T) {
 	}
 }
 
-// startNotify 在 Start 返回（探针已挂好）后关闭 started。
+// startNotify closes started once Start returns (probes attached).
 type startNotify struct {
 	Collector
 	started chan struct{}
@@ -354,9 +356,10 @@ func (c *startNotify) Start(o Options) error {
 	return err
 }
 
-// probeWorkload 在一个锁定的线程上运行 work，返回该线程的 tid。ready 非空时等它关闭
-// （探针挂好）后再开始，并留 50ms 余量；为空时固定等 300ms。不能只按固定时间等：
-// 机器忙时加载、挂载 BPF 可能超过 300ms，负载就跑在探针挂好之前。
+// probeWorkload runs work on a locked thread and returns its tid. With ready set, it waits for it to
+// close (probes attached) plus 50ms; without it, a fixed 300ms. A fixed wait alone is not enough:
+// on a busy machine loading and attaching BPF can take over 300ms, and the work would run before
+// the probes are attached.
 func probeWorkload(t *testing.T, ready <-chan struct{}, work func()) (tid uint32, wait func()) {
 	t.Helper()
 	tids := make(chan uint32)
@@ -380,7 +383,7 @@ func probeWorkload(t *testing.T, ready <-chan struct{}, work func()) (tid uint32
 	return <-tids, func() { <-done }
 }
 
-// recordProbe 解析 YAML spec，只采集 work 所在的线程。
+// recordProbe parses a YAML spec and records only the thread running work.
 func recordProbe(t *testing.T, yaml string, work func()) *profile.Profile {
 	t.Helper()
 	s, err := spec.Parse([]byte("apiVersion: ufg/v1\n" + yaml))
@@ -396,13 +399,13 @@ func recordProbe(t *testing.T, yaml string, work func()) *profile.Profile {
 	opts.PID = uint32(os.Getpid())
 	tid, wait := probeWorkload(t, c.started, work)
 	opts.TID = tid
-	// 时长从探针挂好后算起；负载（最长 600ms）也在挂好后才开始。
+	// the duration starts once the probes are attached; the work (600ms at most) also starts then
 	p := record(t, c, opts, 1200*time.Millisecond)
 	wait()
 	return p
 }
 
-// byProbe 按根帧 [probe:NAME] 汇总权重，并检查每条栈都以它开头。
+// byProbe sums weights by root frame [probe:NAME], checking that every stack starts with one.
 func byProbe(t *testing.T, p *profile.Profile) map[string]uint64 {
 	t.Helper()
 	out := map[string]uint64{}
@@ -431,22 +434,23 @@ func probeWrite() {
 	}
 }
 
-// TestProbeModes 覆盖 count / arg / retval / field 四种单点取值，以及 kprobe、kretprobe、tracepoint。
+// TestProbeModes covers the four single-point values count / arg / retval / field, and kprobe,
+// kretprobe and tracepoint.
 func TestProbeModes(t *testing.T) {
 	requireRoot(t)
 	for _, c := range []struct {
 		name, yaml string
 		want       uint64
 	}{
-		// 用 sys_exit_write 而不是 sys_enter_write：较新的内核（如 7.0）中后者还拷贝用户缓冲区，
-		// BPF 只能看到一小部分事件（见 spec.copiesUserData）。
+		// sys_exit_write rather than sys_enter_write: on newer kernels (such as 7.0) the latter also copies
+		// the user buffer and BPF sees only some of the events (see spec.copiesUserData).
 		{"count tracepoint", "probes: [{name: w, entry: 'tracepoint:syscalls:sys_exit_write'}]\n", probeWrites},
 		{"count kprobe", "probes: [{name: w, entry: 'kprobe:vfs_write'}]\n", probeWrites},
 		{"arg", "probes: [{name: w, entry: 'kprobe:vfs_write'}]\nvalue: {mode: arg, arg: 3}\n", probeWrites * probeWriteSize},
 		{"retval", "probes: [{name: w, entry: 'kretprobe:vfs_write'}]\nvalue: {mode: retval}\n", probeWrites * probeWriteSize},
 		{"field", "probes: [{name: w, entry: 'tracepoint:syscalls:sys_exit_write'}]\nvalue: {mode: field, field: ret}\n", probeWrites * probeWriteSize},
 		{"every", "probes: [{name: w, entry: 'kprobe:vfs_write'}]\nsampling: {every: 5}\n", probeWrites},
-		// 边界含在内：每次写 1000 字节，min 1000 / max 1000 全部保留，min 1001 / max 999 全部滤掉。
+		// bounds are inclusive: each write is 1000 bytes; min 1000 / max 1000 keep all, min 1001 / max 999 drop all
 		{"min keeps", "probes: [{name: w, entry: 'kprobe:vfs_write'}]\nvalue: {mode: arg, arg: 3}\nfilter: {min: 1000}\n", probeWrites * probeWriteSize},
 		{"min drops", "probes: [{name: w, entry: 'kprobe:vfs_write'}]\nvalue: {mode: arg, arg: 3}\nfilter: {min: 1001}\n", 0},
 		{"max keeps", "probes: [{name: w, entry: 'kprobe:vfs_write'}]\nvalue: {mode: arg, arg: 3}\nfilter: {min: 100, max: 1000}\n", probeWrites * probeWriteSize},
@@ -457,7 +461,7 @@ func TestProbeModes(t *testing.T) {
 			got := byProbe(t, p)
 			w := weightOf(p, "collector.probeWrite", profile.KindUser)
 			t.Logf("total %d, by probe %v, under probeWrite %d, lost %d", p.Total(), got, w, p.Lost)
-			// probeWrite 之下必须精确相等；同一线程上 Go 运行时偶尔也有自己的 write（如唤醒 netpoll），总数允许多出一点。
+			// exact under probeWrite; the Go runtime sometimes writes on the same thread too (waking netpoll, say), so the total may be a bit more
 			if w != c.want {
 				t.Errorf("under probeWrite %d, want exactly %d", w, c.want)
 			}
@@ -468,7 +472,8 @@ func TestProbeModes(t *testing.T) {
 	}
 }
 
-// TestProbeLatency：入口 / 出口成对，kprobe + kretprobe 与 tracepoint + tracepoint 两种组合，同一 spec 中两个探针。
+// TestProbeLatency: entry / exit pairs, kprobe + kretprobe and tracepoint + tracepoint, two probes in
+// one spec.
 func TestProbeLatency(t *testing.T) {
 	requireRoot(t)
 	const n, d = 5, 50 * time.Millisecond
@@ -498,7 +503,8 @@ filter: {min: 10ms}
 	}
 }
 
-// TestProbePrecheck：预探测测出的频率应接近负载的实际频率（约每毫秒一次 write）。
+// TestProbePrecheck: the rate the precheck measures should be close to the workload's (about one
+// write per millisecond).
 func TestProbePrecheck(t *testing.T) {
 	requireRoot(t)
 	s, err := spec.Parse([]byte("apiVersion: ufg/v1\nprobes: [{name: w, entry: 'kprobe:vfs_write', exit: 'kretprobe:vfs_write'}]\nvalue: {mode: latency}\n"))
@@ -515,7 +521,7 @@ func TestProbePrecheck(t *testing.T) {
 				return
 			default:
 				unix.Write(int(f.Fd()), []byte{1})
-				// 直接 nanosleep：time.Sleep 唤醒时运行时会写 eventfd，同样经过 vfs_write。
+				// nanosleep directly: when time.Sleep wakes, the runtime writes an eventfd, also through vfs_write
 				ts := unix.NsecToTimespec(int64(time.Millisecond))
 				unix.Nanosleep(&ts, nil)
 			}
@@ -523,7 +529,7 @@ func TestProbePrecheck(t *testing.T) {
 	})
 	opts := DefaultOptions()
 	opts.PID, opts.TID = uint32(os.Getpid()), tid
-	time.Sleep(300 * time.Millisecond) // 负载先跑起来
+	time.Sleep(300 * time.Millisecond) // let the workload get going
 	sym, _ := symbolize.NewDefault()
 	rates, err := Precheck(s, opts, sym, time.Second)
 	close(stop)
@@ -532,13 +538,13 @@ func TestProbePrecheck(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("rates %v", rates)
-	// 每轮 1ms 睡眠加上调度延迟，约 1.05–1.2ms。
+	// each round is 1ms of sleep plus scheduling delay, about 1.05-1.2ms
 	if r := rates["w"]; r < 500 || r > 1100 {
 		t.Errorf("precheck rate %.0f/s, want 500–1100/s (one write per ~1.2ms round)", r)
 	}
 }
 
-// TestProbeExcludesSelf：全系统采集（不指定 pid）时不记录 ufg 自己的事件。
+// TestProbeExcludesSelf: system-wide recording (no pid) does not record ufg's own events.
 func TestProbeExcludesSelf(t *testing.T) {
 	requireRoot(t)
 	s, err := spec.Parse([]byte("apiVersion: ufg/v1\nprobes: [{name: w, entry: 'kprobe:vfs_write'}]\n"))
@@ -556,8 +562,8 @@ func TestProbeExcludesSelf(t *testing.T) {
 	t.Logf("system-wide vfs_write: %d events from other processes", p.Total())
 }
 
-// TestProbePerf：perf:sw:page-faults 探针与内置 pagefault 图一样数出 touchPages 的缺页
-// （每次 / 每 10 次采一次再乘回），perf:sw:cpu-clock 按频率采到忙循环。
+// TestProbePerf: a perf:sw:page-faults probe counts touchPages' faults like the builtin pagefault
+// graph (every fault / every 10th scaled back), and perf:sw:cpu-clock by frequency catches a busy loop.
 func TestProbePerf(t *testing.T) {
 	requireRoot(t)
 	const pages = 5000
@@ -590,7 +596,7 @@ func TestProbePerf(t *testing.T) {
 		p := recordProbe(t, "probes: [{name: cpu, entry: 'perf:sw:cpu-clock'}]\nsampling: {freq: 199}\n", func() { spin(600 * time.Millisecond) })
 		got := weightOf(p, "collector.spin", profile.KindUser)
 		t.Logf("cpu-clock: total %d samples, spin %d", p.Total(), got)
-		// 600ms × 199 Hz ≈ 119 个样本。
+		// 600ms × 199 Hz ≈ 119 samples.
 		if got < 80 || got > 160 {
 			t.Errorf("spin samples = %d, want about 119", got)
 		}
@@ -599,9 +605,10 @@ func TestProbePerf(t *testing.T) {
 
 const matchRounds, matchGap = 10, 20 * time.Millisecond
 
-// matchWriter 在本线程（入口）对第 i 个 fd 调 flock(fd, LOCK_SH)，matchReader 在另一个线程（出口）
-// 等 matchGap 后对同一个 fd 调 fcntl(fd, F_GETFD)。两者的 tracepoint 都有 fd、cmd 字段（cmd 都是 1），
-// 都不拷贝用户内存；每轮的 fd 不同，入口与出口按值配对后，每对相隔约 matchGap。
+// matchWriter calls flock(fd, LOCK_SH) on the i-th fd on this thread (entry); matchReader, on another
+// thread (exit), calls fcntl(fd, F_GETFD) on the same fd matchGap later. Both tracepoints have fd and
+// cmd fields (cmd is 1 for both) and copy no user memory; each round has a different fd, so pairing
+// by value puts about matchGap between each entry and exit.
 //
 //go:noinline
 func matchWriter(fds []int, next chan<- int, done <-chan struct{}) {
@@ -624,7 +631,7 @@ func matchReader(next <-chan int, done chan<- struct{}) {
 	}
 }
 
-// TestProbeMatch：入口和出口在不同线程上时按值配对（match），按线程配对则一对也配不上。
+// TestProbeMatch: entries and exits on different threads pair by value (match); by thread, none pair.
 func TestProbeMatch(t *testing.T) {
 	requireRoot(t)
 	if unix.LOCK_SH != unix.F_GETFD {

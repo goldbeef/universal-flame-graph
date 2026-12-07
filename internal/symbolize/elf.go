@@ -6,28 +6,28 @@ import (
 	"strings"
 )
 
-// usym 是 ELF 中的一个函数符号。
+// usym is a function symbol in an ELF file.
 type usym struct {
 	addr, size uint64
 	name       string
 	bind       elf.SymBind
 }
 
-// elfFile 是一个已加载的 ELF 文件的符号表与可加载段。
+// elfFile is the symbol table and loadable segments of a loaded ELF file.
 type elfFile struct {
 	syms  []usym
-	loads []elf.ProgHeader // PT_LOAD 段，用于把文件偏移换算成符号地址
+	loads []elf.ProgHeader // PT_LOAD segments, to convert file offsets to symbol addresses
 	err   error
 
-	hasSymtab bool       // 文件自带 .symtab；否则需要查找单独的调试文件
+	hasSymtab bool       // the file has its own .symtab; otherwise look for a separate debug file
 	buildID   []byte     // .note.gnu.build-id
 	debugLink *debugLink // .gnu_debuglink
-	debugFile string     // 合并进来的调试文件路径（若有）
+	debugFile string     // path of the debug file merged in, if any
 }
 
-const sttGNUIFunc = elf.SymType(10) // STT_GNU_IFUNC：glibc 中 memcpy 等由此导出
+const sttGNUIFunc = elf.SymType(10) // STT_GNU_IFUNC: how glibc exports memcpy and the like
 
-// loadELF 读取 .symtab 与 .dynsym 中的函数符号。被 strip 的文件通常只剩 .dynsym。
+// loadELF reads the function symbols in .symtab and .dynsym. Stripped files usually only have .dynsym.
 func loadELF(path string) *elfFile {
 	f, err := elf.Open(path)
 	if err != nil {
@@ -62,8 +62,9 @@ func (ef *elfFile) add(syms []elf.Symbol) {
 	}
 }
 
-// mergeDebug 把调试文件的 .symtab 并入符号表。调试文件与原文件的虚拟地址相同，
-// 可加载段仍以原文件为准（调试文件中代码段是 NOBITS）。
+// mergeDebug merges a debug file's .symtab into the symbol table. The debug file has the same virtual
+// addresses as the original; loadable segments still come from the original (code is NOBITS in the
+// debug file).
 func (ef *elfFile) mergeDebug(p string) bool {
 	f, err := elf.Open(p)
 	if err != nil {
@@ -80,7 +81,7 @@ func (ef *elfFile) mergeDebug(p string) bool {
 	return true
 }
 
-// finish 按地址排序，同一地址的多个别名只保留一个（见 betterAlias）。
+// finish sorts by address and keeps one of several aliases at the same address (see betterAlias).
 func (ef *elfFile) finish() {
 	sort.Slice(ef.syms, func(i, j int) bool {
 		a, b := &ef.syms[i], &ef.syms[j]
@@ -99,8 +100,8 @@ func (ef *elfFile) finish() {
 	ef.syms = out
 }
 
-// internalAliasPrefixes 是 glibc 供库内部调用的局部别名前缀（__GI_ = glibc internal，
-// __EI_ = exported internal）。带这些前缀的符号一定还有一个正式名字。
+// internalAliasPrefixes are the prefixes of glibc's local aliases for calls inside the library
+// (__GI_ = glibc internal, __EI_ = exported internal). Symbols with them always have a proper name too.
 var internalAliasPrefixes = []string{"__GI_", "__EI_"}
 
 func isInternalAlias(name string) bool {
@@ -122,15 +123,16 @@ func bindRank(b elf.SymBind) int {
 	return 2
 }
 
-// betterAlias 判断同一地址上 a 是否比 b 更适合作为显示名：优先显示用户在代码里会写、会搜索的名字。
-// 依次比较：
-//  1. 有大小的优先（关系到地址查找的准确性）；
-//  2. 不是 glibc 内部别名（__GI_ / __EI_）的优先；
-//  3. 开头下划线少的优先：read 优于 __libc_read，pthread_mutex_lock 优于 __pthread_mutex_lock；
-//  4. 绑定 GLOBAL > WEAK > LOCAL；
-//  5. 名字短的优先，最后按字典序，保证结果与读入顺序无关。
+// betterAlias reports whether a is a better display name than b at the same address, preferring the
+// name users write in code and search for.
+// In order:
+//  1. with a size (it matters for accurate address lookup);
+//  2. not a glibc internal alias (__GI_ / __EI_);
+//  3. fewer leading underscores: read over __libc_read, pthread_mutex_lock over __pthread_mutex_lock;
+//  4. binding GLOBAL > WEAK > LOCAL;
+//  5. shorter names, then lexical order, so the result does not depend on reading order.
 //
-// 第 3 条先于第 4 条：glibc 的 read 是 WEAK、__libc_read 是 GLOBAL，用户认得的是前者。
+// Rule 3 comes before 4: glibc's read is WEAK and __libc_read GLOBAL, and users know the former.
 func betterAlias(a, b *usym) bool {
 	if (a.size > 0) != (b.size > 0) {
 		return a.size > 0
@@ -154,8 +156,8 @@ func leadingUnderscores(name string) int {
 	return len(name) - len(strings.TrimLeft(name, "_"))
 }
 
-// fileOffsetToAddr 把文件偏移换算为 ELF 中的虚拟地址（符号表使用的地址）。
-// 对 PIE 和共享库，运行时地址 = 加载基址 + 该地址；对非 PIE 程序两者相同。
+// fileOffsetToAddr converts a file offset to an ELF virtual address (as used by the symbol table).
+// For PIE and shared libraries, runtime address = load base + this address; for non-PIE they are equal.
 func (ef *elfFile) fileOffsetToAddr(off uint64) uint64 {
 	for _, p := range ef.loads {
 		if off >= p.Off && off < p.Off+p.Filesz {
@@ -165,7 +167,7 @@ func (ef *elfFile) fileOffsetToAddr(off uint64) uint64 {
 	return off
 }
 
-// lookup 返回包含 addr 的函数名。
+// lookup returns the function containing addr.
 func (ef *elfFile) lookup(addr uint64) (string, bool) {
 	i := sort.Search(len(ef.syms), func(i int) bool { return ef.syms[i].addr > addr })
 	if i == 0 {

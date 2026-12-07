@@ -39,11 +39,11 @@ func TestSummarize(t *testing.T) {
 	for _, want := range []string{
 		"oncpu (On-CPU Flame Graph)",
 		"Total: 100 samples ≈ 1s CPU, sampled at 100Hz, recorded over 1s.",
-		"100.0%  app  (100 samples",     // 进程帧从 folded 推断出来
-		"user 70.0%, kernel 30.0%",      // 叶子的类型
-		"30.0%  ext4_read_[k]",          // 内核帧带后缀
-		"100.0%  main",                  // total 列表
-		"app;_start;main;f00;…15…;f16;", // 33 帧的栈：保留根部 4 帧、叶子一侧 14 帧，省略中间 15 帧
+		"100.0%  app  (100 samples",     // process frame inferred from folded
+		"user 70.0%, kernel 30.0%",      // kinds of leaves
+		"30.0%  ext4_read_[k]",          // kernel frames have the suffix
+		"100.0%  main",                  // the total list
+		"app;_start;main;f00;…15…;f16;", // a 33-frame stack: 4 root frames, 14 leaf-side frames, 15 elided
 	} {
 		if !strings.Contains(sum, want) {
 			t.Errorf("summary lacks %q:\n%s", want, sum)
@@ -59,12 +59,12 @@ func TestSummarize(t *testing.T) {
 		t.Error("complete stacks should not trigger the data-quality note")
 	}
 
-	// 占比不到 0.5% 的栈不列出
+	// stacks under 0.5% are not listed
 	if s := Summarize(readFolded(t, "app;_start;main;big 999\napp;_start;main;tiny 1\n", "oncpu"), Options{}); strings.Contains(s, "main;tiny") {
 		t.Errorf("stacks under 0.5%% should not be listed:\n%s", s)
 	}
 
-	// 不完整的栈：提示数据质量
+	// incomplete stacks: a data quality note
 	q := readFolded(t, "app;_start;main;work 1\napp;middle;leaf 9\n", "oncpu")
 	if s := Summarize(q, Options{}); !strings.Contains(s, "Data quality: 90% of the user stacks look incomplete") {
 		t.Errorf("summary of truncated stacks:\n%s", s)
@@ -106,7 +106,7 @@ func TestExplainRedacts(t *testing.T) {
 		t.Errorf("prompt missing pieces:\n%s\n%s", msgs[0].Content, msgs[1].Content)
 	}
 
-	f := &fakeChat{reply: "  load_/home/$USER/<host>/x.so 占了全部时间  ", finish: "length"}
+	f := &fakeChat{reply: "  load_/home/$USER/<host>/x.so takes all the time  ", finish: "length"}
 	res, err := Explain(context.Background(), f, msgs, red)
 	if err != nil {
 		t.Fatal(err)

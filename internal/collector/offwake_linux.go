@@ -9,14 +9,14 @@ import (
 
 func init() { register("offwake", func() Collector { return &offWake{} }) }
 
-// offWake 把阻塞栈与唤醒者栈拼成一条，以阻塞时长加权（bpf/offwake.bpf.c）。
-// 帧序列：阻塞栈（根 → 叶）→ "--" → 唤醒者栈（叶 → 根）→ 唤醒者 comm，
-// 与 BCC offwaketime 的布局相同：两段栈的叶子在分隔符处相接。
+// offWake joins the blocked stack and the waker's stack, weighted by the blocked time (bpf/offwake.bpf.c).
+// Frames: blocked stack (root → leaf) → "--" → waker stack (leaf → root) → waker comm, the layout of
+// BCC offwaketime: the two leaves meet at the separator.
 type offWake struct {
 	s *bpfSession
 }
 
-// offwakeKey 与 bpf/offwake.bpf.c 中的 struct offwake_key 布局一致。
+// offwakeKey has the layout of struct offwake_key in bpf/offwake.bpf.c.
 type offwakeKey struct {
 	Target stackKey
 	Waker  stackKey
@@ -53,11 +53,11 @@ func (c *offWake) ActivePIDs() ([]uint32, error) {
 	if err := it.Err(); err != nil {
 		return nil, err
 	}
-	// 正在阻塞的线程与已记录的唤醒者也可能在采集结束前退出。
+	// threads blocked right now and the wakers recorded may also exit before recording ends
 	if m, err := c.s.bpfMap("start"); err == nil {
 		var (
 			tid uint32
-			sv  offcpuStart // 与 offwake.bpf.c 的 struct start_val 布局相同
+			sv  offcpuStart // the layout of struct start_val in offwake.bpf.c
 		)
 		it := m.Iterate()
 		for it.Next(&tid, &sv) {

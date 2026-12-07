@@ -765,6 +765,7 @@ type Plan struct {
 - 提示词：说明各类型数值的读法（off-CPU 是等待不是工作、多线程时可超过墙钟时间等），要求按「结论 / 热点 / 可能原因（区分数据与推测，给出验证办法）/ 下一步（代码或 ufg 命令、配方）/ 注意事项」作答，不编造摘要中没有的函数和数字，400 字以内；附上内置配方的名字与说明。单轮对话，不提供工具（请求里也不带 `tool_choice`，OpenAI 不接受没有工具的 `tool_choice`）。
 - 输入也可以是 ufg 生成的 SVG（`render.ReadSVG`，按内容识别）。每个帧本来就带 `data-n/s/v/d`（名字、起始偏移、值、深度，供缩放用），按（深度, 起始偏移）排序后，每个帧的父节点是上一层中区间覆盖它的那个（二分查找），节点的 self = 值 − 子节点之和，self > 0 的节点生成一条样本。为此 SVG 补了数据属性：`<g id="frames">` 上的 `data-type`、`data-unit`、`data-freq`（差分图另有 `data-diff`），帧上的 `data-k`（非用户帧：k/j/p/s/u）与 `data-r="w"`（唤醒者）。往返测试：offwake（内核帧、JIT 帧、唤醒者、分隔符、进程帧）SVG → ReadSVG → folded 与原 folded 完全相同。限制：宽度不足 min-width 被裁掉的帧，其权重并入父帧的 self（总量不变）；较早的 SVG 没有这些属性时按标题认类型、从副标题读频率，内核 / JIT 帧无法区分（实测 VM 上旧版本生成的 offcpu SVG 能还原出 sleep_a:sleep_b ≈ 2:1）；差分图拒绝。
 - 脱敏用规划器的 `Redactor`，回答里的占位符换回真实值；`--dry-run` 打印要发送的消息后退出（不需要密钥），`--show-prompt` 打印后照常调用。输出被截断（finish_reason=length）时在末尾注明。
+- 实测（gpt-5，arm64 VM）：oncpu_demo 的 folded 带问题「path_a 为什么比 path_b 多一倍」，约 1.2k+1.9k token，回答给出 2:1 的样本数（264/132），区分了数据与推测（调用次数或单次工作量不同；也可能是 path_b 有阻塞，建议用 offcpu 确认）；offcpu_demo 的 SVG（不带任何参数）约 1.5k+2.1k token，认出全部时间是 nanosleep 的定时休眠（不是锁或 I/O），提到数据从 SVG 还原。建议的 8 个配方都存在。唯一的错误是第一次写了不存在的 `--duration 15s`，因此提示词加上了 `record` 的常用参数（-p、-d、-F、--set、--unwind、-o）和类型列表，重跑后建议的命令全部是合法参数。
 
 ### 9.6 Validator 与预探测
 

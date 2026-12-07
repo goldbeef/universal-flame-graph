@@ -235,6 +235,11 @@ Write in %s, as plain text with short headed sections:
 
 Rules: never invent functions or numbers that are not in the summary; if the data cannot answer something, say so. Stay under 400 words unless the user asks a specific question that needs more.
 
+When you suggest a ufg command, use only these flags of ufg record (do not invent others):
+  ufg record TYPE|--recipe NAME [-p PID | -t TID] [-d DURATION, e.g. -d 30s] [-F HZ] [--set KEY=VALUE,...] [--unwind dwarf] -o OUT.svg|OUT.folded
+  TYPE is one of: oncpu, offcpu, wakeup, offwake, pagefault. 'ufg recipes show NAME' lists a recipe's --set parameters.
+  ufg diff BEFORE.folded AFTER.folded -o diff.svg compares two recordings.
+
 ufg recipes you may suggest (ufg record --recipe NAME):
 %s`
 

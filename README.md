@@ -99,16 +99,7 @@ sudo ufg plan --run "数据库刷盘慢" -p 1234 -d 30s -o fsync.svg   # 直接�
 
 描述有多种可能时（例如「内存一直在涨」），`ufg plan` 列出候选让你选；完全没命中时会明说。只命中「卡顿」「慢」「延迟」这类泛泛的词时不会替你选配方。
 
-配方覆盖不到的描述，可以交给 OpenAI 的模型规划（需要 `OPENAI_API_KEY`；默认关闭）：
-
-```bash
-export OPENAI_API_KEY=...            # 可选：OPENAI_BASE_URL、UFG_LLM_MODEL（默认 gpt-5）
-ufg plan --llm cloud --pid 1234 "交易接口偶尔要等很久才返回"          # 规划并保存成 plan-<时间>.yaml
-sudo ufg plan --llm cloud --pid 1234 --run "进程频繁打开文件，是哪段代码在打开" -d 30s -o open.svg
-ufg plan --llm cloud --show-prompt "..."                             # 同时打印发给模型的全部内容
-```
-
-模型只能输出 ProbeSpec，不能生成 BPF 代码。它用只读工具查询本机的真实环境（内核函数、tracepoint 格式、BTF 中的函数签名、程序符号、USDT、配方库），不凭记忆猜符号。提交的 spec 与手写的一样要通过校验和环境检查，不通过时把错误回传给模型重试（最多 3 次）。发出去的内容中，主机名和路径里的用户名会换成占位符。`--run` 时先展示方案、问你是否挂载（`--yes` 跳过）；方案总会保存下来，之后用 `ufg record -f plan-….yaml` 复用，不再调用模型。plan 自己的参数要写在描述前面，描述之后的参数交给 record。
+配方覆盖不到的描述，可以交给大模型规划，见[用大模型规划](#用大模型规划)。
 
 | 配方 | 回答的问题 | 数值 |
 |---|---|---|
@@ -127,6 +118,70 @@ ufg plan --llm cloud --show-prompt "..."                             # 同时打
 | `offcpu` / `wakeup` / `offwake` | 同名的内置图 | — |
 
 `-p`、`-t`、`-d`、`-o` 等参数与其他图相同；配方自己的参数用 `--set NAME=VALUE`，`ufg recipes show NAME` 列出它们。`ufg recipes show` 打印的 spec 可以另存成文件，修改后用 `-f` 运行。
+
+## 用大模型规划
+
+配方库匹配不上时，`ufg plan --llm cloud` 把描述交给 OpenAI 的模型，由它决定挂哪些探针。默认关闭（`--llm off`），只有显式打开才会联网。
+
+### 准备
+
+```bash
+export OPENAI_API_KEY=sk-...
+export OPENAI_BASE_URL=https://...   # 可选：代理或 OpenAI 兼容服务，默认 https://api.openai.com/v1
+export UFG_LLM_MODEL=gpt-5           # 可选：默认 gpt-5，也可用 --llm-model 临时指定
+```
+
+### 只生成方案
+
+```bash
+ufg plan --llm cloud --pid 1234 "交易接口偶尔要等很久才返回"
+```
+
+流程：
+
+1. 先按关键词匹配配方库；命中就用配方，不调用模型。
+2. 没命中时交给模型。模型用只读工具查询本机的真实环境，不凭记忆猜符号：配方库、内核函数、tracepoint 列表与格式、BTF 中的函数签名、程序符号、USDT 探针、`--pid` 进程加载的库。
+3. 模型提交一份 ProbeSpec。它与手写的 spec 一样要通过校验和运行环境检查；不通过时把错误回传给模型重写，最多 3 次。
+4. 通过后保存成 `plan-<时间>.yaml`，并在终端打印理由、spec、警告、调用次数和 token 用量。
+
+`--pid` 可以不写；写了，模型能看到这个进程加载了哪些库，`--run` 时也只采集这个进程。
+
+### 规划后直接采集
+
+```bash
+sudo -E ufg plan --llm cloud --pid 1234 --run "进程频繁打开文件，是哪段代码在打开" -d 30s -o open.svg
+```
+
+- 挂载前会展示方案并询问 `[y/N]`；`--yes` 跳过询问。
+- **plan 自己的参数写在描述前面**，描述之后的参数（`-d`、`-o`、`-F` 等）原样交给 `record`。描述之后出现 plan 的参数会报错。
+- 用 `sudo -E` 保留环境变量，否则 root 下看不到 `OPENAI_API_KEY`。
+
+### 复用方案
+
+方案文件开头的注释记下了描述、来源模型和理由，正文就是 ProbeSpec。之后直接用 `record` 运行，不再调用模型；也可以修改后提交到仓库：
+
+```bash
+sudo ufg record -f plan-20261207-150405.yaml -p 1234 -d 30s -o out.svg
+```
+
+### 参数
+
+| 参数 | 作用 |
+|---|---|
+| `--llm off\|cloud` | `off`（默认）只用配方；`cloud` 没命中配方时调用 OpenAI。`local` 尚未实现 |
+| `--llm-model NAME` | 指定模型，默认 `$UFG_LLM_MODEL`，再默认 `gpt-5` |
+| `--pid N` | 问题所在的进程 |
+| `--run` | 规划后直接采集 |
+| `--yes` | 与 `--run` 一起用，不询问直接挂载 |
+| `--show-prompt` | 打印发给模型的每条消息（脱敏后），便于审查 |
+| `-o FILE`（写在描述前） | 方案文件的保存位置，默认 `plan-<时间>.yaml` |
+
+### 边界与隐私
+
+- 模型只能输出 ProbeSpec，不能生成或加载 BPF 代码；能挂什么由 ufg 自己的校验决定。
+- 发出去的内容中，主机名换成 `<host>`，`/home/<用户>/` 换成 `/home/$USER/`；生成的 spec 中再换回来。用 `--show-prompt` 可以看到实际发送的全部内容。
+- 每次规划通常调用模型几次，消耗几千到一万多 token（实测一次：3 次调用，约 8.4k token）。
+- 模型调用 25 次仍未提交方案、或 3 次提交都不合格时，命令失败并说明原因，不会挂载任何探针。
 
 ## 自定义探针
 

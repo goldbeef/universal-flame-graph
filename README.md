@@ -105,10 +105,12 @@ eBPF 沿帧指针回溯用户栈，栈的质量取决于被观测的程序：
 ## 开发
 
 ```bash
-make check      # gofmt + vet + 单元测试（任意平台；CI 在 Linux 与 macOS 上运行它，见 .github/workflows/check.yml）
+make check      # gofmt + vet + 单元测试（任意平台）
 make generate   # 重新编译 BPF 程序：需要支持 BPF 目标的 clang（macOS 用 Homebrew llvm）和 bpf/vmlinux.h
 make vmlinux    # 在 Linux 上用 bpftool 生成 bpf/vmlinux.h
 ```
+
+CI（`.github/workflows/check.yml`）在 Linux 与 macOS 上运行 `make check`，并在 Linux（x86_64）上以 root 运行 eBPF 集成测试；设置 `UFG_REQUIRE_ROOT_TESTS=1` 时，这些测试在非 root 下判失败而不是跳过。
 
 Linux 集成测试与栈正确性验证（需要 root）：
 

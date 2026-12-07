@@ -18,11 +18,17 @@ import (
 
 // 这些测试真正加载并挂载 BPF 程序，需要 root；采集范围限定为测试进程自身。
 
+// requireRoot 在非 root 下跳过测试；设置 UFG_REQUIRE_ROOT_TESTS=1 时改为失败，
+// 以免 CI 中 sudo 没有生效时这些测试被悄悄跳过、却显示为通过。
 func requireRoot(t *testing.T) {
 	t.Helper()
-	if os.Geteuid() != 0 {
-		t.Skip("requires root")
+	if os.Geteuid() == 0 {
+		return
 	}
+	if os.Getenv("UFG_REQUIRE_ROOT_TESTS") == "1" {
+		t.Fatal("requires root (UFG_REQUIRE_ROOT_TESTS=1)")
+	}
+	t.Skip("requires root")
 }
 
 func record(t *testing.T, c Collector, opts Options, d time.Duration) *profile.Profile {

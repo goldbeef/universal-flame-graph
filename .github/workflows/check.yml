@@ -1,7 +1,8 @@
-# 在 Linux 与 macOS 上运行 make check（gofmt、go vet、单元测试）。
+# 在 Linux 与 macOS 上运行 make check（gofmt、go vet、单元测试）；
+# Linux 上再以 root 运行 eBPF 集成测试（GitHub 托管的 runner 支持免密 sudo，内核带 BTF）。
 #
-# 不需要 root，也不加载 BPF 程序：采集器的集成测试在非 root 下自动跳过，
-# 它们与 C 演示程序的栈校验通过 make vm-test 在虚拟机上运行（见 README）。
+# runner 是 x86_64，因此这里也是采集器在 amd64 上的实测。C 演示程序的栈校验
+# 目前只有 arm64 版本，通过 make vm-test 在虚拟机上运行（见 README）。
 name: check
 
 on:
@@ -30,3 +31,15 @@ jobs:
       - name: go vet (linux/arm64)
         if: runner.os == 'Linux'
         run: GOOS=linux GOARCH=arm64 go vet ./...
+      - name: eBPF integration tests (root)
+        if: runner.os == 'Linux'
+        env:
+          UFG_REQUIRE_ROOT_TESTS: "1" # 不是 root 时判失败，而不是跳过
+        run: |
+          uname -a
+          ls -l /sys/kernel/btf/vmlinux
+          go test -c -o "$RUNNER_TEMP/collector.test" ./internal/collector
+          go test -c -o "$RUNNER_TEMP/symbolize.test" ./internal/symbolize
+          sudo --preserve-env=UFG_REQUIRE_ROOT_TESTS "$RUNNER_TEMP/collector.test" -test.v
+          # symbolize 的测试按相对路径读取 testdata/
+          cd internal/symbolize && sudo "$RUNNER_TEMP/symbolize.test" -test.v

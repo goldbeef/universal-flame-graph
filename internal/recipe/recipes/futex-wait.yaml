@@ -1,14 +1,15 @@
 apiVersion: ufg/v1
 kind: Recipe
 name: futex-wait
-summary: 锁等待：在 futex 上等了多久（按等待者的调用栈）
+summary: "lock waits: how long threads wait on futexes (by the waiter's stack)"
 description: |
-  pthread mutex / 条件变量 / Go、Java 运行时的锁在争用时都会进入 futex 等待。宽度是在
-  futex_wait 里等待的时间，栈是等待者的。要看「是谁占着锁」，用 offwake（唤醒者）。
-keywords: [futex, 锁, lock, mutex, 争用, 竞争, 锁竞争, contention, 等待, wait, 死锁, 卡住, 条件变量]
+  Contended pthread mutexes, condition variables and Go / Java runtime locks all wait in futex. The
+  width is the time waiting in futex_wait, and the stack is the waiter's. To see who holds the lock,
+  use offwake (the waker).
+keywords: [futex, 锁, lock, mutex, 争用, 竞争, 锁竞争, lock contention, contention, contended, 等待, wait, 死锁, deadlock, 卡住, stuck, 条件变量, condition variable]
 requires: {kernel: "5.16"}
 params:
-  min: {type: duration, default: "0", help: 只统计不短于它的等待，例如 100us}
+  min: {type: duration, default: "0", help: "count only waits at least this long, e.g. 100us"}
 spec: |
   probes:
     - name: futex

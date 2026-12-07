@@ -1,9 +1,10 @@
 apiVersion: ufg/v1
 kind: Recipe
 name: cpu
-summary: CPU 时间花在哪里（按频率采样运行中的栈）
+summary: where the CPU time goes (running stacks sampled at a frequency)
 description: |
-  就是内置的 oncpu 图：按频率在每个 CPU 上采样运行中的栈，并记下频率，图上可以显示估算的 CPU 时间。
-  采样频率用 -F（默认 99），算上空闲任务用 --include-idle。
-keywords: [cpu, 占用, 高, 热点, hot, 慢, 计算, 性能, perf, on-cpu, oncpu, 耗 cpu, 负载]
+  The builtin oncpu graph: running stacks sampled on every CPU at a frequency, which is recorded so
+  the graph can show estimated CPU time.
+  Set the frequency with -F (default 99); count the idle task with --include-idle.
+keywords: [cpu, cpu usage, 占用, 高, high cpu, 热点, hot, hotspot, 慢, 计算, compute, 性能, perf, on-cpu, oncpu, 耗 cpu, 负载, load]
 builtin: oncpu

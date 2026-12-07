@@ -1,9 +1,9 @@
 apiVersion: ufg/v1
 kind: Recipe
 name: page-faults
-summary: 缺页（按调用栈），即实际内存占用增长的来源
+summary: page faults (by stack), the source of actual memory growth
 description: |
-  就是内置的 pagefault 图。只看 major（读盘的）或 minor 缺页用 --fault major|minor；
-  缺页很多时用 --period N 每 N 次记一次栈（结果按 N 放大）。
-keywords: [page fault, 缺页, 内存, memory, rss, 内存增长, 物理内存, fault, 驻留]
+  The builtin pagefault graph. For major (disk-reading) or minor faults only, use
+  --fault major|minor; with many faults, --period N records a stack every N faults (scaled up by N).
+keywords: [page fault, 缺页, 内存, memory, rss, 内存增长, memory growth, 物理内存, physical memory, fault, 驻留, resident]
 builtin: pagefault

@@ -1,14 +1,15 @@
 apiVersion: ufg/v1
 kind: Recipe
 name: cache-misses
-summary: CPU 缓存未命中（按调用栈采样）
+summary: CPU cache misses (sampled by stack)
 description: |
-  硬件 perf 事件 cache-misses（通常是末级缓存），每 period 次未命中采一次栈，按 period 放大。
-  需要硬件计数器：多数虚拟机与容器里不可用，挂载时会报错。
-keywords: [cache, 缓存, miss, 未命中, llc, 内存带宽, 访存, 硬件计数器, pmu]
-requires: {note: 需要硬件 PMU 计数器（虚拟机里通常没有）}
+  The hardware perf event cache-misses (usually the last-level cache): a stack every period misses,
+  scaled up by period.
+  Needs hardware counters: unavailable in most VMs and many containers, where attaching fails.
+keywords: [cache, cache miss, 缓存, miss, 未命中, llc, memory bandwidth, 内存带宽, 访存, hardware counter, 硬件计数器, pmu]
+requires: {note: "needs hardware PMU counters (usually missing in VMs)"}
 params:
-  period: {type: int, default: "10000", help: 每 N 次未命中采一次}
+  period: {type: int, default: "10000", help: "sample once every N misses"}
 spec: |
   probes:
     - name: cache-misses

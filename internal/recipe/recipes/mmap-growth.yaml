@@ -1,11 +1,12 @@
 apiVersion: ufg/v1
 kind: Recipe
 name: mmap-growth
-summary: 谁在映射新内存（mmap 长度，按调用栈）
+summary: who maps new memory (mmap length, by stack)
 description: |
-  每次 mmap 系统调用按请求的长度计入，包括匿名内存（大块 malloc、线程栈、JIT）与文件映射。
-  虚拟内存（VSZ）增长的来源；实际占用（RSS）见 page-faults。
-keywords: [mmap, 内存, memory, 映射, 虚拟内存, vsz, 内存增长, 地址空间, growth]
+  Each mmap syscall counts the length requested, covering anonymous memory (large mallocs, thread
+  stacks, JIT) and file mappings. The source of virtual memory (VSZ) growth; for actual use (RSS)
+  see page-faults.
+keywords: [mmap, 内存, memory, 映射, mapping, 虚拟内存, virtual memory, vsz, 内存增长, memory growth, 地址空间, address space, growth]
 spec: |
   probes:
     - name: mmap

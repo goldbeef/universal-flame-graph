@@ -1,14 +1,15 @@
 apiVersion: ufg/v1
 kind: Recipe
 name: syscall-latency
-summary: 系统调用耗时（按调用栈）
+summary: syscall time (by stack)
 description: |
-  每个系统调用从进入到返回的时间，按发起调用的用户栈与内核入口汇总。阻塞类调用（read、
-  poll、futex 等）的等待时间也计在内：宽的方块可能是「慢」，也可能只是「在等」，结合
-  offcpu 图区分。全系统采集时事件很多，建议用 -p 限定进程。
-keywords: [syscall, 系统调用, 慢, latency, 耗时, 延迟, slow, 内核调用]
+  Time from entry to return of every syscall, by the calling user stack and kernel entry. Waiting in
+  blocking calls (read, poll, futex, ...) counts too: a wide box may be slow, or just waiting; tell
+  them apart with the offcpu graph. System-wide there are many events, so limit it to a process
+  with -p.
+keywords: [syscall, system call, 系统调用, 慢, latency, 耗时, 延迟, slow, 内核调用, kernel call]
 params:
-  min: {type: duration, default: "0", help: 只统计不短于它的调用，例如 1ms}
+  min: {type: duration, default: "0", help: "count only calls at least this long, e.g. 1ms"}
 spec: |
   probes:
     - name: syscall

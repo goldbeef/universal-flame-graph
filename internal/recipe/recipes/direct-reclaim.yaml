@@ -1,14 +1,14 @@
 apiVersion: ufg/v1
 kind: Recipe
 name: direct-reclaim
-summary: 内存回收造成的停顿（全局直接回收与 cgroup 回收，按触发回收的调用栈）
+summary: stalls from memory reclaim (global direct reclaim and cgroup reclaim, by the stack that triggered it)
 description: |
-  分配内存的线程自己去回收页面时会停顿，宽度是停顿时间，栈指向触发回收的分配点。两种情况分开
-  显示：
-    direct  整机内存不足时的直接回收（kswapd 跟不上）
-    memcg   cgroup 达到内存上限（memory.max / memory.high）时的回收，容器里最常见
-  没有内存压力时图是空的。
-keywords: [reclaim, 回收, 内存压力, memory pressure, oom, 内存不足, 卡顿, 停顿, stall, kswapd, 缓存, cgroup, 容器, container, memory.max, 内存上限]
+  A thread allocating memory stalls when it has to reclaim pages itself; the width is the stall
+  time, and the stack points at the allocation that triggered it. Two cases, shown apart:
+    direct  direct reclaim when the whole machine runs low (kswapd cannot keep up)
+    memcg   reclaim when a cgroup hits its limit (memory.max / memory.high), most common in containers
+  Without memory pressure the graph is empty.
+keywords: [reclaim, direct reclaim, 回收, 内存压力, memory pressure, oom, out of memory, 内存不足, 卡顿, 停顿, stall, kswapd, 缓存, cgroup, 容器, container, memory.max, memory limit, 内存上限]
 spec: |
   probes:
     - name: direct

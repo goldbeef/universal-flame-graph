@@ -642,7 +642,7 @@ palette: io
 - **中断上下文与自身**：事件常在中断上下文中触发，当前任务可能是 idle，因此不像调度类图那样默认丢弃 tid 0。全系统采集（未指定 pid/tid）时排除 ufg 自己：它在采集期间遍历 map、读 /proc 预取符号，会大量触发 vfs_read、rcu 等常见函数。
 - **取值过滤**：`filter.min/max` 在内核侧比较（含边界）；retval 与有符号的 tracepoint 字段为负值（如 `-errno`）时不计入。
 
-迁移：`pagefault` 等价于 `perf:sw:page-faults` + count 模式，`oncpu` 等价于 `perf:sw:cpu-clock` 按频率采样，已作为配方 `page-faults`、`cpu` 提供，并在 C demo 上与内置图对比过结果一致。内置图的命令（`ufg record oncpu|pagefault`）保留不变。
+迁移：`pagefault` 等价于 `perf:sw:page-faults` + count 模式，`oncpu` 等价于 `perf:sw:cpu-clock` 按频率采样，曾作为配方 `page-faults`、`cpu` 提供，并在 C demo 上与内置图对比过结果一致；之后这两个配方改为直接指向内置图（§9.4）。内置图的命令（`ufg record oncpu|pagefault`）保留不变。
 
 **USDT**：从 ELF 的 `.note.stapsdt` 读出每个探针的位置、信号量和参数描述（与 libbpf 相同：地址按 `.stapsdt.base` 校正，位置按可执行段换算成文件偏移，信号量按所在节换算），在每个位置上按文件偏移挂 uprobe，复用 `kp_*` 程序。同一 provider:name 展开在多处时每处一个 link。带信号量的探针把信号量的文件偏移交给内核（`ref_ctr_offset`，4.20+），内核在挂载期间把它加一，程序才会执行探针处的代码。USDT 位于函数中间，不做 uprobe 入口的补帧。参数（如 `-4@%edi`）需要按架构解码寄存器与内存操作数，尚未支持。
 
@@ -693,11 +693,12 @@ spec: |
 | mmap-growth | `syscalls:sys_enter_mmap` | field len（字节） | — |
 | futex-wait | `kprobe:futex_wait` → kretprobe（5.16+） | latency | min |
 | direct-reclaim | `vmscan:mm_vmscan_direct_reclaim_begin` → `end`（direct）、`mm_vmscan_memcg_reclaim_begin` → `end`（memcg，cgroup 达到内存上限） | latency | — |
-| page-faults | `perf:sw:page-faults` | count | every |
-| cpu | `perf:sw:cpu-clock` | 按频率采样 | freq（默认 99） |
 | cache-misses | `perf:hw:cache-misses`（需要硬件计数器） | count | period |
 | context-switches | `perf:sw:context-switches` | count | every |
+| cpu / page-faults | 内置图 oncpu / pagefault | — | 内置图的参数（`-F`、`--include-idle`；`--fault`、`--period`） |
 | offcpu / wakeup / offwake | 内置图 | — | 内置图的参数 |
+
+cpu、page-faults 起初是等价的 spec（`perf:sw:cpu-clock` 按频率采样、`perf:sw:page-faults` 计数，参数 freq / every），后来改成指向内置图：两者采的是同一个东西，内置图还多了 idle 过滤、major / minor 之分，`ufg recipes` 里也应当显示为内置图。代价是 `--set freq=` / `--set every=` 不再可用，报错时指向内置图的参数。perf 软件事件的 spec 路径仍由 `TestPerfSpecCPU`、`TestPerfSpecPageFaults`（原来的两个配方 spec）覆盖。
 
 > **block-io-latency 的局限**：栈是下发时（`block_rq_issue`）的栈。同步 I/O 多在发起的进程里下发，栈指向业务代码；缓冲写、预读与合并后的请求常由 kworker、jbd2 等内核线程下发，栈只到内核。准确的提交栈在 `block_bio_queue`，但 bio 会合并进 request，按扇区配对会有一部分对不上，因此先用 issue → complete。
 >

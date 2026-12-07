@@ -110,7 +110,7 @@ sudo ufg record --recipe fsync-latency --set min=10ms -p 1234 -d 30s -o fsync.sv
 
 | 配方 | 回答的问题 | 数值 | 参数（默认值） |
 |---|---|---|---|
-| `cpu` | CPU 时间花在哪，同 `oncpu` 图 | 样本数 | `freq`：每个 CPU 每秒采样次数（99） |
+| `cpu` | CPU 时间花在哪，即内置的 `oncpu` 图 | 样本数 | 无，用内置图的参数：`-F` 采样频率（99）、`--include-idle` |
 | `cache-misses` | 缓存未命中（需要硬件计数器，虚拟机里通常没有） | 次数 | `period`：每 N 次未命中采一次（10000） |
 | `context-switches` | 谁在频繁切换上下文 | 次数 | `every`：每 N 次切换记一次（1） |
 | `offcpu` / `wakeup` / `offwake` | 同名的内置图：在哪阻塞、谁唤醒、阻塞接唤醒 | 耗时 | 无，用内置图的参数（见下） |
@@ -120,7 +120,7 @@ sudo ufg record --recipe fsync-latency --set min=10ms -p 1234 -d 30s -o fsync.sv
 | `block-io-latency` | 块设备 I/O 从下发到完成的延迟（按下发时的栈） | 耗时 | `min`（0） |
 | `malloc-bytes` | 谁在申请内存 | 字节数 | `lib`：提供 malloc 的库，库名或路径（libc） |
 | `mmap-growth` | 谁在映射新内存（虚拟内存增长） | 字节数 | 无 |
-| `page-faults` | 缺页（实际内存增长），同 `pagefault` 图 | 次数 | `every`：每 N 次缺页记一次（1） |
+| `page-faults` | 缺页（实际内存增长），即内置的 `pagefault` 图 | 次数 | 无，用内置图的参数：`--fault major\|minor`、`--period N` |
 | `direct-reclaim` | 内存回收造成的停顿：整机直接回收，以及 cgroup 达到内存上限（容器里常见） | 耗时 | 无 |
 | `tcp-retransmit` | 谁在触发 TCP 重传（4.16+） | 次数 | 无 |
 
@@ -135,7 +135,7 @@ sudo ufg record --recipe fsync-latency --set min=10ms -p 1234 -d 30s -o fsync.sv
 3. 参数：名字、类型（`duration` / `int` / `string`）、默认值、含义；
 4. 展开后的 ProbeSpec。带 `--set` 时是代入参数后的结果，可以先用它检查参数写得对不对。
 
-指向内置火焰图的配方（`offcpu`、`wakeup`、`offwake`）没有 spec，`show` 只提示对应的命令 `ufg record offcpu [flags]`；对它们加 `--set` 会报错（与 `record` 一致）。
+指向内置火焰图的配方（`cpu`、`page-faults`、`offcpu`、`wakeup`、`offwake`）没有 spec，`show` 只提示对应的命令 `ufg record offcpu [flags]`；对它们加 `--set` 会报错（与 `record` 一致）。
 
 ### 运行：`ufg record --recipe NAME`
 
@@ -147,7 +147,7 @@ sudo ufg record --recipe syscall-latency --set min=1ms -d 10s -o sys.folded   # 
 
 - **通用参数**与其他图相同：`-p` / `-t` 指定进程或线程，`-d` 时长，`-o` 输出（`.svg` / `.folded` / `.pb.gz`），`--kernel-only` / `--user-only` 等，见[常用参数](#常用参数)。进程、线程、栈类型不是配方参数。
 - **配方参数**用 `--set`：多个参数写成 `--set a=1,b=2`，也可以重复写 `--set`。值按类型检查：`duration` 写成 `5ms`、`100us`、`1s`；`int` 是整数；`string` 原样代入。
-- **内置图配方**（`--recipe offcpu` 等价于 `ufg record offcpu`）不接受 `--set`，直接用内置图的参数：`--state R,S,D`、`--min-block 1ms`、`--max-block` 等。
+- **内置图配方**（`--recipe cpu` 等价于 `ufg record oncpu`，`--recipe offcpu` 等价于 `ufg record offcpu`）不接受 `--set`，直接用内置图的参数：`--recipe cpu -F 199`、`--recipe page-faults --fault major`、`--recipe offcpu --state D --min-block 1ms` 等。
 - **运行前的检查**：配方声明的最低内核版本（如 futex-wait 需要 5.16）不满足时直接报错；展开后的探针还会按本机环境检查（函数、tracepoint 是否存在），不通过时说明原因，不会挂上一半；之后先预探测一小段时间，估算事件频率和开销，过高时给出建议（`--precheck 0` 跳过）。
 
 常见报错：
@@ -217,7 +217,7 @@ spec: |                                  # ProbeSpec 模板，{{ .min }} 在解�
   stack: user+kernel
 ```
 
-指向内置图的配方不写 `spec` 和 `params`，只写 `builtin: offcpu`。加完后在 `internal/recipe/plan_test.go` 里加几条「描述 → 期望配方」的用例，确认关键词不会抢走别的配方的描述。
+指向内置图的配方不写 `spec` 和 `params`，只写 `builtin: offcpu`（可以写 `description` 说明该用内置图的哪些参数）。与某张内置图采的是同一个东西时，就指向内置图，不要再写一份等价的 spec。加完后在 `internal/recipe/plan_test.go` 里加几条「描述 → 期望配方」的用例，确认关键词不会抢走别的配方的描述。
 
 ## 大模型功能概览
 

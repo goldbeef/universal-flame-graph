@@ -30,7 +30,7 @@ const recipesUsage = `Usage:
   ufg recipes show NAME [--set NAME=VALUE,...] description, params and the expanded spec
 
 Run a recipe with: sudo ufg record --recipe NAME [--set NAME=VALUE,...] [-p PID] [-d 30s] [-o out.svg]
-Builtin recipes (offcpu, wakeup, offwake) take their graph's flags instead of --set.
+Builtin recipes (cpu, page-faults, offcpu, wakeup, offwake) take their graph's flags instead of --set.
 `
 
 // runRecipes 实现 ufg recipes [search WORDS... | show NAME [--set ...]]。
@@ -86,7 +86,7 @@ func runRecipes(args []string, w io.Writer) error {
 			return err
 		}
 		if r.Builtin != "" && len(sets) > 0 { // 与 record 一致：内置图配方没有参数
-			return fmt.Errorf("recipe %s is the builtin graph %s; it takes no --set (use its flags, see ufg record -h)", r.Name, r.Builtin)
+			return builtinRecipeSetError(r)
 		}
 		set, err := recipe.ParseSet(sets)
 		if err != nil {
@@ -349,7 +349,7 @@ func loadRecipe(name string, sets []string) (typ string, ps *spec.ProbeSpec, err
 	}
 	if r.Builtin != "" {
 		if len(sets) > 0 {
-			return "", nil, fmt.Errorf("recipe %s is the builtin graph %s; it takes no --set (use its flags, see ufg record -h)", r.Name, r.Builtin)
+			return "", nil, builtinRecipeSetError(r)
 		}
 		return r.Builtin, nil, nil
 	}
@@ -367,4 +367,9 @@ func quoteAll(ss []string) string {
 		q[i] = strconv.Quote(s)
 	}
 	return strings.Join(q, ", ")
+}
+
+// builtinRecipeSetError：内置图配方没有参数，--set 时指向内置图的参数。
+func builtinRecipeSetError(r *recipe.Recipe) error {
+	return fmt.Errorf("recipe %s is the builtin graph %s; it takes no --set, use the flags of 'ufg record %s' instead (see 'ufg recipes show %s')", r.Name, r.Builtin, r.Builtin, r.Name)
 }

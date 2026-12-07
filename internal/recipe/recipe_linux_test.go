@@ -56,6 +56,12 @@ func runRecipe(t *testing.T, name string, set map[string]string, work func()) (*
 	if err != nil {
 		t.Fatal(err)
 	}
+	return runSpec(t, name, ps, work)
+}
+
+// runSpec 按 ProbeSpec 采集 work 所在的线程。
+func runSpec(t *testing.T, name string, ps *spec.ProbeSpec, work func()) (*profile.Profile, *spec.ProbeSpec) {
+	t.Helper()
 	pc, err := collector.NewProbe(ps)
 	if err != nil {
 		t.Fatal(err)
@@ -199,11 +205,23 @@ func touchPages(n int) {
 	unix.Munmap(mem)
 }
 
-func TestRecipePageFaults(t *testing.T) {
+// perf 软件事件的自定义探针（cpu、page-faults 配方改成内置图之前就是这两个 spec）：
+// 按周期采样时结果按周期放大，按频率采样时记下频率。
+func perfSpec(t *testing.T, yaml string) *spec.ProbeSpec {
+	t.Helper()
+	ps, err := spec.Parse([]byte("apiVersion: ufg/v1\n" + yaml))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ps
+}
+
+func TestPerfSpecPageFaults(t *testing.T) {
 	requireRoot(t)
 	const pages = 5000
 	for _, every := range []string{"1", "10"} {
-		p, _ := runRecipe(t, "page-faults", map[string]string{"every": every}, func() { touchPages(pages) })
+		ps := perfSpec(t, "probes: [{name: page-faults, entry: 'perf:sw:page-faults'}]\nvalue: {mode: count}\nsampling: {every: "+every+"}\nstack: user+kernel\n")
+		p, _ := runSpec(t, "page-faults", ps, func() { touchPages(pages) })
 		got := under(p, "recipe.touchPages")
 		t.Logf("page-faults every %s: %d under touchPages", every, got)
 		between(t, "faults (every "+every+")", got, pages*9/10, pages*11/10)
@@ -227,9 +245,10 @@ func spin(d time.Duration) {
 	spinSink = x
 }
 
-func TestRecipeCPU(t *testing.T) {
+func TestPerfSpecCPU(t *testing.T) {
 	requireRoot(t)
-	p, _ := runRecipe(t, "cpu", map[string]string{"freq": "199"}, func() { spin(600 * time.Millisecond) })
+	ps := perfSpec(t, "probes: [{name: cpu, entry: 'perf:sw:cpu-clock'}]\nvalue: {mode: count}\nsampling: {freq: 199}\nstack: user+kernel\n")
+	p, _ := runSpec(t, "cpu", ps, func() { spin(600 * time.Millisecond) })
 	got := under(p, "recipe.spin")
 	t.Logf("cpu: %d of %d samples under spin, meta %v", got, p.Total(), p.Meta)
 	if testing.Verbose() {
@@ -243,7 +262,7 @@ func TestRecipeCPU(t *testing.T) {
 	}
 	between(t, "samples at 199 Hz over 600ms", got, 100, 140)
 	if p.Meta[profile.MetaFrequency] == "" {
-		t.Error("cpu recipe should record the frequency (to show CPU time)")
+		t.Error("a perf:sw:cpu-clock spec sampled by frequency should record the frequency (to show CPU time)")
 	}
 }
 

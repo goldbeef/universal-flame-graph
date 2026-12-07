@@ -63,9 +63,11 @@ func TestInstantiate(t *testing.T) {
 	if err != nil || s.Probes[0].EntryPoint.Target != "/usr/lib/libjemalloc.so.2" {
 		t.Errorf("lib: %+v %v", s, err)
 	}
-	r, _ = Get("cpu")
-	if s, err = r.Instantiate(map[string]string{"freq": "49"}); err != nil || s.Sampling.Freq != 49 || s.Unit != "samples" {
-		t.Errorf("cpu freq: %+v %v", s, err)
+	// 与内置图相同的配方直接指向内置图（采样频率、缺页种类用内置图的参数）
+	for name, typ := range map[string]string{"cpu": "oncpu", "page-faults": "pagefault", "offcpu": "offcpu"} {
+		if r, err := Get(name); err != nil || r.Builtin != typ || r.Spec != "" || len(r.Params) != 0 {
+			t.Errorf("recipe %s should be the builtin graph %s: %+v %v", name, typ, r, err)
+		}
 	}
 	r, _ = Get("block-io-latency")
 	if s, _ = r.Instantiate(nil); len(s.Probes[0].MatchKeys) != 2 {
@@ -80,7 +82,7 @@ func TestInstantiate(t *testing.T) {
 		{"fsync-latency", map[string]string{"min": "soon"}, "not a duration"},
 		{"fsync-latency", map[string]string{"mni": "1ms"}, "no param \"mni\" (params: min)"},
 		{"mmap-growth", map[string]string{"x": "1"}, "it takes none"},
-		{"cpu", map[string]string{"freq": "-1"}, "non-negative integer"},
+		{"context-switches", map[string]string{"every": "-1"}, "non-negative integer"},
 		// 字符串参数不能借引号、换行、逗号、花括号改动 spec 的结构。
 		{"malloc-bytes", map[string]string{"lib": "libc:malloc'}]\nvalue: {mode: count}"}, "only letters"},
 		{"malloc-bytes", map[string]string{"lib": "a b"}, "only letters"},

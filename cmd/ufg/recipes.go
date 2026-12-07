@@ -176,7 +176,10 @@ func runPlan(args []string) error {
 	out := fs.String("o", "", "where to save an LLM-made plan (default plan-<time>.yaml)")
 	fs.Usage = func() {
 		fmt.Fprintln(fs.Output(), `Usage: ufg plan [flags] "DESCRIPTION" [record flags...]`)
+		fmt.Fprintln(fs.Output(), `  DESCRIPTION "" or - reads it from the terminal (one line) or from stdin (all of it)`)
 		fmt.Fprintln(fs.Output(), `  e.g. ufg plan "谁在触发 TCP 重传"`)
+		fmt.Fprintln(fs.Output(), `       ufg plan --llm cloud -i ""                       # type the description at the prompt`)
+		fmt.Fprintln(fs.Output(), `       cat issue.txt | ufg plan --llm cloud --pid 1234 -   # an issue or alert text as the description`)
 		fmt.Fprintln(fs.Output(), `       ufg plan --llm cloud --pid 1234 "写日志偶尔卡几百毫秒"`)
 		fmt.Fprintln(fs.Output(), `       OPENAI_BASE_URL=http://127.0.0.1:11434/v1 ufg plan --llm cloud "谁在频繁打开文件"   # 本地模型`)
 		fs.PrintDefaults()
@@ -188,7 +191,7 @@ func runPlan(args []string) error {
 		fs.Usage()
 		return errors.New("missing description")
 	}
-	text, rest := fs.Arg(0), fs.Args()[1:]
+	text, rest := strings.TrimSpace(fs.Arg(0)), fs.Args()[1:]
 	// plan 自己的参数要写在描述前面；描述之后的参数原样交给 record。
 	for _, a := range rest {
 		name := strings.TrimLeft(strings.SplitN(a, "=", 2)[0], "-")
@@ -206,6 +209,12 @@ func runPlan(args []string) error {
 	}
 	if *pid != 0 {
 		rest = append([]string{"-p", strconv.FormatUint(uint64(*pid), 10)}, rest...)
+	}
+	if text == "" || text == "-" {
+		var err error
+		if text, err = readDescription(os.Stdin, isTerminal(os.Stdin), os.Stderr); err != nil {
+			return err
+		}
 	}
 
 	p := recipe.PlanFor(text)
@@ -372,4 +381,33 @@ func quoteAll(ss []string) string {
 // builtinRecipeSetError：内置图配方没有参数，--set 时指向内置图的参数。
 func builtinRecipeSetError(r *recipe.Recipe) error {
 	return fmt.Errorf("recipe %s is the builtin graph %s; it takes no --set, use the flags of 'ufg record %s' instead (see 'ufg recipes show %s')", r.Name, r.Builtin, r.Builtin, r.Name)
+}
+
+// maxDescription 限制从标准输入读入的描述（粘贴的工单、报警文本），避免把整份日志发给模型。
+const maxDescription = 8 << 10
+
+// readDescription 在描述为空或为 - 时读入描述：终端上提示并读一行；否则读入标准输入的全部内容。
+func readDescription(in io.Reader, terminal bool, prompt io.Writer) (string, error) {
+	var text string
+	if terminal {
+		fmt.Fprint(prompt, "Describe the problem (描述要排查的问题): ")
+		line, err := bufio.NewReader(in).ReadString('\n')
+		if err != nil && err != io.EOF {
+			return "", err
+		}
+		text = line
+	} else {
+		data, err := io.ReadAll(io.LimitReader(in, maxDescription+1))
+		if err != nil {
+			return "", err
+		}
+		if len(data) > maxDescription {
+			return "", fmt.Errorf("the description on stdin is over %d KiB; trim it to the symptoms (not whole logs)", maxDescription>>10)
+		}
+		text = string(data)
+	}
+	if text = strings.TrimSpace(text); text == "" {
+		return "", errors.New("empty description: say what is wrong, e.g. ufg plan \"写日志偶尔卡几百毫秒\"")
+	}
+	return text, nil
 }

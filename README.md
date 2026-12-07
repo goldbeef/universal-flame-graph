@@ -186,7 +186,11 @@ sudo ufg record -f my-fsync.yaml -p 1234 -d 30s -o fsync.svg
 ```bash
 ufg plan "谁在触发 TCP 重传"                             # 打印方案和命令
 sudo ufg plan --run "数据库刷盘慢" -p 1234 -d 30s -o fsync.svg   # 直接采集；描述之后的参数交给 record
+ufg plan --llm cloud -i ""                               # 描述写 "" 或 -：在提示符下输入
+cat issue.txt | ufg plan --llm cloud --pid 1234 -        # 从标准输入读：把工单、报警的文字整段交给它
 ```
+
+描述为空（`""`）或写成 `-` 时，终端上会提示输入一行；标准输入不是终端时读入全部内容（最多 8 KiB，只放症状，不要整份日志）。读到的仍然为空就报错退出，不会把空描述发给模型。
 
 描述有多种可能时（例如「内存一直在涨」），`ufg plan` 列出候选让你选；完全没命中时会明说。只命中「卡顿」「慢」「延迟」这类泛泛的词时不会替你选配方。否定的说法不参与匹配：「CPU 不高，怀疑在等磁盘」不会选 cpu 配方，`ufg plan` 会提示忽略了哪一句。
 

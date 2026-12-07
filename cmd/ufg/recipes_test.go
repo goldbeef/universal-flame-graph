@@ -22,3 +22,23 @@ func TestRecipesCommand(t *testing.T) {
 		t.Errorf("search 锁: %v %q", err, b.String())
 	}
 }
+
+func TestReadDescription(t *testing.T) {
+	var prompt bytes.Buffer
+	got, err := readDescription(strings.NewReader("  写日志偶尔卡几百毫秒\nleft for the next reader\n"), true, &prompt)
+	if err != nil || got != "写日志偶尔卡几百毫秒" || !strings.Contains(prompt.String(), "Describe the problem") {
+		t.Errorf("terminal: %q %v (prompt %q)", got, err, prompt.String())
+	}
+	got, err = readDescription(strings.NewReader("告警：p99 升高\n同时磁盘 util 100%\n"), false, &prompt)
+	if err != nil || got != "告警：p99 升高\n同时磁盘 util 100%" {
+		t.Errorf("stdin: %q %v", got, err)
+	}
+	for _, in := range []string{"", "  \n", "\n\n"} {
+		if _, err := readDescription(strings.NewReader(in), true, &prompt); err == nil || !strings.Contains(err.Error(), "empty description") {
+			t.Errorf("%q should be rejected: %v", in, err)
+		}
+	}
+	if _, err := readDescription(strings.NewReader(strings.Repeat("x", maxDescription+1)), false, &prompt); err == nil || !strings.Contains(err.Error(), "over 8 KiB") {
+		t.Errorf("an over-long description should be rejected: %v", err)
+	}
+}

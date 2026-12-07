@@ -1,0 +1,235 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"os/signal"
+	"strconv"
+	"strings"
+	"sync"
+	"text/tabwriter"
+	"time"
+
+	"ufg/internal/planner"
+	"ufg/internal/spec"
+)
+
+// isTerminal 判断 f 是否是终端（交互模式需要）。
+func isTerminal(f *os.File) bool {
+	st, err := f.Stat()
+	return err == nil && st.Mode()&os.ModeCharDevice != 0
+}
+
+// planInteractive 是 ufg plan -i：模型可以先提问；方案交出后由用户确认、提修改意见或手工编辑，
+// 直到采用（y）或放弃（q）。返回采用的方案；放弃时返回 nil。中途按 Ctrl-C 会保存最后一份通过校验的方案。
+func planInteractive(pl *planner.LLMPlanner, req planner.Request, text, out string) (*planner.Plan, error) {
+	in := bufio.NewReader(os.Stdin)
+	readLine := func() (string, error) {
+		line, err := in.ReadString('\n')
+		if err != nil && (err != io.EOF || line == "") {
+			return "", err
+		}
+		return strings.TrimSpace(line), nil
+	}
+	pl.Ask = func(q string, options []string) (string, error) {
+		fmt.Fprintf(os.Stderr, "\n模型提问：%s\n", q)
+		for i, o := range options {
+			fmt.Fprintf(os.Stderr, "  %d) %s\n", i+1, o)
+		}
+		fmt.Fprint(os.Stderr, "> ")
+		a, err := readLine()
+		if err != nil {
+			return "", fmt.Errorf("no answer: %w", err)
+		}
+		if n, err := strconv.Atoi(a); err == nil && n >= 1 && n <= len(options) {
+			a = options[n-1]
+		}
+		return a, nil
+	}
+
+	// Ctrl-C：保存最后一份通过校验的方案再退出
+	var mu sync.Mutex
+	var last *planner.Plan
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, os.Interrupt)
+	defer signal.Stop(sig)
+	go func() {
+		if _, ok := <-sig; !ok {
+			return
+		}
+		mu.Lock()
+		p := last
+		mu.Unlock()
+		if p != nil {
+			path := out
+			if path == "" {
+				path = planner.FileName(time.Now())
+			}
+			if err := os.WriteFile(path, []byte(p.FileContent(text, time.Now())), 0o644); err == nil {
+				fmt.Fprintf(os.Stderr, "\nInterrupted; the last valid plan is saved to %s\n", path)
+			}
+		} else {
+			fmt.Fprintln(os.Stderr, "\nInterrupted; no plan yet.")
+		}
+		os.Exit(130)
+	}()
+	setLast := func(p *planner.Plan) {
+		mu.Lock()
+		last = p
+		mu.Unlock()
+	}
+
+	ctx := context.Background()
+	s := pl.Start(req)
+	plan, err := s.Next(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for {
+		setLast(plan)
+		showPlan(plan, s)
+		fmt.Fprint(os.Stderr, "\n[y] 采用  [e] 编辑 YAML  [q] 放弃  或直接输入修改意见\n> ")
+		a, err := readLine()
+		if err != nil {
+			return nil, fmt.Errorf("no answer: %w", err)
+		}
+		switch strings.ToLower(a) {
+		case "":
+			continue
+		case "y", "yes":
+			return plan, nil
+		case "q", "quit":
+			return nil, nil
+		case "e", "edit":
+			y, err := editText(plan.SpecYAML)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "ufg:", err)
+				continue
+			}
+			if strings.TrimSpace(y) == strings.TrimSpace(plan.SpecYAML) {
+				fmt.Fprintln(os.Stderr, "(unchanged)")
+				continue
+			}
+			p, err := s.Check(y, plan.Rationale)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "ufg: the edited spec is not valid, keeping the previous plan:\n%s\n", indent(err.Error(), "  "))
+				continue
+			}
+			s.Edited(y)
+			plan = p
+		default:
+			s.Revise(a)
+			fmt.Fprintln(os.Stderr, "Revising...")
+			p, err := s.Next(ctx)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "ufg: %v\n(keeping the previous plan; try again or rephrase)\n", err)
+				continue
+			}
+			plan = p
+		}
+	}
+}
+
+// showPlan 把方案列成表：每个探针的类型与名字、取值、过滤条件，再附上理由与警告。
+func showPlan(p *planner.Plan, s *planner.Session) {
+	usage, calls := s.Usage()
+	fmt.Fprintf(os.Stderr, "\nPlan (%s; %d model calls, %d+%d tokens so far)\n", p.Source, calls, usage.Prompt, usage.Completion)
+	fmt.Fprint(os.Stderr, planTable(p.Spec))
+	if r := strings.TrimSpace(p.Rationale); r != "" {
+		fmt.Fprintf(os.Stderr, "Why: %s\n", r)
+	}
+	for _, f := range p.Warnings {
+		fmt.Fprintln(os.Stderr, "ufg:", f)
+	}
+}
+
+func planTable(sp *spec.ProbeSpec) string {
+	var b strings.Builder
+	tw := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "  #\tNAME\tTYPE\tENTRY\tEXIT\tMATCH")
+	for i, pr := range sp.Probes {
+		exit := pr.Exit
+		if exit == "" {
+			exit = "-"
+		}
+		match := strings.Join(pr.Match, ",")
+		if match == "" {
+			match = "-"
+		}
+		fmt.Fprintf(tw, "  %d\t%s\t%s\t%s\t%s\t%s\n", i+1, pr.Name, pr.EntryPoint.Kind, pr.Entry, exit, match)
+	}
+	tw.Flush()
+	v := "value: " + sp.Value.Mode
+	switch {
+	case sp.Value.Arg > 0:
+		v += fmt.Sprintf(" (arg %d)", sp.Value.Arg)
+	case sp.Value.Field != "":
+		v += " (field " + sp.Value.Field + ")"
+	}
+	if sp.Unit != "" {
+		v += ", unit " + sp.Unit
+	}
+	if sp.Stack != "" {
+		v += ", stack " + sp.Stack
+	}
+	var f []string
+	if sp.Filter.Comm != "" {
+		f = append(f, "comm="+sp.Filter.Comm)
+	}
+	if sp.Filter.Min != "" {
+		f = append(f, "min="+sp.Filter.Min)
+	}
+	if sp.Filter.Max != "" {
+		f = append(f, "max="+sp.Filter.Max)
+	}
+	if sp.Sampling.Every > 1 { // 1 是默认值
+		f = append(f, fmt.Sprintf("every=%d", sp.Sampling.Every))
+	}
+	if sp.Sampling.Freq > 0 {
+		f = append(f, fmt.Sprintf("freq=%dHz", sp.Sampling.Freq))
+	}
+	if len(f) > 0 {
+		v += "; filter " + strings.Join(f, " ")
+	}
+	return b.String() + "  " + v + "\n"
+}
+
+// editText 用 $VISUAL / $EDITOR（默认 vi）编辑一段文本。
+func editText(text string) (string, error) {
+	f, err := os.CreateTemp("", "ufg-plan-*.yaml")
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(f.Name())
+	if _, err := f.WriteString(text); err != nil {
+		f.Close()
+		return "", err
+	}
+	f.Close()
+	editor := os.Getenv("VISUAL")
+	if editor == "" {
+		editor = os.Getenv("EDITOR")
+	}
+	if editor == "" {
+		editor = "vi"
+	}
+	args := strings.Fields(editor) // 例如 "code -w"
+	cmd := exec.Command(args[0], append(args[1:], f.Name())...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("editor %q: %w", editor, err)
+	}
+	data, err := os.ReadFile(f.Name())
+	if err != nil {
+		return "", err
+	}
+	if len(strings.TrimSpace(string(data))) == 0 {
+		return "", errors.New("the edited file is empty")
+	}
+	return string(data), nil
+}

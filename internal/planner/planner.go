@@ -56,6 +56,9 @@ type LLMPlanner struct {
 	Trace func(Message)
 	// Redactor 为 nil 时用 DefaultRedactor()。
 	Redactor *Redactor
+	// Ask 非空时为交互模式：模型可以调用 ask_user 向用户提问（以及用文字提问），由 Ask 取得回答；
+	// options 可以为空。
+	Ask func(question string, options []string) (string, error)
 }
 
 // ErrNoPlan 表示模型没有给出方案（例如认为描述不足以规划）；Error() 带上模型的说明。
@@ -89,12 +92,75 @@ Rules: mode arg needs a kprobe or uprobe entry (argN from get_function_signature
 Pitfalls: on newer kernels syscalls:sys_enter_* events that copy user buffers (e.g. sys_enter_write) miss most events in BPF; prefer sys_exit_*, raw_syscalls:sys_enter or a kprobe. pid/tid filtering comes from the command line (-p/-t), not from the spec.
 The process, library and file paths you see may contain the placeholders <host> and $USER; keep them as they are in the spec.`
 
-// Plan 运行规划循环。
+// Plan 运行一次性的规划：模型可以多次调用查询工具，交出第一份通过校验的方案即结束。
 func (p *LLMPlanner) Plan(ctx context.Context, req Request) (*Plan, error) {
+	return p.Start(req).Next(ctx)
+}
+
+// Session 是一次规划对话。交互模式（LLMPlanner.Ask 非空）下，模型可以先向用户提问；
+// 交出方案后用户可以提修改意见（Revise）或手工编辑（Check + Edited），对话在同一上下文中继续。
+type Session struct {
+	p     *LLMPlanner
+	req   Request
+	red   *Redactor
+	msgs  []Message
+	sent  int
+	note  string // 下一条用户消息之前要告诉模型的事（例如用户手工改过 spec）
+	usage Usage
+	calls int
+}
+
+const interactivePrompt = `
+
+This is an interactive session: the user is at a terminal.
+- If the description is ambiguous in a way that changes which probes to use (which process, which operation, which kind of latency), call ask_user with one short question and a few options. Ask at most two questions before the first plan; prefer finding facts with the tools over asking.
+- After submit_plan is accepted, the user reviews the plan and may ask for changes (another probe type, other probe points, a different value or filter). Then revise the spec and call submit_plan again with the complete new spec.`
+
+// Start 开始一次规划对话。
+func (p *LLMPlanner) Start(req Request) *Session {
 	red := p.Redactor
 	if red == nil {
 		red = DefaultRedactor()
 	}
+	sys := systemPrompt
+	if p.Ask != nil {
+		sys += interactivePrompt
+	}
+	return &Session{p: p, req: req, red: red, msgs: []Message{
+		{Role: "system", Content: sys},
+		{Role: "user", Content: red.Redact(userPrompt(req))},
+	}}
+}
+
+// Usage 返回本次对话累计的 token 与模型调用次数。
+func (s *Session) Usage() (Usage, int) { return s.usage, s.calls }
+
+// Revise 把用户对方案的修改意见加入对话；之后调用 Next 得到修改后的方案。
+func (s *Session) Revise(feedback string) {
+	s.msgs = append(s.msgs, Message{Role: "user", Content: s.red.Redact(s.note +
+		"The user reviewed the plan and asks for changes:\n" + strings.TrimSpace(feedback) +
+		"\nRevise the spec accordingly and call submit_plan again with the complete spec.")})
+	s.note = ""
+}
+
+// Edited 记下用户手工改过的 spec（已用 Check 校验过）；在下一次 Revise 时告诉模型，修改在它的基础上进行。
+func (s *Session) Edited(specYAML string) {
+	s.note = "The user edited the plan by hand; the current spec is:\n" + specYAML + "\n\n"
+}
+
+// Check 不经过模型，校验一份 spec（例如用户手工编辑的），通过时返回方案。
+func (s *Session) Check(specYAML, rationale string) (*Plan, error) {
+	sp, findings, errText := s.validate(specYAML)
+	if errText != "" {
+		return nil, errors.New(strings.TrimSpace(errText))
+	}
+	return &Plan{Spec: sp, SpecYAML: specYAML, Rationale: rationale, Warnings: findings,
+		Source: "llm:" + s.p.Model + " (edited by hand)", Usage: s.usage, Rounds: s.calls}, nil
+}
+
+// Next 让对话继续，直到模型交出一份通过校验的方案。
+func (s *Session) Next(ctx context.Context) (*Plan, error) {
+	p := s.p
 	maxRounds, maxInvalid := p.MaxRounds, p.MaxInvalid
 	if maxRounds <= 0 {
 		maxRounds = 25
@@ -102,28 +168,17 @@ func (p *LLMPlanner) Plan(ctx context.Context, req Request) (*Plan, error) {
 	if maxInvalid <= 0 {
 		maxInvalid = 3
 	}
-	msgs := []Message{
-		{Role: "system", Content: systemPrompt},
-		{Role: "user", Content: red.Redact(userPrompt(req))},
-	}
-	sent := 0
-	send := func() {
-		if p.Trace != nil {
-			for _, m := range msgs[sent:] {
-				p.Trace(m)
-			}
-		}
-		sent = len(msgs)
-	}
-	plan := &Plan{Source: "llm:" + p.Model}
-	invalid, nudged := 0, false
 	defs := p.Tools.Defs()
-	for plan.Rounds < maxRounds {
-		send()
-		reply, finish, usage, err := p.Chat.Chat(ctx, msgs, defs)
-		plan.Rounds++
-		plan.Usage.Prompt += usage.Prompt
-		plan.Usage.Completion += usage.Completion
+	if p.Ask != nil {
+		defs = append(defs, askUserDef)
+	}
+	invalid, nudged := 0, false
+	for rounds := 0; rounds < maxRounds; rounds++ {
+		s.flush()
+		reply, finish, usage, err := p.Chat.Chat(ctx, s.msgs, defs)
+		s.calls++
+		s.usage.Prompt += usage.Prompt
+		s.usage.Completion += usage.Completion
 		if err != nil {
 			return nil, err
 		}
@@ -131,64 +186,131 @@ func (p *LLMPlanner) Plan(ctx context.Context, req Request) (*Plan, error) {
 			return nil, errors.New("the model's reply was cut off (finish_reason length)")
 		}
 		reply.Role = "assistant"
-		msgs = append(msgs, reply)
-		sent = len(msgs) // 模型自己的回复不算「发送」
+		s.msgs = append(s.msgs, reply)
+		s.sent = len(s.msgs) // 模型自己的回复不算「发送」
 		if len(reply.ToolCalls) == 0 {
+			text := strings.TrimSpace(reply.Content)
+			if p.Ask != nil && text != "" {
+				// 交互模式：模型用文字提问或说明，交给用户回答
+				answer, err := p.Ask(s.red.Restore(text), nil)
+				if err != nil {
+					return nil, err
+				}
+				s.msgs = append(s.msgs, Message{Role: "user", Content: s.red.Redact(answer)})
+				continue
+			}
 			// 模型直接回答而没有提交方案：提醒一次，再不提交就把它的说明交给用户。
 			if nudged {
-				return nil, fmt.Errorf("%w: %s", ErrNoPlan, strings.TrimSpace(reply.Content))
+				return nil, fmt.Errorf("%w: %s", ErrNoPlan, text)
 			}
 			nudged = true
-			msgs = append(msgs, Message{Role: "user", Content: "Please call submit_plan with a ProbeSpec. If the description is too vague to plan, submit the most likely useful spec and say what you assumed in the rationale."})
+			s.msgs = append(s.msgs, Message{Role: "user", Content: "Please call submit_plan with a ProbeSpec. If the description is too vague to plan, submit the most likely useful spec and say what you assumed in the rationale."})
 			continue
 		}
+		// 每个工具调用都要有回复（对话之后还要继续），所以先处理完这一轮的全部调用
+		var accepted *Plan
+		var lastErr string
 		for _, call := range reply.ToolCalls {
 			var result string
-			if call.Function.Name == submitTool {
-				ok, text := p.submit(call.Function.Arguments, req, red, plan)
-				if ok {
-					return plan, nil
+			switch call.Function.Name {
+			case submitTool:
+				if accepted != nil {
+					result = "ignored: a plan from this turn was already accepted"
+					break
+				}
+				plan, errText := s.submit(call.Function.Arguments)
+				if plan != nil {
+					accepted = plan
+					result = "accepted"
+					if p.Ask != nil {
+						result += "; it is shown to the user, who may ask for changes"
+					}
+					break
 				}
 				invalid++
-				if invalid >= maxInvalid {
-					return nil, fmt.Errorf("the model's spec failed validation %d times; last errors:\n%s", invalid, text)
+				lastErr, result = errText, errText
+			case askUserTool:
+				if p.Ask == nil {
+					result = "error: ask_user is not available"
+					break
 				}
-				result = text
-			} else {
+				var a struct {
+					Question string   `json:"question"`
+					Options  []string `json:"options"`
+				}
+				if err := json.Unmarshal([]byte(call.Function.Arguments), &a); err != nil {
+					result = "invalid JSON arguments: " + err.Error()
+					break
+				}
+				for i := range a.Options {
+					a.Options[i] = s.red.Restore(a.Options[i])
+				}
+				answer, err := p.Ask(s.red.Restore(a.Question), a.Options)
+				if err != nil {
+					return nil, err
+				}
+				result = "The user answered: " + s.red.Redact(answer)
+			default:
 				out, _ := p.Tools.Run(call.Function.Name, call.Function.Arguments)
-				result = red.Redact(out)
+				result = s.red.Redact(out)
 			}
-			msgs = append(msgs, Message{Role: "tool", ToolCallID: call.ID, Content: result})
+			s.msgs = append(s.msgs, Message{Role: "tool", ToolCallID: call.ID, Content: result})
+		}
+		if accepted != nil {
+			accepted.Usage, accepted.Rounds = s.usage, s.calls
+			return accepted, nil
+		}
+		if invalid >= maxInvalid {
+			return nil, fmt.Errorf("the model's spec failed validation %d times; last errors:\n%s", invalid, lastErr)
 		}
 	}
-	return nil, fmt.Errorf("no valid plan after %d model calls", plan.Rounds)
+	return nil, fmt.Errorf("no valid plan after %d model calls", maxRounds)
 }
 
-// submit 校验模型提交的方案；通过时填好 plan 并返回 true，否则返回给模型的错误说明。
-func (p *LLMPlanner) submit(argsJSON string, req Request, red *Redactor, plan *Plan) (bool, string) {
+// flush 把尚未发出的消息交给 Trace（--show-prompt）。
+func (s *Session) flush() {
+	if s.p.Trace != nil {
+		for _, m := range s.msgs[s.sent:] {
+			s.p.Trace(m)
+		}
+	}
+	s.sent = len(s.msgs)
+}
+
+// submit 校验模型提交的方案；通过时返回方案，否则返回给模型的错误说明。
+func (s *Session) submit(argsJSON string) (*Plan, string) {
 	var a struct {
 		SpecYAML  string `json:"spec_yaml"`
 		Rationale string `json:"rationale"`
 	}
 	if err := json.Unmarshal([]byte(argsJSON), &a); err != nil {
-		return false, "invalid JSON arguments: " + err.Error()
+		return nil, "invalid JSON arguments: " + err.Error()
 	}
-	y := red.Restore(a.SpecYAML)
-	s, err := spec.Parse([]byte(y))
+	y := s.red.Restore(a.SpecYAML)
+	sp, findings, errText := s.validate(y)
+	if errText != "" {
+		return nil, s.red.Redact(errText)
+	}
+	return &Plan{Spec: sp, SpecYAML: y, Rationale: s.red.Restore(strings.TrimSpace(a.Rationale)), Warnings: findings,
+		Source: "llm:" + s.p.Model}, ""
+}
+
+// validate 解析并按本机环境检查 spec；不通过时返回错误说明（未脱敏）。
+func (s *Session) validate(y string) (*spec.ProbeSpec, []spec.Finding, string) {
+	sp, err := spec.Parse([]byte(y))
 	if err != nil {
-		return false, "the spec is invalid; fix it and submit again:\n" + red.Redact(err.Error())
+		return nil, nil, "the spec is invalid; fix it and submit again:\n" + err.Error()
 	}
-	findings := p.Tools.Env.Check(s, req.PID)
+	findings := s.p.Tools.Env.Check(sp, s.req.PID)
 	if spec.HasErrors(findings) {
 		var b strings.Builder
 		b.WriteString("the spec does not fit this machine; fix it and submit again:\n")
 		for _, f := range findings {
 			b.WriteString(f.String() + "\n")
 		}
-		return false, red.Redact(b.String())
+		return nil, nil, b.String()
 	}
-	plan.Spec, plan.SpecYAML, plan.Rationale, plan.Warnings = s, y, red.Restore(strings.TrimSpace(a.Rationale)), findings
-	return true, ""
+	return sp, findings, ""
 }
 
 func userPrompt(req Request) string {

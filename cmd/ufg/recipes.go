@@ -145,6 +145,7 @@ func runPlan(args []string) error {
 	fs := flag.NewFlagSet("plan", flag.ContinueOnError)
 	run := fs.Bool("run", false, "record right away with the plan (asks for confirmation unless --yes)")
 	yes := fs.Bool("yes", false, "with --run: do not ask before attaching an LLM-made plan")
+	interactive := fs.Bool("i", false, "interactive (with --llm cloud): the model may ask questions; review the plan, ask for changes or edit it, then accept")
 	llm := fs.String("llm", "off", "off: recipes only; cloud: let a model plan when no recipe matches (OpenAI by default; set OPENAI_BASE_URL for a local or self-hosted OpenAI-compatible server, e.g. http://127.0.0.1:11434/v1)")
 	model := fs.String("llm-model", "", "model name (default: $UFG_LLM_MODEL; else "+planner.DefaultModel+" on OpenAI, or the only model of a self-hosted server)")
 	showPrompt := fs.Bool("show-prompt", false, "print every message sent to the model (after redaction)")
@@ -177,6 +178,9 @@ func runPlan(args []string) error {
 	default:
 		return fmt.Errorf("--llm %q: want off or cloud (for a local model, use cloud with OPENAI_BASE_URL pointing at it)", *llm)
 	}
+	if *interactive && *llm == "off" {
+		return errors.New("-i is the interactive mode of the model planner; add --llm cloud")
+	}
 	if *pid != 0 {
 		rest = append([]string{"-p", strconv.FormatUint(uint64(*pid), 10)}, rest...)
 	}
@@ -186,6 +190,9 @@ func runPlan(args []string) error {
 		r := p.Chosen.Recipe
 		cmd := append([]string{"--recipe", r.Name}, rest...)
 		fmt.Fprintf(os.Stderr, "Plan: %s — %s  [matched: %s]\n", r.Name, r.Summary, strings.Join(p.Chosen.Matched, ", "))
+		if *interactive {
+			fmt.Fprintln(os.Stderr, "  (a recipe matched, so the model is not used and -i does not apply; adjust it with --set, or describe the problem differently)")
+		}
 		if len(r.Params) > 0 {
 			fmt.Fprintf(os.Stderr, "  params: %s (ufg recipes show %s)\n", strings.Join(r.ParamNames(), ", "), r.Name)
 		}
@@ -207,10 +214,13 @@ func runPlan(args []string) error {
 		}
 		return errors.New("ambiguous description")
 	}
-	return planWithLLM(text, rest, uint32(*pid), *model, *out, *showPrompt, *run, *yes)
+	return planWithLLM(text, rest, uint32(*pid), *model, *out, *showPrompt, *run, *yes, *interactive)
 }
 
-func planWithLLM(text string, rest []string, pid uint32, model, out string, showPrompt, run, yes bool) error {
+func planWithLLM(text string, rest []string, pid uint32, model, out string, showPrompt, run, yes, interactive bool) error {
+	if interactive && !isTerminal(os.Stdin) {
+		return errors.New("-i needs a terminal on stdin")
+	}
 	client, err := planner.NewClientFromEnv(context.Background(), model)
 	if err != nil {
 		return err
@@ -226,8 +236,17 @@ func planWithLLM(text string, rest []string, pid uint32, model, out string, show
 		}
 	}
 	fmt.Fprintf(os.Stderr, "No recipe fits; planning with %s (%s)...\n", client.Model, client.Server())
-	plan, err := pl.Plan(context.Background(), planner.NewRequest(text, pid))
-	if err != nil {
+	var plan *planner.Plan
+	if interactive {
+		plan, err = planInteractive(pl, planner.NewRequest(text, pid), text, out)
+		if err != nil {
+			return err
+		}
+		if plan == nil {
+			return errors.New("plan discarded")
+		}
+		yes = true // 在交互中已经确认过
+	} else if plan, err = pl.Plan(context.Background(), planner.NewRequest(text, pid)); err != nil {
 		return err
 	}
 	now := time.Now()

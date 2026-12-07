@@ -755,6 +755,13 @@ type Plan struct {
 - 实际提供的工具：`search_recipes`、`get_recipe`、`list_kernel_functions`、`list_tracepoints`、`get_tracepoint_format`、`get_function_signature`（内核 BTF）、`list_binary_symbols`、`list_usdt_probes`、`list_process_libs`，以及提交方案的 `submit_plan`（spec 的 YAML + 理由）。列表工具默认返回 50 条、最多 200 条，并给出总数。模型调用最多 25 次，提交未通过校验最多 3 次；模型直接回答而不提交时提醒一次。
 - 发送给模型的内容（描述、符号名、进程名、内核版本）先经过脱敏：主机名换成 `<host>`，`/home/<用户>/`、`/Users/<用户>/` 换成 `$USER`，模型提交的 spec 再换回真实值；进程的命令行参数从不发送（`list_process_libs` 只发可执行映射的文件路径）。`--show-prompt` 打印实际发送的每条消息。
 
+**交互式规划**（`ufg plan --llm cloud -i`）：规划循环是一个可以继续的会话（`planner.Session`）：`Next` 让对话继续到模型交出一份通过校验的方案；`Revise` 把用户的修改意见作为新的 user 消息接在同一段对话后面；`Check` 在本地校验用户手工编辑的 YAML（不调用模型），`Edited` 记下编辑结果，在下一次 `Revise` 时一并告诉模型。一次性的 `Plan()` 就是 `Start().Next()`，不带 `-i` 时行为不变。
+
+- 提问：交互模式下多提供一个 `ask_user` 工具（问题 + 可选的选项），系统提示词补充「描述有歧义且影响探针选择时才问，第一版方案前最多问两个，能用工具查到的不问；方案被采纳后用户可能要求修改，届时提交完整的新 spec」。模型直接用文字提问（不调用工具）时，也把文字交给用户回答，而不是像非交互模式那样提醒它提交。问题和选项里的占位符换回真实值再显示，用户的回答脱敏后再发送。
+- 会话要继续，所以一轮回复中的**每个**工具调用都必须有对应的 tool 消息（否则下一次请求会被 API 拒绝）。原来的循环在 `submit_plan` 通过时立即返回，现在先处理完这一轮的全部调用：通过的提交回复 accepted，同一轮里多余的提交回复 ignored。
+- 终端（`cmd/ufg/plan_interactive.go`）：方案列成表（每个探针的名字、类型、入口、出口、配对键，下面是取值、单位、栈、过滤条件），附理由、警告和累计 token；`y` 采用（`--run` 时不再二次确认）、`e` 用 `$VISUAL`/`$EDITOR` 编辑、`q` 放弃、其他输入作为修改意见。修改失败（网络、校验多次不过）时保留上一份方案，可以重试。Ctrl-C 保存最后一份通过校验的方案后退出（退出码 130），信号处理在进入采集前撤销，不影响 `record` 自己的 Ctrl-C。标准输入不是终端时拒绝 `-i`。
+- 测试：用假的 OpenAI 服务覆盖「工具提问 → 文字提问 → 提交 → 修改意见 → 再提交」（核对修改请求中每个工具调用都有回复、用户消息已脱敏）、手工编辑（本地校验不调用模型，之后的修改意见带上编辑后的 spec）、非交互模式不提供 `ask_user`。实测（gpt-5，arm64 VM，用 Python pty 驱动终端）：「打开文件很慢……」得到 raw_syscalls 的延迟方案（4 次调用），提出修改意见后在同一对话中重新提交（第 5 次调用），`y` 后保存，共约 15k token。这次的修改意见（改为按耗时）与原方案相同，模型保留方案并说明。补测：同一描述，第一版仍是 raw_syscalls（统计所有系统调用，3 次调用），审阅时输入「只看 openat，不要所有系统调用」，模型在同一对话中改为 `syscalls:sys_enter_openat` / `sys_exit_openat` 的延迟（第 5 次调用），名字、标题、理由随之更新，共约 16.8k token；保存的方案用 `record -f` 实际采集（6.8 内核）：一个持续 9 秒的 cat 循环期间 4 秒采到 49,778 个事件，cat 的 openat 都在（短命进程的栈无法符号化，见路线图的退出前快照）。
+
 **可复现**：每次规划都把 Plan 保存成 `plan-<时间>.yaml`。之后用 `ufg record -f` 直接复用，不再经过模型。
 
 **解读火焰图**：`ufg explain [--type T] [--freq HZ] [-q 问题] [--lang L] [--dry-run] FILE.folded|FILE.svg`（`internal/explain`）。比生成探针风险更低：模型只输出文字，不挂任何东西。

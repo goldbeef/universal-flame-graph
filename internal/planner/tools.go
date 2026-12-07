@@ -25,6 +25,7 @@ const (
 	defaultLimit = 50
 	maxLimit     = 200
 	submitTool   = "submit_plan"
+	askUserTool  = "ask_user"
 )
 
 // Tools 执行查询工具。
@@ -49,6 +50,16 @@ var (
 	limitParam   = map[string]any{"type": "integer", "description": fmt.Sprintf("Max results (default %d, at most %d).", defaultLimit, maxLimit)}
 	targetParam  = str("Executable or library: an absolute path, a library name such as 'libc' (resolved in the target process when --pid is given), or 'pid:N' (that process's main binary).")
 )
+
+// askUserDef 只在交互模式下提供。
+var askUserDef = ToolDef{Type: "function", Function: FunctionDef{
+	Name:        askUserTool,
+	Description: "Ask the user one short clarifying question when the description is ambiguous in a way that changes the plan. Give 2-4 options when the likely answers are known; the user may also answer freely.",
+	Parameters: object(map[string]any{
+		"question": str("The question, in the user's language."),
+		"options":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Suggested answers (optional)."},
+	}, "question"),
+}}
 
 // Defs 返回提供给模型的函数定义（含提交方案的 submit_plan）。
 func (t *Tools) Defs() []ToolDef {

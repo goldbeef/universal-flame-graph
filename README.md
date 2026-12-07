@@ -217,6 +217,30 @@ sudo -E ufg plan --llm cloud --pid 1234 --run "进程频繁打开文件，是哪
 - **plan 自己的参数写在描述前面**，描述之后的参数（`-d`、`-o`、`-F` 等）原样交给 `record`。描述之后出现 plan 的参数会报错。
 - 用 `sudo -E` 保留环境变量，否则 root 下看不到 `OPENAI_API_KEY`、`UFG_LLM_MODEL` 等。
 
+### 交互式规划（`-i`）
+
+想先确认探针的类型和名字、再决定要不要用时，加 `-i`：
+
+```bash
+ufg plan --llm cloud -i --pid 1234 "打开文件很慢，想知道是哪段代码在打开、慢在哪"
+```
+
+- 描述有歧义时（哪个进程、哪种操作、哪种延迟），模型会先问你，并给出选项；输入序号或直接回答。最多问两个问题，能用工具查到的不会问。
+- 交出的方案列成表，每个探针一行：名字、类型（kprobe / tracepoint / uprobe……）、入口、出口、配对键，下面是取值方式和过滤条件，以及模型的理由：
+
+  ```
+    #  NAME     TYPE        ENTRY                              EXIT                              MATCH
+    1  syscall  tracepoint  tracepoint:raw_syscalls:sys_enter  tracepoint:raw_syscalls:sys_exit  -
+    value: latency, unit ns, stack user+kernel
+  [y] 采用  [e] 编辑 YAML  [q] 放弃  或直接输入修改意见
+  ```
+
+- 直接输入修改意见，例如「只看 openat，不要所有系统调用」「第 2 个探针换成 uprobe libc:fsync」「只看大于 10ms 的」：意见接在同一段对话后面发给模型，它改好后重新提交、重新校验，再回到这个表。
+- `e` 用 `$VISUAL` / `$EDITOR`（默认 vi）打开 YAML，保存后在本地校验，不调用模型；不合格时保留原方案并显示错误。之后再提修改意见，模型会在你改过的版本上改。
+- `y` 采用并保存成 `plan-<时间>.yaml`；带 `--run` 时直接开始采集（不再问 `[y/N]`）。`q` 放弃。中途按 Ctrl-C 会保存最后一份通过校验的方案。
+- 每轮修改都把整段对话重新发给模型，token 随轮数增加；表头显示累计的调用次数和 token。
+- `-i` 需要在终端里运行（标准输入是终端），只在模型规划时生效：描述命中配方时直接用配方，不调用模型。
+
 ### 复用方案
 
 方案文件开头的注释记下了描述、来源模型和理由，正文就是 ProbeSpec。之后直接用 `record` 运行，不再调用模型；也可以修改后提交到仓库：
@@ -234,6 +258,7 @@ sudo ufg record -f plan-20261207-150405.yaml -p 1234 -d 30s -o out.svg
 | `--pid N` | 问题所在的进程 |
 | `--run` | 规划后直接采集 |
 | `--yes` | 与 `--run` 一起用，不询问直接挂载 |
+| `-i` | 交互式：模型可以先提问；方案列成表供确认，可以提修改意见或手工编辑，`y` 采用 |
 | `--show-prompt` | 打印发给模型的每条消息（脱敏后），便于审查 |
 | `-o FILE`（写在描述前） | 方案文件的保存位置，默认 `plan-<时间>.yaml` |
 

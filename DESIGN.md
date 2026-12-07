@@ -221,10 +221,11 @@ offwake 采用 Brendan Gregg offwaketime 的经典布局：唤醒者的栈倒着
 | 问题 | 我关心的线程是被谁、从哪条代码路径唤醒的 |
 | 挂载点 | `tp_btf/sched_switch`（记录 wakee 开始阻塞的时刻）+ `tp_btf/sched_waking`（在唤醒者上下文中抓栈） |
 | 为何用 sched_waking | 它在 `try_to_wake_up` 入口、唤醒者上下文中触发。`sched_wakeup` 在远程唤醒（ttwu_queue）时可能运行在目标 CPU 上，此时 current 不再是真正的唤醒者 |
-| key / value | `{waker stack_key, target_comm}` → wakee 的阻塞纳秒 |
+| key / value | `{waker stack_key, target_comm, target_pcomm}` → wakee 的阻塞纳秒 |
 | 过滤语义 | `-p/-t/--state` 作用于 **wakee**；唤醒者不过滤，它可能是中断上下文里被打断的任意任务 |
-| 帧序列 | 被唤醒者的进程/线程帧 → 唤醒者的进程/线程帧 → 唤醒者栈 |
+| 帧序列 | 被唤醒者的进程/线程帧 → 唤醒者的进程/线程帧 → 唤醒者栈（根 → 叶，`try_to_wake_up` 在顶端） |
 | 配色 | `wakeup`：青色系 |
+| 方向 | 与其他图一致：底部是入口，顶部是叶子。唤醒者栈从入口开始合并，回答「唤醒者的哪段代码在唤醒我」，这也是排查时最终要改的地方。不把唤醒者栈改为叶子在前：那样会先按唤醒机制（`futex_wake`、`pipe_write`、时钟中断……）合并，而这个视角 offwake 图已经提供（其唤醒侧正是叶子在前，且带着阻塞栈）。需要上下翻转的 icicle 视图时用 `--inverted` |
 
 ### 4.4 Off-Wake
 
@@ -733,7 +734,7 @@ universal-flame-graph/
 
 ## 12. 开放问题
 
-1. **wakeup 图的方向**：目前是 `target → waker 栈（根 → 叶）`。是否改成像 Brendan 原版那样倒置（icicle）显示？
+1. ~~**wakeup 图的方向**~~：已定（2026-12-07）。保持「被唤醒者 → 唤醒者 → 唤醒者栈（根 → 叶）」，不改数据顺序；上下翻转的 icicle 视图用已有的 `--inverted`；想按唤醒机制看用 offwake。理由见 §4.3。
 2. ~~**oncpu 的值是否换算成时间**~~：已定（2026-12-07）。数据仍存样本数，显示时附带估算的 CPU 时间，见 §5.4。（原先认为「时间在不同 freq 之间不能比较」是反的：不能直接比较的是样本数。）
 3. ~~**线程名还是进程名**~~：已定（2026-12-07）。默认「进程名 → 线程名」两层，相同时省略线程层；`--comm process|thread|both`，见 §3.3。
 4. **offwake 在无唤醒者时**：是否保留 `--` 分隔帧，让被抢占的那部分在图中可见？当前设计是保留。

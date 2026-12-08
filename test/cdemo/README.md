@@ -99,7 +99,55 @@ Two things in these graphs look odd but are correct:
   they get towers of their own with an hrtimer path on the waker side. That is also why the total is
   more than 5 seconds: about threads × recording time.
 - **A waker named `swapper/N`.** A wakeup from an interrupt on an idle CPU runs in that CPU's idle
-  task, which the kernel names `swapper/N`.
+  task, which the kernel names `swapper/N`. See the `mutex-offwake.svg` walkthrough below.
+
+#### Walkthrough: `mutex-offwake.svg`
+
+The graph has two kinds of towers, and only one of them is about the lock.
+
+| Thread | Blocked in | Woken by | Time |
+|---|---|---|---|
+| `mx-waiter` | `pthread_mutex_lock` (waiting for the lock) | `mx-holder`, in `holder_unlock_a/b → pthread_mutex_unlock → futex_wake` | 4.69s (47.5%) |
+| `mx-holder` | the sleep inside `hold_a` / `hold_b` | the timer interrupt, on `swapper/0` and `swapper/1` | 4.71s (47.8%) |
+| `mx-holder` | the 2ms sleep between holds in `holder_loop` | the timer interrupt | 0.23s |
+| `mx-waiter` | a short sleep in `waiter_loop` | the timer interrupt | 0.25s |
+
+**The waiter's tower answers "who made me wait for the lock".** The blocked side ends in
+`pthread_mutex_lock → __lll_lock_wait → futex_wait → schedule`. Above `--` is the holder's
+`pthread_mutex_unlock` call, under `holder_unlock_a` (twice as wide) and `holder_unlock_b`. These
+are the places that released the lock. `holder_unlock_a` is twice as wide because `hold_a` keeps the
+lock twice as long.
+
+**The holder's towers answer "what was the holder doing while it held the lock".** The holder is
+blocked as well, but not on the lock:
+
+```c
+void hold_a(void) { pthread_mutex_lock(&mu); raw_sleep_ms(60); holder_unlock_a(); }
+```
+
+It holds the lock while sleeping 60ms (30ms in `hold_b`), standing in for work done under the lock.
+So its blocked side ends in `nanosleep → hrtimer_nanosleep → do_nanosleep → schedule`.
+
+The sleep is ended by the timer interrupt (`hrtimer_interrupt → hrtimer_wakeup → wake_up_process →
+try_to_wake_up`), not by another thread. An interrupt runs in whatever task the CPU was running at
+that moment. With the waiter waiting for the lock and the holder asleep, the CPU had nothing to do,
+so it was running its idle task: `do_idle → cpuidle_idle_call → default_idle_call`, which started
+from `start_kernel` (CPU 0) or `secondary_start_kernel` (the other CPUs). The kernel names that task
+`swapper/N`, after the CPU number. **"Woken by swapper/1" therefore means "the timer fired while
+CPU 1 was idle".** No thread called a wakeup function.
+
+The waiter cannot be the one that woke the holder. While the holder sleeps, the waiter is itself
+blocked in `pthread_mutex_lock`. Wakeups go one way: the holder wakes the waiter by unlocking, and a
+timer wakes the holder. In this run the holder never blocked waiting for the lock, so the graph has
+no "mx-holder woken by mx-waiter" tower.
+
+The total is 9.87s rather than 5s because `-p` records every thread of the process, and both threads
+were blocked for about 5 seconds.
+
+In a real program, the holder's blocked side is where to look next. It might be I/O, another lock,
+or a sleep, as here. If the holder computes while holding the lock instead, it never blocks, so it
+does not show up here; look at the on-CPU graph of the same process. To see only the waiting side,
+record the waiter's thread alone (`-t TID`), or click `mx-waiter` in the SVG to zoom in.
 
 ### Page faults: which code touches new memory
 

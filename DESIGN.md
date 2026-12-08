@@ -305,7 +305,7 @@ ufg render --type offwake -o wakepair-offwake.svg out/wakepair-offwake.folded
 open *.svg                                     # macOS: view in the browser
 ```
 
-`test/cdemo/README.md` describes every graph of the demos, with the numbers of a recorded run. The SVGs are interactive: click a box to zoom into it, click `all` to reset; `Ctrl-F` or the search at the top right highlights functions by name.
+`test/cdemo/README.md` describes every graph of the demos, with the numbers of a recorded run. The same five builtin graphs have Java demos in `test/javademo` (JIT frames through the perf map) and Go demos in `test/godemo` (`make godemo`; goroutine stacks, and why goroutines that block in the Go scheduler do not show in off-CPU graphs), each with its own README, checks and SVGs. The SVGs are interactive: click a box to zoom into it, click `all` to reset; `Ctrl-F` or the search at the top right highlights functions by name.
 
 **What each graph looks like**
 

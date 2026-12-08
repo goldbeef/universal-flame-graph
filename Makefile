@@ -2,7 +2,7 @@ GO      ?= go
 BIN     := bin/ufg
 BPFTOOL ?= bpftool
 
-.PHONY: all build build-linux test-linux-bin cdemo test vet fmt check demo generate vm-test vmlinux clean
+.PHONY: all build build-linux test-linux-bin cdemo godemo test vet fmt check demo generate vm-test vmlinux clean
 
 all: check build
 
@@ -98,6 +98,13 @@ cdemo: $(CDEMO_DEPS)
 		bin/cdemo/oncpu_demo bin/cdemo/oncpu_demo_stripped
 	install -m 755 test/cdemo/run.sh test/cdemo/verify.py bin/cdemo/
 	install -m 644 test/cdemo/probe_latency.yaml test/cdemo/usdt_latency.yaml bin/cdemo/
+
+# Go demos (test/godemo): one Linux binary, cross-compiled for GOARCH_LINUX, with its scripts, into bin/godemo
+godemo:
+	@rm -rf bin/godemo
+	@mkdir -p bin/godemo
+	GOOS=linux GOARCH=$(GOARCH_LINUX) CGO_ENABLED=0 $(GO) build -o bin/godemo/godemo ./test/godemo
+	install -m 755 test/godemo/run.sh test/godemo/verify.py test/godemo/render.sh bin/godemo/
 
 # the kernel type header for CO-RE; can only be generated on Linux with BTF
 # run the full tests on a Linux VM (connection details: scripts/vm/vm.sh; VM_SECONDS is the recording time per demo)

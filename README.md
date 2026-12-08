@@ -518,7 +518,7 @@ eBPF walks user stacks by frame pointer, so stack quality depends on the program
 | Situation | What to do |
 |---|---|
 | C / C++ / Rust stacks are shallow | add `--unwind dwarf` (below), or rebuild with `-fno-omit-frame-pointer` (the distribution default since Ubuntu 24.04 and Fedora 38). Go keeps frame pointers by default |
-| System libraries show as `[libc.so.6]` | install debug symbols, e.g. `apt install libc6-dbg`; ufg finds them by build-id / `.gnu_debuglink` |
+| Gray boxes such as `[libc.so.6]` or `[nginx]` | install the debug symbols of that file; ufg finds them by itself (see [Symbols and debug files](#symbols-and-debug-files)) |
 | Java | start with `-XX:+PreserveFramePointer`; on JDK 17+ `jcmd <pid> Compiler.perfmap` writes `/tmp/perf-<pid>.map`, from which ufg reads JIT method names |
 | Node.js | `--perf-basic-prof` |
 | `Lost events` reported | raise `--stack-storage` |
@@ -558,6 +558,49 @@ Known limits:
 - When a leaf function has no frame record, its caller is restored from the return address (the LR on arm64, the top of the stack on amd64, which must directly follow a call instruction); otherwise that frame is missing.
 - On newer kernels (seen on 7.0), BPF only sees a small part of syscall entry events with user buffers such as `syscalls:sys_enter_write`; ufg warns about this in its checks; use `sys_exit_*`, `raw_syscalls:sys_enter` or a kprobe instead.
 - `kprobe:` depends on internal kernel functions, which may not fire when inlined (on 7.0 fsync no longer passes the entry of `vfs_fsync_range`, for example); prefer tracepoints across kernel versions.
+
+### Symbols and debug files
+
+A gray box named after a file, such as `[nginx]` or `[libc.so.6]`, is a frame whose address ufg found
+in that file but could not name. `[unknown]` means the address was in no known mapping at all (for
+example, the process exited before ufg read its mappings; see the limits above). Unnamed frames are usually functions missing from a stripped
+binary: distribution packages keep only `.dynsym`, the functions exported for dynamic linking, and
+drop `.symtab`. Exported functions keep their names; `static` functions and internal ones lose them.
+In nginx from Ubuntu's package, for example, `ngx_process_events_and_timers` has a name but
+`ngx_worker_process_cycle` (static) shows as `[nginx]`.
+
+**What ufg looks up by itself.** When a file mapped by the process has no `.symtab`, ufg looks for
+its separate debug file, with the same rules as GDB, and merges the debug file's symbol table:
+
+1. By build-id: `/usr/lib/debug/.build-id/<first 2 hex digits>/<the rest>.debug`. The build-id inside
+   the debug file must match.
+2. By `.gnu_debuglink` (a file name and a CRC32 stored in the binary), in turn at `<binary
+   dir>/<name>`, `<binary dir>/.debug/<name>` and `/usr/lib/debug/<binary dir>/<name>`. The CRC32 must
+   match.
+
+Each path is tried inside the process's own filesystem first (`/proc/<pid>/root`, so a program in a
+container uses debug files installed in the container), then on the host. `--debug-dir a,b` replaces
+`/usr/lib/debug` with other roots. Nothing needs to be turned on: install the debug files and record
+again. A debug file from another build of the same package is rejected (wrong build-id or CRC), and
+the frames stay gray.
+
+**What it does not do.** ufg never downloads anything: it does not query debuginfod servers and does
+not install packages. The debug files must already be on the machine.
+
+**Installing debug files.**
+
+| Where the binary comes from | Install |
+|---|---|
+| Ubuntu | add the ddebs repository (`apt install ubuntu-dbgsym-keyring`, then `deb http://ddebs.ubuntu.com <codename> main universe` and `<codename>-updates` in `/etc/apt/sources.list.d/ddebs.list`), then `apt install <package>-dbgsym`, e.g. `nginx-core-dbgsym`, `wrk-dbgsym`. libc: `libc6-dbg` |
+| Ubuntu, a security update | ddebs has no `-security` pocket, so it may offer only an older version, whose build-id does not match. Compare `dpkg -l <package>` with `apt-cache policy <package>-dbgsym`. If they differ, download the exact version from Launchpad: `https://launchpad.net/ubuntu/+archive/primary/+files/<package>-dbgsym_<version>_<arch>.ddeb`, then `dpkg -i` it |
+| Debian | add `deb http://deb.debian.org/debian-debug <codename>-debug main`, then `apt install <package>-dbgsym` |
+| Fedora / RHEL | `dnf debuginfo-install <package>` |
+| Your own build | build with `-g` and don't strip; or keep the symbols in a separate file (`objcopy --only-keep-debug`, then `objcopy --add-gnu-debuglink`) next to the binary or under `/usr/lib/debug` |
+
+To check that a debug file will be used, compare the binary's build-id (`file /usr/sbin/nginx`
+prints `BuildID[sha1]=…`) with the files under `/usr/lib/debug/.build-id/`. On Debian and Ubuntu,
+`dpkg-deb -f <file>.ddeb Build-Ids` shows the build-ids a debug package covers before you install
+it.
 
 ## Development
 

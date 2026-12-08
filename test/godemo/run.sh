@@ -4,6 +4,8 @@
 # Usage (Linux, root): run.sh <ufg binary> [seconds per recording, default 5]
 # The godemo binary is expected next to this script (make godemo puts both in bin/godemo);
 # GODEMO overrides its path. UFG_FLAGS is appended to every ufg record.
+# STACK_STORAGE (default 65536) sizes ufg's stack maps, about 1KB of locked kernel memory per entry:
+# use 16384 on a machine with little memory.
 set -euo pipefail
 UFG=$(realpath "$1") # resolve before changing directory, so relative paths follow the caller's cwd
 GODEMO=$(realpath "${GODEMO:-$(dirname "$0")/godemo}")
@@ -20,7 +22,7 @@ record() {
 	shift 3
 	"$GODEMO" "$demo" & pid=$!
 	sleep 0.5
-	"$UFG" record "$type" -p "$pid" -d "${D}s" --stack-storage 65536 -o "$OUT/$name.folded" ${UFG_FLAGS:-} "$@" 2>>"$OUT/ufg.log"
+	"$UFG" record "$type" -p "$pid" -d "${D}s" --stack-storage "${STACK_STORAGE:-65536}" -o "$OUT/$name.folded" ${UFG_FLAGS:-} "$@" 2>>"$OUT/ufg.log"
 	kill "$pid" 2>/dev/null || true
 	wait "$pid" 2>/dev/null || true
 }

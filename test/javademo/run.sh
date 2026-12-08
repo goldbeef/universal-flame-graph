@@ -2,7 +2,8 @@
 # Runs the Java demos, records each kind of flame graph with ufg, and checks the stacks with verify.py.
 #
 # Usage (Linux, root, a JDK 17+ with javac and jcmd on PATH): run.sh <ufg binary> [seconds per recording, default 5]
-# UFG_FLAGS is appended to every ufg record.
+# UFG_FLAGS is appended to every ufg record. STACK_STORAGE (default 65536) sizes ufg's stack maps,
+# about 1KB of locked kernel memory per entry: use 16384 on a machine with little memory.
 #
 # Java needs two things for useful stacks, both set here:
 #   -XX:+PreserveFramePointer   JIT-compiled code keeps frame pointers, so the stack walk gets through it;
@@ -35,7 +36,7 @@ record() {
 	jcmd "$pid" Compiler.perfmap >/dev/null
 	# keep the map current while recording: code compiled later is found when ufg symbolizes at the end
 	(while sleep 1; do jcmd "$pid" Compiler.perfmap >/dev/null 2>&1 || exit 0; done) & refresher=$!
-	"$UFG" record "$type" -p "$pid" -d "${D}s" --stack-storage 65536 -o "$OUT/$name.folded" ${UFG_FLAGS:-} "$@" 2>>"$OUT/ufg.log"
+	"$UFG" record "$type" -p "$pid" -d "${D}s" --stack-storage "${STACK_STORAGE:-65536}" -o "$OUT/$name.folded" ${UFG_FLAGS:-} "$@" 2>>"$OUT/ufg.log"
 	kill "$refresher" 2>/dev/null || true
 	kill "$pid" 2>/dev/null || true
 	wait "$pid" 2>/dev/null || true

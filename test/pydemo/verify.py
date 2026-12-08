@@ -6,6 +6,8 @@ out in the expected 2:1 ratios.
 Python frames come from the perf map as py::<qualified name>:<file>; they are compared as py:<name>.
 GIL handoffs (a thread waiting in take_gil, or waking the next holder of the GIL) show up next to the
 demos' own waits and wakeups in the wakeup and off-wake graphs; they are reported, not checked.
+Besides the Python frames, only kernel frames are checked by name: a stock interpreter (Ubuntu's
+python3.12) has no names for its internal C functions without debug symbols.
 
 Usage: verify.py <folded dir> [seconds per recording]
 """
@@ -14,7 +16,13 @@ import re
 import sys
 
 failures = 0
-ROOT = "thread_start"  # glibc's thread entry on arm64 (clone3); start_thread follows
+# glibc's thread entry: thread_start on arm64, clone3 on x86_64. A libc without local symbols (Ubuntu
+# 24.04's on x86_64) leaves it unnamed, [libc.so.6]; the Python chain above it still proves the walk.
+ROOTS = {"thread_start", "clone3", "__clone3", "clone", "__clone"}
+
+
+def is_root(f):
+    return f.name in ROOTS or f.name.startswith("[libc")
 
 
 def check(ok, msg):
@@ -79,16 +87,26 @@ def woken(samples, blocked, waker):
     return [(fr[4:], v) for fr, v in samples if len(fr) > 4 and fr[1].name == blocked and fr[3].name == waker]
 
 
+GIL = {"take_gil", "drop_gil", "_PyThreadState_Detach", "_PyThreadState_Attach", "PyEval_SaveThread", "PyEval_RestoreThread"}
+
+
 def gil(frames):
     """The stack is a GIL handoff: a thread waiting for the GIL (take_gil), or waking the next one.
     Every thread switches the GIL around blocking calls, so these appear next to the demo's own
-    waits and wakeups; they are counted separately."""
-    return "take_gil" in names(frames) or "_PyThreadState_Detach" in names(frames)
+    waits and wakeups; they are counted separately. (take_gil and drop_gil are internal and unnamed
+    in a stripped interpreter; PyEval_SaveThread / PyEval_RestoreThread, which call them, are
+    exported.)"""
+    return any(f.name in GIL for f in frames)
+
+
+# The kernel frames through which a thread switched out by an interrupt while running (preempted,
+# not blocked) enters the scheduler: arm64, and x86_64.
+PREEMPT = {"do_notify_resume", "exit_to_user_mode_loop", "irqentry_exit", "irqentry_exit_to_user_mode"}
 
 
 def preempted(frames):
     """The thread was switched out by an interrupt while running (involuntarily), not blocked."""
-    return "do_notify_resume" in names(frames)
+    return any(f.name in PREEMPT for f in frames)
 
 
 def without_gil(samples, part=lambda fr: fr):
@@ -140,8 +158,8 @@ def rooted_check(label, samples):
     thread bootstrap: the walk got through every interpreter frame."""
     demo = [(fr, v) for fr, v in samples if any(f.name.startswith("py:") and not f.name.startswith("py:Thread.") for f in fr)]
     total = sum(v for _, v in demo)
-    good = sum(v for fr, v in demo if fr and fr[0].name == ROOT and "py:Thread._bootstrap" in names(fr))
-    check(total > 0 and good == total, "%s: every stack in demo code starts at %s and Thread._bootstrap (%d%%)" % (label, ROOT, 100 * good // max(total, 1)))
+    good = sum(v for fr, v in demo if fr and is_root(fr[0]) and "py:Thread._bootstrap" in names(fr))
+    check(total > 0 and good == total, "%s: every stack in demo code starts at the thread entry and Thread._bootstrap (%d%%)" % (label, 100 * good // max(total, 1)))
 
 
 def verify_oncpu(out, secs_):
@@ -158,7 +176,7 @@ def verify_offcpu(out, secs_):
     print("[offcpu] pydemo.py offcpu: sleep_a (60ms) vs sleep_b (30ms)")
     s = of_thread(load(os.path.join(out, "offcpu.folded")), "py-sleeper")
     rooted_check("py-sleeper", s)
-    tail = ("time_sleep", "clock_nanosleep")
+    tail = ("do_nanosleep",)
     a = py_chain_check("sleep_a", s, "py:sleep_a_inner", ["py:sleeper_loop", "py:sleep_a_outer", "py:sleep_a_inner"], tail, unit="ns")
     b = py_chain_check("sleep_b", s, "py:sleep_b_inner", ["py:sleeper_loop", "py:sleep_b_outer", "py:sleep_b_inner"], tail, unit="ns")
     ok, r = ratio_ok(a, b)
@@ -178,7 +196,7 @@ def verify_wake(out, secs_):
         print("        (GIL handoffs from %s to py-reader, not checked: %s)" % (waker, secs(g)))
         rooted_check("%s's stacks waking py-reader" % waker, mine)
         w[k] = py_chain_check("py-reader <- %s" % waker, mine, "py:waker_%s_notify" % k,
-                              ["py:waker_%s_loop" % k, "py:waker_%s_notify" % k], ("lock_PyThread_release_lock", "futex_wake"), unit="ns")
+                              ["py:waker_%s_loop" % k, "py:waker_%s_notify" % k], ("futex_wake",), unit="ns")
         total = sum(v for _, v in mine)
         check(total > 0 and w[k] == total, "%s: all %s of its wakeups of py-reader come from waker_%s_notify" % (waker, secs(total), k))
     ok, r = ratio_ok(w["a"], w["b"])
@@ -198,7 +216,7 @@ def verify_wake(out, secs_):
         check(t > 0 and g == t, "reader_%s_wait: %s/%s paired with waker_%s_notify" % (k, secs(g), secs(t), k))
         check(crossed == 0, "reader_%s_wait -- waker_%s_notify (crossed): %s (want 0)" % (k, other, secs(crossed)))
         py_chain_check("reader_%s_wait blocked side" % k, [(split(fr)[0], v) for fr, v in mine], "py:reader_%s_wait" % k,
-                       ["py:reader_loop", "py:reader_%s_wait" % k], ("lock_PyThread_acquire_lock",), unit="ns")
+                       ["py:reader_loop", "py:reader_%s_wait" % k], ("futex_wait",), unit="ns")
     ok, r = ratio_ok(pair["a"], pair["b"])
     check(ok, "reader_a_wait/reader_b_wait = %.2f (want about 2)" % r)
 
@@ -211,7 +229,7 @@ def verify_lock(out, secs_):
     u = {}
     for k in "ab":
         u[k] = py_chain_check("py-waiter <- py-holder via hold_%s" % k, s, "py:holder_unlock_%s" % k,
-                              ["py:holder_loop", "py:hold_%s" % k, "py:holder_unlock_%s" % k], ("lock_PyThread_release_lock", "futex_wake"), unit="ns")
+                              ["py:holder_loop", "py:hold_%s" % k, "py:holder_unlock_%s" % k], ("futex_wake",), unit="ns")
     total = sum(v for _, v in s)
     check(total > 0 and u["a"] + u["b"] == total, "all %s of the holder's wakeups of the waiter come from holder_unlock_a/b" % secs(total))
     ok, r = ratio_ok(u["a"], u["b"])
@@ -223,7 +241,7 @@ def verify_lock(out, secs_):
     blocked = [(split(fr)[0], v) for fr, v in s]
     rooted_check("py-waiter blocked side", blocked)
     py_chain_check("py-waiter blocked side", blocked, "py:waiter_lock",
-                   ["py:waiter_loop", "py:waiter_lock"], ("lock_PyThread_acquire_lock",), unit="ns")
+                   ["py:waiter_loop", "py:waiter_lock"], ("futex_wait",), unit="ns")
     u = {k: sum(v for fr, v in s if "py:holder_unlock_" + k in names(split(fr)[1])) for k in "ab"}
     ok, r = ratio_ok(u["a"], u["b"])
     check(ok, "paired with holder_unlock_a/holder_unlock_b = %.2f (want about 2)" % r)
@@ -237,8 +255,8 @@ def verify_pagefault(out, secs_):
     all_ = load(os.path.join(out, "pagefault.folded"))
     s = of_thread(all_, "py-toucher")
     rooted_check("py-toucher", s)
-    a = py_chain_check("minor_a", s, "py:minor_a_touch", ["py:toucher_loop", "py:minor_a_outer", "py:minor_a_touch", "py:touch"], ("mmap_ass_subscript",))
-    b = py_chain_check("minor_b", s, "py:minor_b_touch", ["py:toucher_loop", "py:minor_b_outer", "py:minor_b_touch", "py:touch"], ("mmap_ass_subscript",))
+    a = py_chain_check("minor_a", s, "py:minor_a_touch", ["py:toucher_loop", "py:minor_a_outer", "py:minor_a_touch", "py:touch"])
+    b = py_chain_check("minor_b", s, "py:minor_b_touch", ["py:toucher_loop", "py:minor_b_outer", "py:minor_b_touch", "py:touch"])
     total = sum(v for _, v in all_)
     check(total > 0 and (a + b) / total >= 0.9, "the touch paths hold %.1f%% of %d faults (want >= 90%%)" % (100 * (a + b) / max(total, 1), total))
     ok, r = ratio_ok(a, b, 1.9, 2.1)

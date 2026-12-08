@@ -4,6 +4,8 @@
 # Usage (Linux, root): run.sh <ufg binary> [seconds per recording, default 5]
 # NODE is the Node.js to run (23.6 or newer, which runs .ts files directly); by default node on PATH
 # if new enough, else one unpacked under ~/.local/node-*. UFG_FLAGS is appended to every ufg record.
+# STACK_STORAGE (default 65536) sizes ufg's stack maps, about 1KB of locked kernel memory per entry:
+# use 16384 on a machine with little memory.
 set -euo pipefail
 UFG=$(realpath "$1") # resolve before changing directory, so relative paths follow the caller's cwd
 cd "$(dirname "$0")"
@@ -34,7 +36,7 @@ record() {
 	shift 3
 	"$NODE" "${NODE_FLAGS[@]}" tsdemo.ts "$demo" & pid=$!
 	sleep "$WARM"
-	"$UFG" record "$type" -p "$pid" -d "${D}s" --stack-storage 65536 -o "$OUT/$name.folded" ${UFG_FLAGS:-} "$@" 2>>"$OUT/ufg.log"
+	"$UFG" record "$type" -p "$pid" -d "${D}s" --stack-storage "${STACK_STORAGE:-65536}" -o "$OUT/$name.folded" ${UFG_FLAGS:-} "$@" 2>>"$OUT/ufg.log"
 	kill "$pid" 2>/dev/null || true
 	wait "$pid" 2>/dev/null || true
 	rm -f "/tmp/perf-$pid.map"

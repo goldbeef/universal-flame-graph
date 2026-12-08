@@ -68,6 +68,22 @@ def woken(samples, blocked, waker):
             if len(fr) > 4 and [f.name for f in fr[:4]] == [PROC, blocked, PROC, waker]]
 
 
+# The kernel frames through which a thread switched out by an interrupt while running (preempted,
+# not blocked) enters the scheduler: arm64, and x86_64.
+PREEMPT = {"do_notify_resume", "exit_to_user_mode_loop", "irqentry_exit", "irqentry_exit_to_user_mode"}
+
+
+def preempted(frames):
+    """The thread was switched out by an interrupt while running (involuntarily), not blocked."""
+    return any(f.name in PREEMPT for f in frames)
+
+
+def blocked_waits(samples):
+    """Off-wake samples without preemptions (which have no waker); returns them and the weight dropped."""
+    kept = [(fr, v) for fr, v in samples if not preempted(split(fr)[0])]
+    return kept, sum(v for _, v in samples) - sum(v for _, v in kept)
+
+
 def ratio_ok(a, b, lo=1.6, hi=2.5):
     r = a / b if b else float("inf")
     return lo <= r <= hi, r
@@ -146,7 +162,8 @@ def verify_wake(out, secs_):
     check(ok, "wakerA/wakerB = %.2f (want about 2)" % r)
 
     print("[offwake] godemo wake: readerAWait must pair only with wakerANotify, readerBWait with wakerBNotify")
-    s = of_thread(load(os.path.join(out, "offwake.folded")), "gw-reader")
+    s, dropped = blocked_waits(of_thread(load(os.path.join(out, "offwake.folded")), "gw-reader"))
+    print("        (gw-reader preempted, not checked: %s)" % secs(dropped))
     rooted_check("gw-reader blocked side", [(split(fr)[0], v) for fr, v in s])
     pair = {}
     for k, other in (("A", "B"), ("B", "A")):
@@ -177,7 +194,8 @@ def verify_lock(out, secs_):
     check(ok, "holderUnlockA/holderUnlockB = %.2f (want about 2)" % r)
 
     print("[offwake] godemo lock: waiter blocked in flock(LOCK_EX) -- holder in flock(LOCK_UN)")
-    s = of_thread(load(os.path.join(out, "lock-offwake.folded")), "gl-waiter")
+    s, dropped = blocked_waits(of_thread(load(os.path.join(out, "lock-offwake.folded")), "gl-waiter"))
+    print("        (gl-waiter preempted, not checked: %s)" % secs(dropped))
     blocked = [(split(fr)[0], v) for fr, v in s]
     rooted_check("gl-waiter blocked side", blocked)
     chain_check("gl-waiter blocked side", blocked, "main.waiterLock",

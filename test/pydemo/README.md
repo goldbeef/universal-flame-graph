@@ -144,8 +144,14 @@ the C code behind the subscript assignment, under the Python line that did it.
 
 ## Notes
 
-- Only the arm64 VM has been tested. On x86_64 the kernel frames have x86 names
-  (`entry_SYSCALL_64`, `__x64_sys_clock_nanosleep`), and the rest should look the same.
+- Also run on x86_64 with Ubuntu 24.04's own `python3.12` (3.12.3, built with frame pointers): all
+  38 checks pass, with ratios between 1.95 and 2.11 (the widest is on-CPU, from about 500 samples). Ubuntu's interpreter and libc carry no names for
+  their internal C functions, so `time_sleep`, `lock_PyThread_acquire_lock`, `take_gil` and
+  `mmap_ass_subscript` show as `[python3.12]`, and glibc's thread entry as `[libc.so.6]`. The Python
+  frames and the kernel frames are named as usual, so the graphs still read well. Install the
+  debug symbols to name the rest: `libc6-dbg`, and `python3.12-dbgsym` from Ubuntu's ddebs
+  repository. ufg finds them in `/usr/lib/debug` by build-id. `verify.py` therefore checks only the
+  Python frames and the kernel frames by name.
 - `run.sh` deletes each demo's perf map when the demo stops.
 - `verify.py` reports GIL handoffs and preemptions (a thread switched out by an interrupt while
   running) separately, because they occur in any threaded Python program, and checks the demos'

@@ -80,9 +80,14 @@ def woken(samples, blocked, waker):
     return [(fr[4:], v) for fr, v in samples if len(fr) > 4 and fr[1].name == blocked and fr[3].name == waker]
 
 
+# The kernel frames through which a thread switched out by an interrupt while running (preempted,
+# not blocked) enters the scheduler: arm64, and x86_64.
+PREEMPT = {"do_notify_resume", "exit_to_user_mode_loop", "irqentry_exit", "irqentry_exit_to_user_mode"}
+
+
 def preempted(frames):
     """The thread was switched out by an interrupt while running (involuntarily), not blocked."""
-    return "do_notify_resume" in names(frames)
+    return any(f.name in PREEMPT for f in frames)
 
 
 def v8_lock(frames):

@@ -154,8 +154,14 @@ mostly in heap growth, GC, and direct or mapped buffers.
 
 ## Notes
 
-- Only the arm64 VM has been tested. On x86_64 the kernel frames have x86 names
-  (`entry_SYSCALL_64`, `__x64_sys_futex`), and the rest should look the same.
+- Also run on x86_64 (Ubuntu 24.04, kernel 7.0, 2 vCPUs and 412 MB of RAM, OpenJDK 21.0.13): all
+  32 checks pass, with the same chains. All ratios are between 1.96 and 2.02 except on-CPU, which
+  is 1.73: about 500 samples on a 2-vCPU machine vary more, as the C demos' on-CPU check did there. The kernel frames have x86
+  names (`entry_SYSCALL_64`, `__x64_sys_futex`). Ubuntu 24.04's x86 libc has no names for its
+  internal functions, so the thread entry shows as `[libc.so.6]`; install `libc6-dbg` to name it.
+  On a machine that small, run with `STACK_STORAGE=16384`. The default stack maps (65536 entries,
+  about 64 MB of locked kernel memory) pushed the JVM into swap, and recordings ran past their 5
+  seconds.
 - JIT code is not covered by `--unwind dwarf`: it has no `.eh_frame`, so its frames are walked by
   frame pointer either way. That is why `-XX:+PreserveFramePointer` is needed in any case.
 - `run.sh` deletes each demo's perf map when the demo stops. PageFaultDemo deletes its `/dev/shm`

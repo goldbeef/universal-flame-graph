@@ -1,0 +1,279 @@
+<?xml version="1.0" standalone="no"?>
+<svg version="1.1" xmlns="http://www.w3.org/2000/svg" width="1200" height="616" viewBox="0 0 1200 616" onload="init()">
+<defs><linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#eeeeee" offset="5%"/><stop stop-color="#eeeeb0" offset="95%"/></linearGradient></defs>
+<style type="text/css">
+text { font-family: Verdana, "PingFang SC", "Microsoft YaHei", sans-serif; font-size: 12px; fill: #000; }
+#title { text-anchor: middle; font-size: 17px; }
+#subtitle { text-anchor: middle; fill: #555; }
+#search, #matched { text-anchor: end; }
+#search, #unzoom { cursor: pointer; }
+.hide { display: none; }
+g.f:hover rect { stroke: #000; stroke-width: 0.5; cursor: pointer; }
+g.parent { opacity: 0.5; }
+</style>
+<script type="text/ecmascript"><![CDATA[
+var width = 1200, xpad = 10, fontSize = 12, minWidth = 0.1, total = 22017036469;
+"use strict";
+// Embedded in the SVG by svg.go. Variables injected from outside: width, xpad, fontSize, minWidth, total.
+// Each frame is <g class="f" data-n=name data-s=start offset data-v=value data-d=depth>.
+var frames, details, unzoomBtn, searchBtn, matchedTxt, curTerm = "";
+
+function init() {
+  frames = Array.prototype.slice.call(document.querySelectorAll("g.f"));
+  details = document.getElementById("details");
+  unzoomBtn = document.getElementById("unzoom");
+  searchBtn = document.getElementById("search");
+  matchedTxt = document.getElementById("matched");
+  frames.forEach(function (g) {
+    g.addEventListener("click", function () { zoom(g); });
+    g.addEventListener("mouseover", function () {
+      details.textContent = g.querySelector("title").textContent;
+    });
+    g.addEventListener("mouseout", function () { details.textContent = " "; });
+  });
+  unzoomBtn.addEventListener("click", unzoom);
+  searchBtn.addEventListener("click", function () {
+    if (curTerm) resetSearch(); else search();
+  });
+  window.addEventListener("keydown", function (e) {
+    if (e.key === "Escape") { unzoom(); resetSearch(); }
+    else if ((e.ctrlKey || e.metaKey) && e.key === "f") { e.preventDefault(); search(); }
+  });
+}
+
+function num(g, k) { return +g.getAttribute("data-" + k); }
+
+// The same truncation as fitText in svg.go.
+function fit(g) {
+  var r = g.querySelector("rect"), t = g.querySelector("text");
+  var w = +r.getAttribute("width"), name = g.getAttribute("data-n");
+  var m = Math.floor((w - 6) / (fontSize * 0.59));
+  t.setAttribute("x", (+r.getAttribute("x") + 3).toFixed(2));
+  t.textContent = m < 3 ? "" : (name.length <= m ? name : name.substring(0, m - 2) + "..");
+}
+
+// Lay out again with the value range [s0, s0+v0) as the view; frames shallower than d0 are ancestors
+// of the zoomed node and drawn translucent.
+function layout(s0, v0, d0) {
+  var scale = (width - 2 * xpad) / v0;
+  frames.forEach(function (g) {
+    var s = num(g, "s"), v = num(g, "v");
+    var a = Math.max(s, s0), b = Math.min(s + v, s0 + v0);
+    if (b <= a || (b - a) * scale < minWidth) { g.style.display = "none"; return; }
+    g.style.display = "";
+    var r = g.querySelector("rect");
+    r.setAttribute("x", (xpad + (a - s0) * scale).toFixed(2));
+    r.setAttribute("width", ((b - a) * scale).toFixed(2));
+    if (num(g, "d") < d0) g.classList.add("parent"); else g.classList.remove("parent");
+    fit(g);
+  });
+}
+
+function zoom(g) {
+  layout(num(g, "s"), num(g, "v"), num(g, "d"));
+  unzoomBtn.classList.remove("hide");
+}
+
+function unzoom() {
+  layout(0, total, 0);
+  unzoomBtn.classList.add("hide");
+}
+
+function resetSearch() {
+  frames.forEach(function (g) {
+    var r = g.querySelector("rect");
+    r.setAttribute("fill", r.getAttribute("data-c"));
+  });
+  curTerm = "";
+  searchBtn.textContent = "Search";
+  matchedTxt.textContent = " ";
+}
+
+function search() {
+  var term = prompt("Search (regular expression):", curTerm);
+  if (term === null) return;
+  resetSearch();
+  if (!term) return;
+  var re;
+  try { re = new RegExp(term); } catch (e) { alert("Invalid regex: " + e.message); return; }
+  var iv = [];
+  frames.forEach(function (g) {
+    if (!re.test(g.getAttribute("data-n"))) return;
+    g.querySelector("rect").setAttribute("fill", "rgb(230,0,230)");
+    iv.push([num(g, "s"), num(g, "s") + num(g, "v")]);
+  });
+  // Merge overlapping ranges, so a match in both an ancestor and a descendant is not counted twice.
+  iv.sort(function (a, b) { return a[0] - b[0]; });
+  var sum = 0, end = -1;
+  iv.forEach(function (x) {
+    if (x[0] >= end) { sum += x[1] - x[0]; end = x[1]; }
+    else if (x[1] > end) { sum += x[1] - end; end = x[1]; }
+  });
+  curTerm = term;
+  searchBtn.textContent = "Reset Search";
+  matchedTxt.textContent = "Matched: " + (100 * sum / total).toFixed(2) + "%";
+}
+]]></script>
+<rect x="0" y="0" width="1200" height="616" fill="url(#bg)"/>
+<text id="title" x="600.0" y="24.0">Off-CPU: OffCpuDemo (Java)</text>
+<text id="subtitle" x="600.0" y="42.0">Total: 22.017s</text>
+<text id="unzoom" class="hide" x="10.0" y="24.0">Reset Zoom</text>
+<text id="search" x="1190.0" y="24.0">Search</text>
+<text id="details" x="10.0" y="604.0"> </text>
+<text id="matched" x="1190.0" y="604.0"> </text>
+<g id="frames" data-type="offcpu" data-unit="ns">
+<g class="f" data-n="all" data-s="0" data-v="22017036469" data-d="0" data-k="p"><title>all (22.017s, 100.00%)</title><rect x="10.00" y="566.0" width="1180.00" height="15.0" rx="2" fill="rgb(209,209,209)" data-c="rgb(209,209,209)"/><text x="13.00" y="577.5">all</text></g>
+<g class="f" data-n="java" data-s="0" data-v="22017036469" data-d="1"><title>java (22.017s, 100.00%)</title><rect x="10.00" y="550.0" width="1180.00" height="15.0" rx="2" fill="rgb(101,131,231)" data-c="rgb(101,131,231)"/><text x="13.00" y="561.5">java</text></g>
+<g class="f" data-n="Attach Listener" data-s="0" data-v="3350523679" data-d="2"><title>Attach Listener (3.351s, 15.22%)</title><rect x="10.00" y="534.0" width="179.57" height="15.0" rx="2" fill="rgb(134,164,242)" data-c="rgb(134,164,242)"/><text x="13.00" y="545.5">Attach Listener</text></g>
+<g class="f" data-n="thread_start" data-s="0" data-v="3350523679" data-d="3"><title>thread_start (3.351s, 15.22%)</title><rect x="10.00" y="518.0" width="179.57" height="15.0" rx="2" fill="rgb(108,138,234)" data-c="rgb(108,138,234)"/><text x="13.00" y="529.5">thread_start</text></g>
+<g class="f" data-n="start_thread" data-s="0" data-v="3350523679" data-d="4"><title>start_thread (3.351s, 15.22%)</title><rect x="10.00" y="502.0" width="179.57" height="15.0" rx="2" fill="rgb(106,136,230)" data-c="rgb(106,136,230)"/><text x="13.00" y="513.5">start_thread</text></g>
+<g class="f" data-n="thread_native_entry" data-s="0" data-v="3350523679" data-d="5"><title>thread_native_entry (3.351s, 15.22%)</title><rect x="10.00" y="486.0" width="179.57" height="15.0" rx="2" fill="rgb(103,133,211)" data-c="rgb(103,133,211)"/><text x="13.00" y="497.5">thread_native_entry</text></g>
+<g class="f" data-n="Thread::call_run" data-s="0" data-v="3350523679" data-d="6"><title>Thread::call_run (3.351s, 15.22%)</title><rect x="10.00" y="470.0" width="179.57" height="15.0" rx="2" fill="rgb(107,137,251)" data-c="rgb(107,137,251)"/><text x="13.00" y="481.5">Thread::call_run</text></g>
+<g class="f" data-n="JavaThread::thread_main_inner" data-s="0" data-v="3350523679" data-d="7"><title>JavaThread::thread_main_inner (3.351s, 15.22%)</title><rect x="10.00" y="454.0" width="179.57" height="15.0" rx="2" fill="rgb(109,139,213)" data-c="rgb(109,139,213)"/><text x="13.00" y="465.5">JavaThread::thread_mai..</text></g>
+<g class="f" data-n="attach_listener_thread_entry" data-s="0" data-v="3350523679" data-d="8"><title>attach_listener_thread_entry (3.351s, 15.22%)</title><rect x="10.00" y="438.0" width="179.57" height="15.0" rx="2" fill="rgb(147,177,217)" data-c="rgb(147,177,217)"/><text x="13.00" y="449.5">attach_listener_thread..</text></g>
+<g class="f" data-n="AttachListener::dequeue" data-s="0" data-v="3350523679" data-d="9"><title>AttachListener::dequeue (3.351s, 15.22%)</title><rect x="10.00" y="422.0" width="179.57" height="15.0" rx="2" fill="rgb(107,137,236)" data-c="rgb(107,137,236)"/><text x="13.00" y="433.5">AttachListener::dequeue</text></g>
+<g class="f" data-n="LinuxAttachListener::dequeue" data-s="0" data-v="3350523679" data-d="10"><title>LinuxAttachListener::dequeue (3.351s, 15.22%)</title><rect x="10.00" y="406.0" width="179.57" height="15.0" rx="2" fill="rgb(133,163,210)" data-c="rgb(133,163,210)"/><text x="13.00" y="417.5">LinuxAttachListener::d..</text></g>
+<g class="f" data-n="accept" data-s="0" data-v="3350523679" data-d="11"><title>accept (3.351s, 15.22%)</title><rect x="10.00" y="390.0" width="179.57" height="15.0" rx="2" fill="rgb(121,151,240)" data-c="rgb(121,151,240)"/><text x="13.00" y="401.5">accept</text></g>
+<g class="f" data-n="el0t_64_sync" data-s="0" data-v="3350523679" data-d="12" data-k="k"><title>el0t_64_sync (3.351s, 15.22%)</title><rect x="10.00" y="374.0" width="179.57" height="15.0" rx="2" fill="rgb(83,129,223)" data-c="rgb(83,129,223)"/><text x="13.00" y="385.5">el0t_64_sync</text></g>
+<g class="f" data-n="el0t_64_sync_handler" data-s="0" data-v="3350523679" data-d="13" data-k="k"><title>el0t_64_sync_handler (3.351s, 15.22%)</title><rect x="10.00" y="358.0" width="179.57" height="15.0" rx="2" fill="rgb(80,125,223)" data-c="rgb(80,125,223)"/><text x="13.00" y="369.5">el0t_64_sync_handler</text></g>
+<g class="f" data-n="el0_svc" data-s="0" data-v="3350523679" data-d="14" data-k="k"><title>el0_svc (3.351s, 15.22%)</title><rect x="10.00" y="342.0" width="179.57" height="15.0" rx="2" fill="rgb(93,141,212)" data-c="rgb(93,141,212)"/><text x="13.00" y="353.5">el0_svc</text></g>
+<g class="f" data-n="do_el0_svc" data-s="0" data-v="3350354559" data-d="15" data-k="k"><title>do_el0_svc (3.35s, 15.22%)</title><rect x="10.00" y="326.0" width="179.56" height="15.0" rx="2" fill="rgb(97,146,237)" data-c="rgb(97,146,237)"/><text x="13.00" y="337.5">do_el0_svc</text></g>
+<g class="f" data-n="el0_svc_common.constprop.0" data-s="0" data-v="3350354559" data-d="16" data-k="k"><title>el0_svc_common.constprop.0 (3.35s, 15.22%)</title><rect x="10.00" y="310.0" width="179.56" height="15.0" rx="2" fill="rgb(66,108,247)" data-c="rgb(66,108,247)"/><text x="13.00" y="321.5">el0_svc_common.constpr..</text></g>
+<g class="f" data-n="invoke_syscall" data-s="0" data-v="3350354559" data-d="17" data-k="k"><title>invoke_syscall (3.35s, 15.22%)</title><rect x="10.00" y="294.0" width="179.56" height="15.0" rx="2" fill="rgb(83,129,221)" data-c="rgb(83,129,221)"/><text x="13.00" y="305.5">invoke_syscall</text></g>
+<g class="f" data-n="__arm64_sys_accept" data-s="0" data-v="3350354559" data-d="18" data-k="k"><title>__arm64_sys_accept (3.35s, 15.22%)</title><rect x="10.00" y="278.0" width="179.56" height="15.0" rx="2" fill="rgb(79,124,223)" data-c="rgb(79,124,223)"/><text x="13.00" y="289.5">__arm64_sys_accept</text></g>
+<g class="f" data-n="__sys_accept4" data-s="0" data-v="3350354559" data-d="19" data-k="k"><title>__sys_accept4 (3.35s, 15.22%)</title><rect x="10.00" y="262.0" width="179.56" height="15.0" rx="2" fill="rgb(77,121,212)" data-c="rgb(77,121,212)"/><text x="13.00" y="273.5">__sys_accept4</text></g>
+<g class="f" data-n="do_accept" data-s="0" data-v="3350354559" data-d="20" data-k="k"><title>do_accept (3.35s, 15.22%)</title><rect x="10.00" y="246.0" width="179.56" height="15.0" rx="2" fill="rgb(93,141,210)" data-c="rgb(93,141,210)"/><text x="13.00" y="257.5">do_accept</text></g>
+<g class="f" data-n="unix_accept" data-s="0" data-v="3350354559" data-d="21" data-k="k"><title>unix_accept (3.35s, 15.22%)</title><rect x="10.00" y="230.0" width="179.56" height="15.0" rx="2" fill="rgb(87,133,246)" data-c="rgb(87,133,246)"/><text x="13.00" y="241.5">unix_accept</text></g>
+<g class="f" data-n="skb_recv_datagram" data-s="0" data-v="3350354559" data-d="22" data-k="k"><title>skb_recv_datagram (3.35s, 15.22%)</title><rect x="10.00" y="214.0" width="179.56" height="15.0" rx="2" fill="rgb(82,128,244)" data-c="rgb(82,128,244)"/><text x="13.00" y="225.5">skb_recv_datagram</text></g>
+<g class="f" data-n="__skb_recv_datagram" data-s="0" data-v="3350354559" data-d="23" data-k="k"><title>__skb_recv_datagram (3.35s, 15.22%)</title><rect x="10.00" y="198.0" width="179.56" height="15.0" rx="2" fill="rgb(61,102,249)" data-c="rgb(61,102,249)"/><text x="13.00" y="209.5">__skb_recv_datagram</text></g>
+<g class="f" data-n="__skb_wait_for_more_packets" data-s="0" data-v="3350354559" data-d="24" data-k="k"><title>__skb_wait_for_more_packets (3.35s, 15.22%)</title><rect x="10.00" y="182.0" width="179.56" height="15.0" rx="2" fill="rgb(60,100,253)" data-c="rgb(60,100,253)"/><text x="13.00" y="193.5">__skb_wait_for_more_pa..</text></g>
+<g class="f" data-n="schedule_timeout" data-s="0" data-v="3350354559" data-d="25" data-k="k"><title>schedule_timeout (3.35s, 15.22%)</title><rect x="10.00" y="166.0" width="179.56" height="15.0" rx="2" fill="rgb(75,119,224)" data-c="rgb(75,119,224)"/><text x="13.00" y="177.5">schedule_timeout</text></g>
+<g class="f" data-n="schedule" data-s="0" data-v="3350354559" data-d="26" data-k="k"><title>schedule (3.35s, 15.22%)</title><rect x="10.00" y="150.0" width="179.56" height="15.0" rx="2" fill="rgb(84,130,248)" data-c="rgb(84,130,248)"/><text x="13.00" y="161.5">schedule</text></g>
+<g class="f" data-n="__schedule" data-s="0" data-v="3350354559" data-d="27" data-k="k"><title>__schedule (3.35s, 15.22%)</title><rect x="10.00" y="134.0" width="179.56" height="15.0" rx="2" fill="rgb(73,116,219)" data-c="rgb(73,116,219)"/><text x="13.00" y="145.5">__schedule</text></g>
+<g class="f" data-n="Monitor Deflati" data-s="3350523679" data-v="4763378615" data-d="2"><title>Monitor Deflati (4.763s, 21.63%)</title><rect x="189.57" y="534.0" width="255.29" height="15.0" rx="2" fill="rgb(112,142,212)" data-c="rgb(112,142,212)"/><text x="192.57" y="545.5">Monitor Deflati</text></g>
+<g class="f" data-n="thread_start" data-s="3350523679" data-v="4763378615" data-d="3"><title>thread_start (4.763s, 21.63%)</title><rect x="189.57" y="518.0" width="255.29" height="15.0" rx="2" fill="rgb(108,138,234)" data-c="rgb(108,138,234)"/><text x="192.57" y="529.5">thread_start</text></g>
+<g class="f" data-n="start_thread" data-s="3350523679" data-v="4763378615" data-d="4"><title>start_thread (4.763s, 21.63%)</title><rect x="189.57" y="502.0" width="255.29" height="15.0" rx="2" fill="rgb(106,136,230)" data-c="rgb(106,136,230)"/><text x="192.57" y="513.5">start_thread</text></g>
+<g class="f" data-n="thread_native_entry" data-s="3350523679" data-v="4763378615" data-d="5"><title>thread_native_entry (4.763s, 21.63%)</title><rect x="189.57" y="486.0" width="255.29" height="15.0" rx="2" fill="rgb(103,133,211)" data-c="rgb(103,133,211)"/><text x="192.57" y="497.5">thread_native_entry</text></g>
+<g class="f" data-n="Thread::call_run" data-s="3350523679" data-v="4763378615" data-d="6"><title>Thread::call_run (4.763s, 21.63%)</title><rect x="189.57" y="470.0" width="255.29" height="15.0" rx="2" fill="rgb(107,137,251)" data-c="rgb(107,137,251)"/><text x="192.57" y="481.5">Thread::call_run</text></g>
+<g class="f" data-n="JavaThread::thread_main_inner" data-s="3350523679" data-v="4763378615" data-d="7"><title>JavaThread::thread_main_inner (4.763s, 21.63%)</title><rect x="189.57" y="454.0" width="255.29" height="15.0" rx="2" fill="rgb(109,139,213)" data-c="rgb(109,139,213)"/><text x="192.57" y="465.5">JavaThread::thread_main_inner</text></g>
+<g class="f" data-n="MonitorDeflationThread::monitor_deflation_thread_entry" data-s="3350523679" data-v="4763378615" data-d="8"><title>MonitorDeflationThread::monitor_deflation_thread_entry (4.763s, 21.63%)</title><rect x="189.57" y="438.0" width="255.29" height="15.0" rx="2" fill="rgb(112,142,219)" data-c="rgb(112,142,219)"/><text x="192.57" y="449.5">MonitorDeflationThread::monitor_d..</text></g>
+<g class="f" data-n="Monitor::wait_without_safepoint_check" data-s="3350523679" data-v="4763378615" data-d="9"><title>Monitor::wait_without_safepoint_check (4.763s, 21.63%)</title><rect x="189.57" y="422.0" width="255.29" height="15.0" rx="2" fill="rgb(92,122,223)" data-c="rgb(92,122,223)"/><text x="192.57" y="433.5">Monitor::wait_without_safepoint_c..</text></g>
+<g class="f" data-n="PlatformMonitor::wait" data-s="3350523679" data-v="4763378615" data-d="10"><title>PlatformMonitor::wait (4.763s, 21.63%)</title><rect x="189.57" y="406.0" width="255.29" height="15.0" rx="2" fill="rgb(142,172,232)" data-c="rgb(142,172,232)"/><text x="192.57" y="417.5">PlatformMonitor::wait</text></g>
+<g class="f" data-n="pthread_cond_timedwait" data-s="3350523679" data-v="4763378615" data-d="11"><title>pthread_cond_timedwait (4.763s, 21.63%)</title><rect x="189.57" y="390.0" width="255.29" height="15.0" rx="2" fill="rgb(102,132,211)" data-c="rgb(102,132,211)"/><text x="192.57" y="401.5">pthread_cond_timedwait</text></g>
+<g class="f" data-n="__futex_abstimed_wait_cancelable64" data-s="3350523679" data-v="4763378615" data-d="12"><title>__futex_abstimed_wait_cancelable64 (4.763s, 21.63%)</title><rect x="189.57" y="374.0" width="255.29" height="15.0" rx="2" fill="rgb(126,156,248)" data-c="rgb(126,156,248)"/><text x="192.57" y="385.5">__futex_abstimed_wait_cancelable64</text></g>
+<g class="f" data-n="el0t_64_sync" data-s="3350523679" data-v="4763378615" data-d="13" data-k="k"><title>el0t_64_sync (4.763s, 21.63%)</title><rect x="189.57" y="358.0" width="255.29" height="15.0" rx="2" fill="rgb(83,129,223)" data-c="rgb(83,129,223)"/><text x="192.57" y="369.5">el0t_64_sync</text></g>
+<g class="f" data-n="el0t_64_sync_handler" data-s="3350523679" data-v="4763378615" data-d="14" data-k="k"><title>el0t_64_sync_handler (4.763s, 21.63%)</title><rect x="189.57" y="342.0" width="255.29" height="15.0" rx="2" fill="rgb(80,125,223)" data-c="rgb(80,125,223)"/><text x="192.57" y="353.5">el0t_64_sync_handler</text></g>
+<g class="f" data-n="el0_svc" data-s="3350523679" data-v="4763378615" data-d="15" data-k="k"><title>el0_svc (4.763s, 21.63%)</title><rect x="189.57" y="326.0" width="255.29" height="15.0" rx="2" fill="rgb(93,141,212)" data-c="rgb(93,141,212)"/><text x="192.57" y="337.5">el0_svc</text></g>
+<g class="f" data-n="do_el0_svc" data-s="3350523679" data-v="4763378615" data-d="16" data-k="k"><title>do_el0_svc (4.763s, 21.63%)</title><rect x="189.57" y="310.0" width="255.29" height="15.0" rx="2" fill="rgb(97,146,237)" data-c="rgb(97,146,237)"/><text x="192.57" y="321.5">do_el0_svc</text></g>
+<g class="f" data-n="el0_svc_common.constprop.0" data-s="3350523679" data-v="4763378615" data-d="17" data-k="k"><title>el0_svc_common.constprop.0 (4.763s, 21.63%)</title><rect x="189.57" y="294.0" width="255.29" height="15.0" rx="2" fill="rgb(66,108,247)" data-c="rgb(66,108,247)"/><text x="192.57" y="305.5">el0_svc_common.constprop.0</text></g>
+<g class="f" data-n="invoke_syscall" data-s="3350523679" data-v="4763378615" data-d="18" data-k="k"><title>invoke_syscall (4.763s, 21.63%)</title><rect x="189.57" y="278.0" width="255.29" height="15.0" rx="2" fill="rgb(83,129,221)" data-c="rgb(83,129,221)"/><text x="192.57" y="289.5">invoke_syscall</text></g>
+<g class="f" data-n="__arm64_sys_futex" data-s="3350523679" data-v="4763378615" data-d="19" data-k="k"><title>__arm64_sys_futex (4.763s, 21.63%)</title><rect x="189.57" y="262.0" width="255.29" height="15.0" rx="2" fill="rgb(94,143,221)" data-c="rgb(94,143,221)"/><text x="192.57" y="273.5">__arm64_sys_futex</text></g>
+<g class="f" data-n="do_futex" data-s="3350523679" data-v="4763378615" data-d="20" data-k="k"><title>do_futex (4.763s, 21.63%)</title><rect x="189.57" y="246.0" width="255.29" height="15.0" rx="2" fill="rgb(62,102,249)" data-c="rgb(62,102,249)"/><text x="192.57" y="257.5">do_futex</text></g>
+<g class="f" data-n="futex_wait" data-s="3350523679" data-v="4763378615" data-d="21" data-k="k"><title>futex_wait (4.763s, 21.63%)</title><rect x="189.57" y="230.0" width="255.29" height="15.0" rx="2" fill="rgb(78,123,209)" data-c="rgb(78,123,209)"/><text x="192.57" y="241.5">futex_wait</text></g>
+<g class="f" data-n="__futex_wait" data-s="3350523679" data-v="4763378615" data-d="22" data-k="k"><title>__futex_wait (4.763s, 21.63%)</title><rect x="189.57" y="214.0" width="255.29" height="15.0" rx="2" fill="rgb(88,135,228)" data-c="rgb(88,135,228)"/><text x="192.57" y="225.5">__futex_wait</text></g>
+<g class="f" data-n="futex_wait_queue" data-s="3350523679" data-v="4763378615" data-d="23" data-k="k"><title>futex_wait_queue (4.763s, 21.63%)</title><rect x="189.57" y="198.0" width="255.29" height="15.0" rx="2" fill="rgb(73,116,208)" data-c="rgb(73,116,208)"/><text x="192.57" y="209.5">futex_wait_queue</text></g>
+<g class="f" data-n="schedule" data-s="3350523679" data-v="4763378615" data-d="24" data-k="k"><title>schedule (4.763s, 21.63%)</title><rect x="189.57" y="182.0" width="255.29" height="15.0" rx="2" fill="rgb(84,130,248)" data-c="rgb(84,130,248)"/><text x="192.57" y="193.5">schedule</text></g>
+<g class="f" data-n="__schedule" data-s="3350523679" data-v="4763378615" data-d="25" data-k="k"><title>__schedule (4.763s, 21.63%)</title><rect x="189.57" y="166.0" width="255.29" height="15.0" rx="2" fill="rgb(73,116,219)" data-c="rgb(73,116,219)"/><text x="192.57" y="177.5">__schedule</text></g>
+<g class="f" data-n="VM Periodic Tas" data-s="8113902294" data-v="4969120035" data-d="2"><title>VM Periodic Tas (4.969s, 22.57%)</title><rect x="444.86" y="534.0" width="266.32" height="15.0" rx="2" fill="rgb(128,158,234)" data-c="rgb(128,158,234)"/><text x="447.86" y="545.5">VM Periodic Tas</text></g>
+<g class="f" data-n="thread_start" data-s="8113902294" data-v="4969120035" data-d="3"><title>thread_start (4.969s, 22.57%)</title><rect x="444.86" y="518.0" width="266.32" height="15.0" rx="2" fill="rgb(108,138,234)" data-c="rgb(108,138,234)"/><text x="447.86" y="529.5">thread_start</text></g>
+<g class="f" data-n="start_thread" data-s="8113902294" data-v="4969120035" data-d="4"><title>start_thread (4.969s, 22.57%)</title><rect x="444.86" y="502.0" width="266.32" height="15.0" rx="2" fill="rgb(106,136,230)" data-c="rgb(106,136,230)"/><text x="447.86" y="513.5">start_thread</text></g>
+<g class="f" data-n="thread_native_entry" data-s="8113902294" data-v="4969120035" data-d="5"><title>thread_native_entry (4.969s, 22.57%)</title><rect x="444.86" y="486.0" width="266.32" height="15.0" rx="2" fill="rgb(103,133,211)" data-c="rgb(103,133,211)"/><text x="447.86" y="497.5">thread_native_entry</text></g>
+<g class="f" data-n="Thread::call_run" data-s="8113902294" data-v="4969120035" data-d="6"><title>Thread::call_run (4.969s, 22.57%)</title><rect x="444.86" y="470.0" width="266.32" height="15.0" rx="2" fill="rgb(107,137,251)" data-c="rgb(107,137,251)"/><text x="447.86" y="481.5">Thread::call_run</text></g>
+<g class="f" data-n="WatcherThread::run" data-s="8113902294" data-v="4969120035" data-d="7"><title>WatcherThread::run (4.969s, 22.57%)</title><rect x="444.86" y="454.0" width="266.32" height="15.0" rx="2" fill="rgb(133,163,228)" data-c="rgb(133,163,228)"/><text x="447.86" y="465.5">WatcherThread::run</text></g>
+<g class="f" data-n="WatcherThread::sleep" data-s="8113902294" data-v="4969120035" data-d="8"><title>WatcherThread::sleep (4.969s, 22.57%)</title><rect x="444.86" y="438.0" width="266.32" height="15.0" rx="2" fill="rgb(110,140,222)" data-c="rgb(110,140,222)"/><text x="447.86" y="449.5">WatcherThread::sleep</text></g>
+<g class="f" data-n="Monitor::wait_without_safepoint_check" data-s="8113902294" data-v="4969120035" data-d="9"><title>Monitor::wait_without_safepoint_check (4.969s, 22.57%)</title><rect x="444.86" y="422.0" width="266.32" height="15.0" rx="2" fill="rgb(92,122,223)" data-c="rgb(92,122,223)"/><text x="447.86" y="433.5">Monitor::wait_without_safepoint_ch..</text></g>
+<g class="f" data-n="PlatformMonitor::wait" data-s="8113902294" data-v="4969120035" data-d="10"><title>PlatformMonitor::wait (4.969s, 22.57%)</title><rect x="444.86" y="406.0" width="266.32" height="15.0" rx="2" fill="rgb(142,172,232)" data-c="rgb(142,172,232)"/><text x="447.86" y="417.5">PlatformMonitor::wait</text></g>
+<g class="f" data-n="pthread_cond_timedwait" data-s="8113902294" data-v="4969120035" data-d="11"><title>pthread_cond_timedwait (4.969s, 22.57%)</title><rect x="444.86" y="390.0" width="266.32" height="15.0" rx="2" fill="rgb(102,132,211)" data-c="rgb(102,132,211)"/><text x="447.86" y="401.5">pthread_cond_timedwait</text></g>
+<g class="f" data-n="__futex_abstimed_wait_cancelable64" data-s="8113902294" data-v="4969120035" data-d="12"><title>__futex_abstimed_wait_cancelable64 (4.969s, 22.57%)</title><rect x="444.86" y="374.0" width="266.32" height="15.0" rx="2" fill="rgb(126,156,248)" data-c="rgb(126,156,248)"/><text x="447.86" y="385.5">__futex_abstimed_wait_cancelable64</text></g>
+<g class="f" data-n="el0t_64_sync" data-s="8113902294" data-v="4969120035" data-d="13" data-k="k"><title>el0t_64_sync (4.969s, 22.57%)</title><rect x="444.86" y="358.0" width="266.32" height="15.0" rx="2" fill="rgb(83,129,223)" data-c="rgb(83,129,223)"/><text x="447.86" y="369.5">el0t_64_sync</text></g>
+<g class="f" data-n="el0t_64_sync_handler" data-s="8113902294" data-v="4969120035" data-d="14" data-k="k"><title>el0t_64_sync_handler (4.969s, 22.57%)</title><rect x="444.86" y="342.0" width="266.32" height="15.0" rx="2" fill="rgb(80,125,223)" data-c="rgb(80,125,223)"/><text x="447.86" y="353.5">el0t_64_sync_handler</text></g>
+<g class="f" data-n="el0_svc" data-s="8113902294" data-v="4969120035" data-d="15" data-k="k"><title>el0_svc (4.969s, 22.57%)</title><rect x="444.86" y="326.0" width="266.32" height="15.0" rx="2" fill="rgb(93,141,212)" data-c="rgb(93,141,212)"/><text x="447.86" y="337.5">el0_svc</text></g>
+<g class="f" data-n="do_el0_svc" data-s="8113902294" data-v="4969120035" data-d="16" data-k="k"><title>do_el0_svc (4.969s, 22.57%)</title><rect x="444.86" y="310.0" width="266.32" height="15.0" rx="2" fill="rgb(97,146,237)" data-c="rgb(97,146,237)"/><text x="447.86" y="321.5">do_el0_svc</text></g>
+<g class="f" data-n="el0_svc_common.constprop.0" data-s="8113902294" data-v="4969120035" data-d="17" data-k="k"><title>el0_svc_common.constprop.0 (4.969s, 22.57%)</title><rect x="444.86" y="294.0" width="266.32" height="15.0" rx="2" fill="rgb(66,108,247)" data-c="rgb(66,108,247)"/><text x="447.86" y="305.5">el0_svc_common.constprop.0</text></g>
+<g class="f" data-n="invoke_syscall" data-s="8113902294" data-v="4969120035" data-d="18" data-k="k"><title>invoke_syscall (4.969s, 22.57%)</title><rect x="444.86" y="278.0" width="266.32" height="15.0" rx="2" fill="rgb(83,129,221)" data-c="rgb(83,129,221)"/><text x="447.86" y="289.5">invoke_syscall</text></g>
+<g class="f" data-n="__arm64_sys_futex" data-s="8113902294" data-v="4969120035" data-d="19" data-k="k"><title>__arm64_sys_futex (4.969s, 22.57%)</title><rect x="444.86" y="262.0" width="266.32" height="15.0" rx="2" fill="rgb(94,143,221)" data-c="rgb(94,143,221)"/><text x="447.86" y="273.5">__arm64_sys_futex</text></g>
+<g class="f" data-n="do_futex" data-s="8113902294" data-v="4969120035" data-d="20" data-k="k"><title>do_futex (4.969s, 22.57%)</title><rect x="444.86" y="246.0" width="266.32" height="15.0" rx="2" fill="rgb(62,102,249)" data-c="rgb(62,102,249)"/><text x="447.86" y="257.5">do_futex</text></g>
+<g class="f" data-n="futex_wait" data-s="8113902294" data-v="4969120035" data-d="21" data-k="k"><title>futex_wait (4.969s, 22.57%)</title><rect x="444.86" y="230.0" width="266.32" height="15.0" rx="2" fill="rgb(78,123,209)" data-c="rgb(78,123,209)"/><text x="447.86" y="241.5">futex_wait</text></g>
+<g class="f" data-n="__futex_wait" data-s="8113902294" data-v="4969120035" data-d="22" data-k="k"><title>__futex_wait (4.969s, 22.57%)</title><rect x="444.86" y="214.0" width="266.32" height="15.0" rx="2" fill="rgb(88,135,228)" data-c="rgb(88,135,228)"/><text x="447.86" y="225.5">__futex_wait</text></g>
+<g class="f" data-n="futex_wait_queue" data-s="8113902294" data-v="4969120035" data-d="23" data-k="k"><title>futex_wait_queue (4.969s, 22.57%)</title><rect x="444.86" y="198.0" width="266.32" height="15.0" rx="2" fill="rgb(73,116,208)" data-c="rgb(73,116,208)"/><text x="447.86" y="209.5">futex_wait_queue</text></g>
+<g class="f" data-n="schedule" data-s="8113902294" data-v="4969120035" data-d="24" data-k="k"><title>schedule (4.969s, 22.57%)</title><rect x="444.86" y="182.0" width="266.32" height="15.0" rx="2" fill="rgb(84,130,248)" data-c="rgb(84,130,248)"/><text x="447.86" y="193.5">schedule</text></g>
+<g class="f" data-n="__schedule" data-s="8113902294" data-v="4969120035" data-d="25" data-k="k"><title>__schedule (4.969s, 22.57%)</title><rect x="444.86" y="166.0" width="266.32" height="15.0" rx="2" fill="rgb(73,116,219)" data-c="rgb(73,116,219)"/><text x="447.86" y="177.5">__schedule</text></g>
+<g class="f" data-n="VM Thread" data-s="13083022329" data-v="4002822425" data-d="2"><title>VM Thread (4.003s, 18.18%)</title><rect x="711.18" y="534.0" width="214.53" height="15.0" rx="2" fill="rgb(99,129,248)" data-c="rgb(99,129,248)"/><text x="714.18" y="545.5">VM Thread</text></g>
+<g class="f" data-n="thread_start" data-s="13083022329" data-v="4002822425" data-d="3"><title>thread_start (4.003s, 18.18%)</title><rect x="711.18" y="518.0" width="214.53" height="15.0" rx="2" fill="rgb(108,138,234)" data-c="rgb(108,138,234)"/><text x="714.18" y="529.5">thread_start</text></g>
+<g class="f" data-n="start_thread" data-s="13083022329" data-v="4002822425" data-d="4"><title>start_thread (4.003s, 18.18%)</title><rect x="711.18" y="502.0" width="214.53" height="15.0" rx="2" fill="rgb(106,136,230)" data-c="rgb(106,136,230)"/><text x="714.18" y="513.5">start_thread</text></g>
+<g class="f" data-n="thread_native_entry" data-s="13083022329" data-v="4002822425" data-d="5"><title>thread_native_entry (4.003s, 18.18%)</title><rect x="711.18" y="486.0" width="214.53" height="15.0" rx="2" fill="rgb(103,133,211)" data-c="rgb(103,133,211)"/><text x="714.18" y="497.5">thread_native_entry</text></g>
+<g class="f" data-n="Thread::call_run" data-s="13083022329" data-v="4002822425" data-d="6"><title>Thread::call_run (4.003s, 18.18%)</title><rect x="711.18" y="470.0" width="214.53" height="15.0" rx="2" fill="rgb(107,137,251)" data-c="rgb(107,137,251)"/><text x="714.18" y="481.5">Thread::call_run</text></g>
+<g class="f" data-n="VMThread::run" data-s="13083022329" data-v="4002822425" data-d="7"><title>VMThread::run (4.003s, 18.18%)</title><rect x="711.18" y="454.0" width="214.53" height="15.0" rx="2" fill="rgb(145,175,227)" data-c="rgb(145,175,227)"/><text x="714.18" y="465.5">VMThread::run</text></g>
+<g class="f" data-n="VMThread::wait_for_operation" data-s="13083022329" data-v="4002822425" data-d="8"><title>VMThread::wait_for_operation (4.003s, 18.18%)</title><rect x="711.18" y="438.0" width="214.53" height="15.0" rx="2" fill="rgb(96,126,223)" data-c="rgb(96,126,223)"/><text x="714.18" y="449.5">VMThread::wait_for_operation</text></g>
+<g class="f" data-n="Monitor::wait_without_safepoint_check" data-s="13083022329" data-v="4002822425" data-d="9"><title>Monitor::wait_without_safepoint_check (4.003s, 18.18%)</title><rect x="711.18" y="422.0" width="214.53" height="15.0" rx="2" fill="rgb(92,122,223)" data-c="rgb(92,122,223)"/><text x="714.18" y="433.5">Monitor::wait_without_safep..</text></g>
+<g class="f" data-n="PlatformMonitor::wait" data-s="13083022329" data-v="4002822425" data-d="10"><title>PlatformMonitor::wait (4.003s, 18.18%)</title><rect x="711.18" y="406.0" width="214.53" height="15.0" rx="2" fill="rgb(142,172,232)" data-c="rgb(142,172,232)"/><text x="714.18" y="417.5">PlatformMonitor::wait</text></g>
+<g class="f" data-n="pthread_cond_timedwait" data-s="13083022329" data-v="4002822425" data-d="11"><title>pthread_cond_timedwait (4.003s, 18.18%)</title><rect x="711.18" y="390.0" width="214.53" height="15.0" rx="2" fill="rgb(102,132,211)" data-c="rgb(102,132,211)"/><text x="714.18" y="401.5">pthread_cond_timedwait</text></g>
+<g class="f" data-n="__futex_abstimed_wait_cancelable64" data-s="13083022329" data-v="4002822425" data-d="12"><title>__futex_abstimed_wait_cancelable64 (4.003s, 18.18%)</title><rect x="711.18" y="374.0" width="214.53" height="15.0" rx="2" fill="rgb(126,156,248)" data-c="rgb(126,156,248)"/><text x="714.18" y="385.5">__futex_abstimed_wait_cance..</text></g>
+<g class="f" data-n="el0t_64_sync" data-s="13083022329" data-v="4002822425" data-d="13" data-k="k"><title>el0t_64_sync (4.003s, 18.18%)</title><rect x="711.18" y="358.0" width="214.53" height="15.0" rx="2" fill="rgb(83,129,223)" data-c="rgb(83,129,223)"/><text x="714.18" y="369.5">el0t_64_sync</text></g>
+<g class="f" data-n="el0t_64_sync_handler" data-s="13083022329" data-v="4002822425" data-d="14" data-k="k"><title>el0t_64_sync_handler (4.003s, 18.18%)</title><rect x="711.18" y="342.0" width="214.53" height="15.0" rx="2" fill="rgb(80,125,223)" data-c="rgb(80,125,223)"/><text x="714.18" y="353.5">el0t_64_sync_handler</text></g>
+<g class="f" data-n="el0_svc" data-s="13083022329" data-v="4002822425" data-d="15" data-k="k"><title>el0_svc (4.003s, 18.18%)</title><rect x="711.18" y="326.0" width="214.53" height="15.0" rx="2" fill="rgb(93,141,212)" data-c="rgb(93,141,212)"/><text x="714.18" y="337.5">el0_svc</text></g>
+<g class="f" data-n="do_el0_svc" data-s="13083022329" data-v="4002822425" data-d="16" data-k="k"><title>do_el0_svc (4.003s, 18.18%)</title><rect x="711.18" y="310.0" width="214.53" height="15.0" rx="2" fill="rgb(97,146,237)" data-c="rgb(97,146,237)"/><text x="714.18" y="321.5">do_el0_svc</text></g>
+<g class="f" data-n="el0_svc_common.constprop.0" data-s="13083022329" data-v="4002822425" data-d="17" data-k="k"><title>el0_svc_common.constprop.0 (4.003s, 18.18%)</title><rect x="711.18" y="294.0" width="214.53" height="15.0" rx="2" fill="rgb(66,108,247)" data-c="rgb(66,108,247)"/><text x="714.18" y="305.5">el0_svc_common.constprop.0</text></g>
+<g class="f" data-n="invoke_syscall" data-s="13083022329" data-v="4002822425" data-d="18" data-k="k"><title>invoke_syscall (4.003s, 18.18%)</title><rect x="711.18" y="278.0" width="214.53" height="15.0" rx="2" fill="rgb(83,129,221)" data-c="rgb(83,129,221)"/><text x="714.18" y="289.5">invoke_syscall</text></g>
+<g class="f" data-n="__arm64_sys_futex" data-s="13083022329" data-v="4002822425" data-d="19" data-k="k"><title>__arm64_sys_futex (4.003s, 18.18%)</title><rect x="711.18" y="262.0" width="214.53" height="15.0" rx="2" fill="rgb(94,143,221)" data-c="rgb(94,143,221)"/><text x="714.18" y="273.5">__arm64_sys_futex</text></g>
+<g class="f" data-n="do_futex" data-s="13083022329" data-v="4002822425" data-d="20" data-k="k"><title>do_futex (4.003s, 18.18%)</title><rect x="711.18" y="246.0" width="214.53" height="15.0" rx="2" fill="rgb(62,102,249)" data-c="rgb(62,102,249)"/><text x="714.18" y="257.5">do_futex</text></g>
+<g class="f" data-n="futex_wait" data-s="13083022329" data-v="4002822425" data-d="21" data-k="k"><title>futex_wait (4.003s, 18.18%)</title><rect x="711.18" y="230.0" width="214.53" height="15.0" rx="2" fill="rgb(78,123,209)" data-c="rgb(78,123,209)"/><text x="714.18" y="241.5">futex_wait</text></g>
+<g class="f" data-n="__futex_wait" data-s="13083022329" data-v="4002822425" data-d="22" data-k="k"><title>__futex_wait (4.003s, 18.18%)</title><rect x="711.18" y="214.0" width="214.53" height="15.0" rx="2" fill="rgb(88,135,228)" data-c="rgb(88,135,228)"/><text x="714.18" y="225.5">__futex_wait</text></g>
+<g class="f" data-n="futex_wait_queue" data-s="13083022329" data-v="4002822425" data-d="23" data-k="k"><title>futex_wait_queue (4.003s, 18.18%)</title><rect x="711.18" y="198.0" width="214.53" height="15.0" rx="2" fill="rgb(73,116,208)" data-c="rgb(73,116,208)"/><text x="714.18" y="209.5">futex_wait_queue</text></g>
+<g class="f" data-n="schedule" data-s="13083022329" data-v="4002822425" data-d="24" data-k="k"><title>schedule (4.003s, 18.18%)</title><rect x="711.18" y="182.0" width="214.53" height="15.0" rx="2" fill="rgb(84,130,248)" data-c="rgb(84,130,248)"/><text x="714.18" y="193.5">schedule</text></g>
+<g class="f" data-n="__schedule" data-s="13083022329" data-v="4002822425" data-d="25" data-k="k"><title>__schedule (4.003s, 18.18%)</title><rect x="711.18" y="166.0" width="214.53" height="15.0" rx="2" fill="rgb(73,116,219)" data-c="rgb(73,116,219)"/><text x="714.18" y="177.5">__schedule</text></g>
+<g class="f" data-n="thread_start" data-s="17085844754" data-v="4931191715" data-d="2"><title>thread_start (4.931s, 22.40%)</title><rect x="925.71" y="534.0" width="264.29" height="15.0" rx="2" fill="rgb(108,138,234)" data-c="rgb(108,138,234)"/><text x="928.71" y="545.5">thread_start</text></g>
+<g class="f" data-n="start_thread" data-s="17085844754" data-v="4931191715" data-d="3"><title>start_thread (4.931s, 22.40%)</title><rect x="925.71" y="518.0" width="264.29" height="15.0" rx="2" fill="rgb(106,136,230)" data-c="rgb(106,136,230)"/><text x="928.71" y="529.5">start_thread</text></g>
+<g class="f" data-n="ThreadJavaMain" data-s="17085844754" data-v="4931191715" data-d="4"><title>ThreadJavaMain (4.931s, 22.40%)</title><rect x="925.71" y="502.0" width="264.29" height="15.0" rx="2" fill="rgb(91,121,214)" data-c="rgb(91,121,214)"/><text x="928.71" y="513.5">ThreadJavaMain</text></g>
+<g class="f" data-n="JavaMain" data-s="17085844754" data-v="4931191715" data-d="5"><title>JavaMain (4.931s, 22.40%)</title><rect x="925.71" y="486.0" width="264.29" height="15.0" rx="2" fill="rgb(121,151,227)" data-c="rgb(121,151,227)"/><text x="928.71" y="497.5">JavaMain</text></g>
+<g class="f" data-n="jni_CallStaticVoidMethod" data-s="17085844754" data-v="4931191715" data-d="6"><title>jni_CallStaticVoidMethod (4.931s, 22.40%)</title><rect x="925.71" y="470.0" width="264.29" height="15.0" rx="2" fill="rgb(104,134,244)" data-c="rgb(104,134,244)"/><text x="928.71" y="481.5">jni_CallStaticVoidMethod</text></g>
+<g class="f" data-n="jni_invoke_static" data-s="17085844754" data-v="4931191715" data-d="7"><title>jni_invoke_static (4.931s, 22.40%)</title><rect x="925.71" y="454.0" width="264.29" height="15.0" rx="2" fill="rgb(145,175,254)" data-c="rgb(145,175,254)"/><text x="928.71" y="465.5">jni_invoke_static</text></g>
+<g class="f" data-n="JavaCalls::call_helper" data-s="17085844754" data-v="4931191715" data-d="8"><title>JavaCalls::call_helper (4.931s, 22.40%)</title><rect x="925.71" y="438.0" width="264.29" height="15.0" rx="2" fill="rgb(96,126,227)" data-c="rgb(96,126,227)"/><text x="928.71" y="449.5">JavaCalls::call_helper</text></g>
+<g class="f" data-n="StubRoutines (initial stubs)" data-s="17085844754" data-v="4931191715" data-d="9" data-k="j"><title>StubRoutines (initial stubs) (4.931s, 22.40%)</title><rect x="925.71" y="422.0" width="264.29" height="15.0" rx="2" fill="rgb(125,155,217)" data-c="rgb(125,155,217)"/><text x="928.71" y="433.5">StubRoutines (initial stubs)</text></g>
+<g class="f" data-n="void OffCpuDemo.main(java.lang.String[])" data-s="17085844754" data-v="4931191715" data-d="10" data-k="j"><title>void OffCpuDemo.main(java.lang.String[]) (4.931s, 22.40%)</title><rect x="925.71" y="406.0" width="264.29" height="15.0" rx="2" fill="rgb(138,168,244)" data-c="rgb(138,168,244)"/><text x="928.71" y="417.5">void OffCpuDemo.main(java.lang.Str..</text></g>
+<g class="f" data-n="void OffCpuDemo.sleepAOuter()" data-s="17085844754" data-v="3275667311" data-d="11" data-k="j"><title>void OffCpuDemo.sleepAOuter() (3.276s, 14.88%)</title><rect x="925.71" y="390.0" width="175.56" height="15.0" rx="2" fill="rgb(139,169,246)" data-c="rgb(139,169,246)"/><text x="928.71" y="401.5">void OffCpuDemo.sleep..</text></g>
+<g class="f" data-n="void OffCpuDemo.sleepAInner()" data-s="17085844754" data-v="3275667311" data-d="12" data-k="j"><title>void OffCpuDemo.sleepAInner() (3.276s, 14.88%)</title><rect x="925.71" y="374.0" width="175.56" height="15.0" rx="2" fill="rgb(119,149,233)" data-c="rgb(119,149,233)"/><text x="928.71" y="385.5">void OffCpuDemo.sleep..</text></g>
+<g class="f" data-n="void java.lang.Thread.sleep(long)" data-s="17085844754" data-v="3275667311" data-d="13" data-k="j"><title>void java.lang.Thread.sleep(long) (3.276s, 14.88%)</title><rect x="925.71" y="358.0" width="175.56" height="15.0" rx="2" fill="rgb(135,165,231)" data-c="rgb(135,165,231)"/><text x="928.71" y="369.5">void java.lang.Thread..</text></g>
+<g class="f" data-n="void java.lang.Thread.sleep0(long)" data-s="17085844754" data-v="3275667311" data-d="14" data-k="j"><title>void java.lang.Thread.sleep0(long) (3.276s, 14.88%)</title><rect x="925.71" y="342.0" width="175.56" height="15.0" rx="2" fill="rgb(111,141,237)" data-c="rgb(111,141,237)"/><text x="928.71" y="353.5">void java.lang.Thread..</text></g>
+<g class="f" data-n="JVM_Sleep" data-s="17085844754" data-v="3275667311" data-d="15"><title>JVM_Sleep (3.276s, 14.88%)</title><rect x="925.71" y="326.0" width="175.56" height="15.0" rx="2" fill="rgb(146,176,233)" data-c="rgb(146,176,233)"/><text x="928.71" y="337.5">JVM_Sleep</text></g>
+<g class="f" data-n="JavaThread::sleep_nanos" data-s="17085844754" data-v="3275667311" data-d="16"><title>JavaThread::sleep_nanos (3.276s, 14.88%)</title><rect x="925.71" y="310.0" width="175.56" height="15.0" rx="2" fill="rgb(133,163,230)" data-c="rgb(133,163,230)"/><text x="928.71" y="321.5">JavaThread::sleep_nanos</text></g>
+<g class="f" data-n="PlatformEvent::park_nanos" data-s="17085844754" data-v="3275667311" data-d="17"><title>PlatformEvent::park_nanos (3.276s, 14.88%)</title><rect x="925.71" y="294.0" width="175.56" height="15.0" rx="2" fill="rgb(98,128,226)" data-c="rgb(98,128,226)"/><text x="928.71" y="305.5">PlatformEvent::park_n..</text></g>
+<g class="f" data-n="pthread_cond_timedwait" data-s="17085844754" data-v="3275667311" data-d="18"><title>pthread_cond_timedwait (3.276s, 14.88%)</title><rect x="925.71" y="278.0" width="175.56" height="15.0" rx="2" fill="rgb(102,132,211)" data-c="rgb(102,132,211)"/><text x="928.71" y="289.5">pthread_cond_timedwait</text></g>
+<g class="f" data-n="__futex_abstimed_wait_cancelable64" data-s="17085844754" data-v="3275667311" data-d="19"><title>__futex_abstimed_wait_cancelable64 (3.276s, 14.88%)</title><rect x="925.71" y="262.0" width="175.56" height="15.0" rx="2" fill="rgb(126,156,248)" data-c="rgb(126,156,248)"/><text x="928.71" y="273.5">__futex_abstimed_wait..</text></g>
+<g class="f" data-n="el0t_64_sync" data-s="17085844754" data-v="3275667311" data-d="20" data-k="k"><title>el0t_64_sync (3.276s, 14.88%)</title><rect x="925.71" y="246.0" width="175.56" height="15.0" rx="2" fill="rgb(83,129,223)" data-c="rgb(83,129,223)"/><text x="928.71" y="257.5">el0t_64_sync</text></g>
+<g class="f" data-n="el0t_64_sync_handler" data-s="17085844754" data-v="3275667311" data-d="21" data-k="k"><title>el0t_64_sync_handler (3.276s, 14.88%)</title><rect x="925.71" y="230.0" width="175.56" height="15.0" rx="2" fill="rgb(80,125,223)" data-c="rgb(80,125,223)"/><text x="928.71" y="241.5">el0t_64_sync_handler</text></g>
+<g class="f" data-n="el0_svc" data-s="17085844754" data-v="3275667311" data-d="22" data-k="k"><title>el0_svc (3.276s, 14.88%)</title><rect x="925.71" y="214.0" width="175.56" height="15.0" rx="2" fill="rgb(93,141,212)" data-c="rgb(93,141,212)"/><text x="928.71" y="225.5">el0_svc</text></g>
+<g class="f" data-n="do_el0_svc" data-s="17085844754" data-v="3275667311" data-d="23" data-k="k"><title>do_el0_svc (3.276s, 14.88%)</title><rect x="925.71" y="198.0" width="175.56" height="15.0" rx="2" fill="rgb(97,146,237)" data-c="rgb(97,146,237)"/><text x="928.71" y="209.5">do_el0_svc</text></g>
+<g class="f" data-n="el0_svc_common.constprop.0" data-s="17085844754" data-v="3275667311" data-d="24" data-k="k"><title>el0_svc_common.constprop.0 (3.276s, 14.88%)</title><rect x="925.71" y="182.0" width="175.56" height="15.0" rx="2" fill="rgb(66,108,247)" data-c="rgb(66,108,247)"/><text x="928.71" y="193.5">el0_svc_common.constp..</text></g>
+<g class="f" data-n="invoke_syscall" data-s="17085844754" data-v="3275667311" data-d="25" data-k="k"><title>invoke_syscall (3.276s, 14.88%)</title><rect x="925.71" y="166.0" width="175.56" height="15.0" rx="2" fill="rgb(83,129,221)" data-c="rgb(83,129,221)"/><text x="928.71" y="177.5">invoke_syscall</text></g>
+<g class="f" data-n="__arm64_sys_futex" data-s="17085844754" data-v="3275667311" data-d="26" data-k="k"><title>__arm64_sys_futex (3.276s, 14.88%)</title><rect x="925.71" y="150.0" width="175.56" height="15.0" rx="2" fill="rgb(94,143,221)" data-c="rgb(94,143,221)"/><text x="928.71" y="161.5">__arm64_sys_futex</text></g>
+<g class="f" data-n="do_futex" data-s="17085844754" data-v="3275667311" data-d="27" data-k="k"><title>do_futex (3.276s, 14.88%)</title><rect x="925.71" y="134.0" width="175.56" height="15.0" rx="2" fill="rgb(62,102,249)" data-c="rgb(62,102,249)"/><text x="928.71" y="145.5">do_futex</text></g>
+<g class="f" data-n="futex_wait" data-s="17085844754" data-v="3275667311" data-d="28" data-k="k"><title>futex_wait (3.276s, 14.88%)</title><rect x="925.71" y="118.0" width="175.56" height="15.0" rx="2" fill="rgb(78,123,209)" data-c="rgb(78,123,209)"/><text x="928.71" y="129.5">futex_wait</text></g>
+<g class="f" data-n="__futex_wait" data-s="17085844754" data-v="3275667311" data-d="29" data-k="k"><title>__futex_wait (3.276s, 14.88%)</title><rect x="925.71" y="102.0" width="175.56" height="15.0" rx="2" fill="rgb(88,135,228)" data-c="rgb(88,135,228)"/><text x="928.71" y="113.5">__futex_wait</text></g>
+<g class="f" data-n="futex_wait_queue" data-s="17085844754" data-v="3275667311" data-d="30" data-k="k"><title>futex_wait_queue (3.276s, 14.88%)</title><rect x="925.71" y="86.0" width="175.56" height="15.0" rx="2" fill="rgb(73,116,208)" data-c="rgb(73,116,208)"/><text x="928.71" y="97.5">futex_wait_queue</text></g>
+<g class="f" data-n="schedule" data-s="17085844754" data-v="3275667311" data-d="31" data-k="k"><title>schedule (3.276s, 14.88%)</title><rect x="925.71" y="70.0" width="175.56" height="15.0" rx="2" fill="rgb(84,130,248)" data-c="rgb(84,130,248)"/><text x="928.71" y="81.5">schedule</text></g>
+<g class="f" data-n="__schedule" data-s="17085844754" data-v="3275667311" data-d="32" data-k="k"><title>__schedule (3.276s, 14.88%)</title><rect x="925.71" y="54.0" width="175.56" height="15.0" rx="2" fill="rgb(73,116,219)" data-c="rgb(73,116,219)"/><text x="928.71" y="65.5">__schedule</text></g>
+<g class="f" data-n="void OffCpuDemo.sleepBOuter()" data-s="20361512065" data-v="1655524404" data-d="11" data-k="j"><title>void OffCpuDemo.sleepBOuter() (1.656s, 7.52%)</title><rect x="1101.27" y="390.0" width="88.73" height="15.0" rx="2" fill="rgb(92,122,214)" data-c="rgb(92,122,214)"/><text x="1104.27" y="401.5">void OffC..</text></g>
+<g class="f" data-n="void OffCpuDemo.sleepBInner()" data-s="20361512065" data-v="1655524404" data-d="12" data-k="j"><title>void OffCpuDemo.sleepBInner() (1.656s, 7.52%)</title><rect x="1101.27" y="374.0" width="88.73" height="15.0" rx="2" fill="rgb(132,162,211)" data-c="rgb(132,162,211)"/><text x="1104.27" y="385.5">void OffC..</text></g>
+<g class="f" data-n="void java.lang.Thread.sleep(long)" data-s="20361512065" data-v="1655524404" data-d="13" data-k="j"><title>void java.lang.Thread.sleep(long) (1.656s, 7.52%)</title><rect x="1101.27" y="358.0" width="88.73" height="15.0" rx="2" fill="rgb(135,165,231)" data-c="rgb(135,165,231)"/><text x="1104.27" y="369.5">void java..</text></g>
+<g class="f" data-n="void java.lang.Thread.sleep0(long)" data-s="20361512065" data-v="1655524404" data-d="14" data-k="j"><title>void java.lang.Thread.sleep0(long) (1.656s, 7.52%)</title><rect x="1101.27" y="342.0" width="88.73" height="15.0" rx="2" fill="rgb(111,141,237)" data-c="rgb(111,141,237)"/><text x="1104.27" y="353.5">void java..</text></g>
+<g class="f" data-n="JVM_Sleep" data-s="20361512065" data-v="1655524404" data-d="15"><title>JVM_Sleep (1.656s, 7.52%)</title><rect x="1101.27" y="326.0" width="88.73" height="15.0" rx="2" fill="rgb(146,176,233)" data-c="rgb(146,176,233)"/><text x="1104.27" y="337.5">JVM_Sleep</text></g>
+<g class="f" data-n="JavaThread::sleep_nanos" data-s="20361512065" data-v="1655524404" data-d="16"><title>JavaThread::sleep_nanos (1.656s, 7.52%)</title><rect x="1101.27" y="310.0" width="88.73" height="15.0" rx="2" fill="rgb(133,163,230)" data-c="rgb(133,163,230)"/><text x="1104.27" y="321.5">JavaThrea..</text></g>
+<g class="f" data-n="PlatformEvent::park_nanos" data-s="20361512065" data-v="1655524404" data-d="17"><title>PlatformEvent::park_nanos (1.656s, 7.52%)</title><rect x="1101.27" y="294.0" width="88.73" height="15.0" rx="2" fill="rgb(98,128,226)" data-c="rgb(98,128,226)"/><text x="1104.27" y="305.5">PlatformE..</text></g>
+<g class="f" data-n="pthread_cond_timedwait" data-s="20361512065" data-v="1655524404" data-d="18"><title>pthread_cond_timedwait (1.656s, 7.52%)</title><rect x="1101.27" y="278.0" width="88.73" height="15.0" rx="2" fill="rgb(102,132,211)" data-c="rgb(102,132,211)"/><text x="1104.27" y="289.5">pthread_c..</text></g>
+<g class="f" data-n="__futex_abstimed_wait_cancelable64" data-s="20361512065" data-v="1655524404" data-d="19"><title>__futex_abstimed_wait_cancelable64 (1.656s, 7.52%)</title><rect x="1101.27" y="262.0" width="88.73" height="15.0" rx="2" fill="rgb(126,156,248)" data-c="rgb(126,156,248)"/><text x="1104.27" y="273.5">__futex_a..</text></g>
+<g class="f" data-n="el0t_64_sync" data-s="20361512065" data-v="1655524404" data-d="20" data-k="k"><title>el0t_64_sync (1.656s, 7.52%)</title><rect x="1101.27" y="246.0" width="88.73" height="15.0" rx="2" fill="rgb(83,129,223)" data-c="rgb(83,129,223)"/><text x="1104.27" y="257.5">el0t_64_s..</text></g>
+<g class="f" data-n="el0t_64_sync_handler" data-s="20361512065" data-v="1655524404" data-d="21" data-k="k"><title>el0t_64_sync_handler (1.656s, 7.52%)</title><rect x="1101.27" y="230.0" width="88.73" height="15.0" rx="2" fill="rgb(80,125,223)" data-c="rgb(80,125,223)"/><text x="1104.27" y="241.5">el0t_64_s..</text></g>
+<g class="f" data-n="el0_svc" data-s="20361512065" data-v="1655524404" data-d="22" data-k="k"><title>el0_svc (1.656s, 7.52%)</title><rect x="1101.27" y="214.0" width="88.73" height="15.0" rx="2" fill="rgb(93,141,212)" data-c="rgb(93,141,212)"/><text x="1104.27" y="225.5">el0_svc</text></g>
+<g class="f" data-n="do_el0_svc" data-s="20361512065" data-v="1655524404" data-d="23" data-k="k"><title>do_el0_svc (1.656s, 7.52%)</title><rect x="1101.27" y="198.0" width="88.73" height="15.0" rx="2" fill="rgb(97,146,237)" data-c="rgb(97,146,237)"/><text x="1104.27" y="209.5">do_el0_svc</text></g>
+<g class="f" data-n="el0_svc_common.constprop.0" data-s="20361512065" data-v="1655524404" data-d="24" data-k="k"><title>el0_svc_common.constprop.0 (1.656s, 7.52%)</title><rect x="1101.27" y="182.0" width="88.73" height="15.0" rx="2" fill="rgb(66,108,247)" data-c="rgb(66,108,247)"/><text x="1104.27" y="193.5">el0_svc_c..</text></g>
+<g class="f" data-n="invoke_syscall" data-s="20361512065" data-v="1655524404" data-d="25" data-k="k"><title>invoke_syscall (1.656s, 7.52%)</title><rect x="1101.27" y="166.0" width="88.73" height="15.0" rx="2" fill="rgb(83,129,221)" data-c="rgb(83,129,221)"/><text x="1104.27" y="177.5">invoke_sy..</text></g>
+<g class="f" data-n="__arm64_sys_futex" data-s="20361512065" data-v="1655524404" data-d="26" data-k="k"><title>__arm64_sys_futex (1.656s, 7.52%)</title><rect x="1101.27" y="150.0" width="88.73" height="15.0" rx="2" fill="rgb(94,143,221)" data-c="rgb(94,143,221)"/><text x="1104.27" y="161.5">__arm64_s..</text></g>
+<g class="f" data-n="do_futex" data-s="20361512065" data-v="1655524404" data-d="27" data-k="k"><title>do_futex (1.656s, 7.52%)</title><rect x="1101.27" y="134.0" width="88.73" height="15.0" rx="2" fill="rgb(62,102,249)" data-c="rgb(62,102,249)"/><text x="1104.27" y="145.5">do_futex</text></g>
+<g class="f" data-n="futex_wait" data-s="20361512065" data-v="1655524404" data-d="28" data-k="k"><title>futex_wait (1.656s, 7.52%)</title><rect x="1101.27" y="118.0" width="88.73" height="15.0" rx="2" fill="rgb(78,123,209)" data-c="rgb(78,123,209)"/><text x="1104.27" y="129.5">futex_wait</text></g>
+<g class="f" data-n="__futex_wait" data-s="20361512065" data-v="1655524404" data-d="29" data-k="k"><title>__futex_wait (1.656s, 7.52%)</title><rect x="1101.27" y="102.0" width="88.73" height="15.0" rx="2" fill="rgb(88,135,228)" data-c="rgb(88,135,228)"/><text x="1104.27" y="113.5">__futex_w..</text></g>
+<g class="f" data-n="futex_wait_queue" data-s="20361512065" data-v="1655524404" data-d="30" data-k="k"><title>futex_wait_queue (1.656s, 7.52%)</title><rect x="1101.27" y="86.0" width="88.73" height="15.0" rx="2" fill="rgb(73,116,208)" data-c="rgb(73,116,208)"/><text x="1104.27" y="97.5">futex_wai..</text></g>
+<g class="f" data-n="schedule" data-s="20361512065" data-v="1655524404" data-d="31" data-k="k"><title>schedule (1.656s, 7.52%)</title><rect x="1101.27" y="70.0" width="88.73" height="15.0" rx="2" fill="rgb(84,130,248)" data-c="rgb(84,130,248)"/><text x="1104.27" y="81.5">schedule</text></g>
+<g class="f" data-n="__schedule" data-s="20361512065" data-v="1655524404" data-d="32" data-k="k"><title>__schedule (1.656s, 7.52%)</title><rect x="1101.27" y="54.0" width="88.73" height="15.0" rx="2" fill="rgb(73,116,219)" data-c="rgb(73,116,219)"/><text x="1104.27" y="65.5">__schedule</text></g>
+</g>
+</svg>

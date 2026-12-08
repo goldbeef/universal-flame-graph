@@ -1,0 +1,159 @@
+<?xml version="1.0" standalone="no"?>
+<svg version="1.1" xmlns="http://www.w3.org/2000/svg" width="1200" height="344" viewBox="0 0 1200 344" onload="init()">
+<defs><linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#eeeeee" offset="5%"/><stop stop-color="#eeeeb0" offset="95%"/></linearGradient></defs>
+<style type="text/css">
+text { font-family: Verdana, "PingFang SC", "Microsoft YaHei", sans-serif; font-size: 12px; fill: #000; }
+#title { text-anchor: middle; font-size: 17px; }
+#subtitle { text-anchor: middle; fill: #555; }
+#search, #matched { text-anchor: end; }
+#search, #unzoom { cursor: pointer; }
+.hide { display: none; }
+g.f:hover rect { stroke: #000; stroke-width: 0.5; cursor: pointer; }
+g.parent { opacity: 0.5; }
+</style>
+<script type="text/ecmascript"><![CDATA[
+var width = 1200, xpad = 10, fontSize = 12, minWidth = 0.1, total = 496;
+"use strict";
+// Embedded in the SVG by svg.go. Variables injected from outside: width, xpad, fontSize, minWidth, total.
+// Each frame is <g class="f" data-n=name data-s=start offset data-v=value data-d=depth>.
+var frames, details, unzoomBtn, searchBtn, matchedTxt, curTerm = "";
+
+function init() {
+  frames = Array.prototype.slice.call(document.querySelectorAll("g.f"));
+  details = document.getElementById("details");
+  unzoomBtn = document.getElementById("unzoom");
+  searchBtn = document.getElementById("search");
+  matchedTxt = document.getElementById("matched");
+  frames.forEach(function (g) {
+    g.addEventListener("click", function () { zoom(g); });
+    g.addEventListener("mouseover", function () {
+      details.textContent = g.querySelector("title").textContent;
+    });
+    g.addEventListener("mouseout", function () { details.textContent = " "; });
+  });
+  unzoomBtn.addEventListener("click", unzoom);
+  searchBtn.addEventListener("click", function () {
+    if (curTerm) resetSearch(); else search();
+  });
+  window.addEventListener("keydown", function (e) {
+    if (e.key === "Escape") { unzoom(); resetSearch(); }
+    else if ((e.ctrlKey || e.metaKey) && e.key === "f") { e.preventDefault(); search(); }
+  });
+}
+
+function num(g, k) { return +g.getAttribute("data-" + k); }
+
+// The same truncation as fitText in svg.go.
+function fit(g) {
+  var r = g.querySelector("rect"), t = g.querySelector("text");
+  var w = +r.getAttribute("width"), name = g.getAttribute("data-n");
+  var m = Math.floor((w - 6) / (fontSize * 0.59));
+  t.setAttribute("x", (+r.getAttribute("x") + 3).toFixed(2));
+  t.textContent = m < 3 ? "" : (name.length <= m ? name : name.substring(0, m - 2) + "..");
+}
+
+// Lay out again with the value range [s0, s0+v0) as the view; frames shallower than d0 are ancestors
+// of the zoomed node and drawn translucent.
+function layout(s0, v0, d0) {
+  var scale = (width - 2 * xpad) / v0;
+  frames.forEach(function (g) {
+    var s = num(g, "s"), v = num(g, "v");
+    var a = Math.max(s, s0), b = Math.min(s + v, s0 + v0);
+    if (b <= a || (b - a) * scale < minWidth) { g.style.display = "none"; return; }
+    g.style.display = "";
+    var r = g.querySelector("rect");
+    r.setAttribute("x", (xpad + (a - s0) * scale).toFixed(2));
+    r.setAttribute("width", ((b - a) * scale).toFixed(2));
+    if (num(g, "d") < d0) g.classList.add("parent"); else g.classList.remove("parent");
+    fit(g);
+  });
+}
+
+function zoom(g) {
+  layout(num(g, "s"), num(g, "v"), num(g, "d"));
+  unzoomBtn.classList.remove("hide");
+}
+
+function unzoom() {
+  layout(0, total, 0);
+  unzoomBtn.classList.add("hide");
+}
+
+function resetSearch() {
+  frames.forEach(function (g) {
+    var r = g.querySelector("rect");
+    r.setAttribute("fill", r.getAttribute("data-c"));
+  });
+  curTerm = "";
+  searchBtn.textContent = "Search";
+  matchedTxt.textContent = " ";
+}
+
+function search() {
+  var term = prompt("Search (regular expression):", curTerm);
+  if (term === null) return;
+  resetSearch();
+  if (!term) return;
+  var re;
+  try { re = new RegExp(term); } catch (e) { alert("Invalid regex: " + e.message); return; }
+  var iv = [];
+  frames.forEach(function (g) {
+    if (!re.test(g.getAttribute("data-n"))) return;
+    g.querySelector("rect").setAttribute("fill", "rgb(230,0,230)");
+    iv.push([num(g, "s"), num(g, "s") + num(g, "v")]);
+  });
+  // Merge overlapping ranges, so a match in both an ancestor and a descendant is not counted twice.
+  iv.sort(function (a, b) { return a[0] - b[0]; });
+  var sum = 0, end = -1;
+  iv.forEach(function (x) {
+    if (x[0] >= end) { sum += x[1] - x[0]; end = x[1]; }
+    else if (x[1] > end) { sum += x[1] - end; end = x[1]; }
+  });
+  curTerm = term;
+  searchBtn.textContent = "Reset Search";
+  matchedTxt.textContent = "Matched: " + (100 * sum / total).toFixed(2) + "%";
+}
+]]></script>
+<rect x="0" y="0" width="1200" height="344" fill="url(#bg)"/>
+<text id="title" x="600.0" y="24.0">On-CPU: OnCpuDemo (Java)</text>
+<text id="subtitle" x="600.0" y="42.0">Total: 496 samples ≈ 5.01s CPU @ 99Hz</text>
+<text id="unzoom" class="hide" x="10.0" y="24.0">Reset Zoom</text>
+<text id="search" x="1190.0" y="24.0">Search</text>
+<text id="details" x="10.0" y="332.0"> </text>
+<text id="matched" x="1190.0" y="332.0"> </text>
+<g id="frames" data-type="oncpu" data-unit="samples" data-freq="99">
+<g class="f" data-n="all" data-s="0" data-v="496" data-d="0" data-k="p"><title>all (496 samples ≈ 5.01s CPU, 100.00%)</title><rect x="10.00" y="294.0" width="1180.00" height="15.0" rx="2" fill="rgb(209,209,209)" data-c="rgb(209,209,209)"/><text x="13.00" y="305.5">all</text></g>
+<g class="f" data-n="java" data-s="0" data-v="496" data-d="1"><title>java (496 samples ≈ 5.01s CPU, 100.00%)</title><rect x="10.00" y="278.0" width="1180.00" height="15.0" rx="2" fill="rgb(214,45,25)" data-c="rgb(214,45,25)"/><text x="13.00" y="289.5">java</text></g>
+<g class="f" data-n="Attach Listener" data-s="0" data-v="1" data-d="2"><title>Attach Listener (1 samples ≈ 10.101ms CPU, 0.20%)</title><rect x="10.00" y="262.0" width="2.38" height="15.0" rx="2" fill="rgb(213,171,39)" data-c="rgb(213,171,39)"/><text x="13.00" y="273.5"></text></g>
+<g class="f" data-n="thread_start" data-s="0" data-v="1" data-d="3"><title>thread_start (1 samples ≈ 10.101ms CPU, 0.20%)</title><rect x="10.00" y="246.0" width="2.38" height="15.0" rx="2" fill="rgb(226,72,29)" data-c="rgb(226,72,29)"/><text x="13.00" y="257.5"></text></g>
+<g class="f" data-n="start_thread" data-s="0" data-v="1" data-d="4"><title>start_thread (1 samples ≈ 10.101ms CPU, 0.20%)</title><rect x="10.00" y="230.0" width="2.38" height="15.0" rx="2" fill="rgb(219,62,25)" data-c="rgb(219,62,25)"/><text x="13.00" y="241.5"></text></g>
+<g class="f" data-n="thread_native_entry" data-s="0" data-v="1" data-d="5"><title>thread_native_entry (1 samples ≈ 10.101ms CPU, 0.20%)</title><rect x="10.00" y="214.0" width="2.38" height="15.0" rx="2" fill="rgb(216,51,2)" data-c="rgb(216,51,2)"/><text x="13.00" y="225.5"></text></g>
+<g class="f" data-n="Thread::call_run" data-s="0" data-v="1" data-d="6"><title>Thread::call_run (1 samples ≈ 10.101ms CPU, 0.20%)</title><rect x="10.00" y="198.0" width="2.38" height="15.0" rx="2" fill="rgb(250,66,50)" data-c="rgb(250,66,50)"/><text x="13.00" y="209.5"></text></g>
+<g class="f" data-n="JavaThread::thread_main_inner" data-s="0" data-v="1" data-d="7"><title>JavaThread::thread_main_inner (1 samples ≈ 10.101ms CPU, 0.20%)</title><rect x="10.00" y="182.0" width="2.38" height="15.0" rx="2" fill="rgb(206,74,4)" data-c="rgb(206,74,4)"/><text x="13.00" y="193.5"></text></g>
+<g class="f" data-n="attach_listener_thread_entry" data-s="0" data-v="1" data-d="8"><title>attach_listener_thread_entry (1 samples ≈ 10.101ms CPU, 0.20%)</title><rect x="10.00" y="166.0" width="2.38" height="15.0" rx="2" fill="rgb(227,220,8)" data-c="rgb(227,220,8)"/><text x="13.00" y="177.5"></text></g>
+<g class="f" data-n="jcmd" data-s="0" data-v="1" data-d="9"><title>jcmd (1 samples ≈ 10.101ms CPU, 0.20%)</title><rect x="10.00" y="150.0" width="2.38" height="15.0" rx="2" fill="rgb(221,189,11)" data-c="rgb(221,189,11)"/><text x="13.00" y="161.5"></text></g>
+<g class="f" data-n="DCmd::parse_and_execute" data-s="0" data-v="1" data-d="10"><title>DCmd::parse_and_execute (1 samples ≈ 10.101ms CPU, 0.20%)</title><rect x="10.00" y="134.0" width="2.38" height="15.0" rx="2" fill="rgb(249,224,46)" data-c="rgb(249,224,46)"/><text x="13.00" y="145.5"></text></g>
+<g class="f" data-n="CodeCache::write_perf_map" data-s="0" data-v="1" data-d="11"><title>CodeCache::write_perf_map (1 samples ≈ 10.101ms CPU, 0.20%)</title><rect x="10.00" y="118.0" width="2.38" height="15.0" rx="2" fill="rgb(226,200,6)" data-c="rgb(226,200,6)"/><text x="13.00" y="129.5"></text></g>
+<g class="f" data-n="Method::external_name" data-s="0" data-v="1" data-d="12"><title>Method::external_name (1 samples ≈ 10.101ms CPU, 0.20%)</title><rect x="10.00" y="102.0" width="2.38" height="15.0" rx="2" fill="rgb(216,186,29)" data-c="rgb(216,186,29)"/><text x="13.00" y="113.5"></text></g>
+<g class="f" data-n="outputStream::print" data-s="0" data-v="1" data-d="13"><title>outputStream::print (1 samples ≈ 10.101ms CPU, 0.20%)</title><rect x="10.00" y="86.0" width="2.38" height="15.0" rx="2" fill="rgb(211,41,26)" data-c="rgb(211,41,26)"/><text x="13.00" y="97.5"></text></g>
+<g class="f" data-n="outputStream::do_vsnprintf_and_write_with_automatic_buffer" data-s="0" data-v="1" data-d="14"><title>outputStream::do_vsnprintf_and_write_with_automatic_buffer (1 samples ≈ 10.101ms CPU, 0.20%)</title><rect x="10.00" y="70.0" width="2.38" height="15.0" rx="2" fill="rgb(239,10,38)" data-c="rgb(239,10,38)"/><text x="13.00" y="81.5"></text></g>
+<g class="f" data-n="stringStream::write" data-s="0" data-v="1" data-d="15"><title>stringStream::write (1 samples ≈ 10.101ms CPU, 0.20%)</title><rect x="10.00" y="54.0" width="2.38" height="15.0" rx="2" fill="rgb(254,202,16)" data-c="rgb(254,202,16)"/><text x="13.00" y="65.5"></text></g>
+<g class="f" data-n="thread_start" data-s="1" data-v="495" data-d="2"><title>thread_start (495 samples ≈ 5s CPU, 99.80%)</title><rect x="12.38" y="262.0" width="1177.62" height="15.0" rx="2" fill="rgb(226,72,29)" data-c="rgb(226,72,29)"/><text x="15.38" y="273.5">thread_start</text></g>
+<g class="f" data-n="start_thread" data-s="1" data-v="495" data-d="3"><title>start_thread (495 samples ≈ 5s CPU, 99.80%)</title><rect x="12.38" y="246.0" width="1177.62" height="15.0" rx="2" fill="rgb(219,62,25)" data-c="rgb(219,62,25)"/><text x="15.38" y="257.5">start_thread</text></g>
+<g class="f" data-n="ThreadJavaMain" data-s="1" data-v="495" data-d="4"><title>ThreadJavaMain (495 samples ≈ 5s CPU, 99.80%)</title><rect x="12.38" y="230.0" width="1177.62" height="15.0" rx="2" fill="rgb(237,6,5)" data-c="rgb(237,6,5)"/><text x="15.38" y="241.5">ThreadJavaMain</text></g>
+<g class="f" data-n="JavaMain" data-s="1" data-v="495" data-d="5"><title>JavaMain (495 samples ≈ 5s CPU, 99.80%)</title><rect x="12.38" y="214.0" width="1177.62" height="15.0" rx="2" fill="rgb(207,121,21)" data-c="rgb(207,121,21)"/><text x="15.38" y="225.5">JavaMain</text></g>
+<g class="f" data-n="jni_CallStaticVoidMethod" data-s="1" data-v="495" data-d="6"><title>jni_CallStaticVoidMethod (495 samples ≈ 5s CPU, 99.80%)</title><rect x="12.38" y="198.0" width="1177.62" height="15.0" rx="2" fill="rgb(245,55,41)" data-c="rgb(245,55,41)"/><text x="15.38" y="209.5">jni_CallStaticVoidMethod</text></g>
+<g class="f" data-n="jni_invoke_static" data-s="1" data-v="495" data-d="7"><title>jni_invoke_static (495 samples ≈ 5s CPU, 99.80%)</title><rect x="12.38" y="182.0" width="1177.62" height="15.0" rx="2" fill="rgb(240,211,54)" data-c="rgb(240,211,54)"/><text x="15.38" y="193.5">jni_invoke_static</text></g>
+<g class="f" data-n="JavaCalls::call_helper" data-s="1" data-v="495" data-d="8"><title>JavaCalls::call_helper (495 samples ≈ 5s CPU, 99.80%)</title><rect x="12.38" y="166.0" width="1177.62" height="15.0" rx="2" fill="rgb(235,24,21)" data-c="rgb(235,24,21)"/><text x="15.38" y="177.5">JavaCalls::call_helper</text></g>
+<g class="f" data-n="StubRoutines (initial stubs)" data-s="1" data-v="495" data-d="9" data-k="j"><title>StubRoutines (initial stubs) (495 samples ≈ 5s CPU, 99.80%)</title><rect x="12.38" y="150.0" width="1177.62" height="15.0" rx="2" fill="rgb(85,208,85)" data-c="rgb(85,208,85)"/><text x="15.38" y="161.5">StubRoutines (initial stubs)</text></g>
+<g class="f" data-n="void OnCpuDemo.main(java.lang.String[])" data-s="1" data-v="495" data-d="10" data-k="j"><title>void OnCpuDemo.main(java.lang.String[]) (495 samples ≈ 5s CPU, 99.80%)</title><rect x="12.38" y="134.0" width="1177.62" height="15.0" rx="2" fill="rgb(69,203,69)" data-c="rgb(69,203,69)"/><text x="15.38" y="145.5">void OnCpuDemo.main(java.lang.String[])</text></g>
+<g class="f" data-n="long OnCpuDemo.pathAOuter()" data-s="1" data-v="330" data-d="11" data-k="j"><title>long OnCpuDemo.pathAOuter() (330 samples ≈ 3.333s CPU, 66.53%)</title><rect x="12.38" y="118.0" width="785.08" height="15.0" rx="2" fill="rgb(93,221,93)" data-c="rgb(93,221,93)"/><text x="15.38" y="129.5">long OnCpuDemo.pathAOuter()</text></g>
+<g class="f" data-n="long OnCpuDemo.pathAMiddle()" data-s="1" data-v="330" data-d="12" data-k="j"><title>long OnCpuDemo.pathAMiddle() (330 samples ≈ 3.333s CPU, 66.53%)</title><rect x="12.38" y="102.0" width="785.08" height="15.0" rx="2" fill="rgb(86,214,86)" data-c="rgb(86,214,86)"/><text x="15.38" y="113.5">long OnCpuDemo.pathAMiddle()</text></g>
+<g class="f" data-n="long OnCpuDemo.pathALeaf()" data-s="1" data-v="330" data-d="13" data-k="j"><title>long OnCpuDemo.pathALeaf() (330 samples ≈ 3.333s CPU, 66.53%)</title><rect x="12.38" y="86.0" width="785.08" height="15.0" rx="2" fill="rgb(65,217,65)" data-c="rgb(65,217,65)"/><text x="15.38" y="97.5">long OnCpuDemo.pathALeaf()</text></g>
+<g class="f" data-n="long OnCpuDemo.spin(int)" data-s="1" data-v="330" data-d="14" data-k="j"><title>long OnCpuDemo.spin(int) (330 samples ≈ 3.333s CPU, 66.53%)</title><rect x="12.38" y="70.0" width="785.08" height="15.0" rx="2" fill="rgb(98,218,98)" data-c="rgb(98,218,98)"/><text x="15.38" y="81.5">long OnCpuDemo.spin(int)</text></g>
+<g class="f" data-n="long OnCpuDemo.pathBOuter()" data-s="331" data-v="165" data-d="11" data-k="j"><title>long OnCpuDemo.pathBOuter() (165 samples ≈ 1.667s CPU, 33.27%)</title><rect x="797.46" y="118.0" width="392.54" height="15.0" rx="2" fill="rgb(90,223,90)" data-c="rgb(90,223,90)"/><text x="800.46" y="129.5">long OnCpuDemo.pathBOuter()</text></g>
+<g class="f" data-n="long OnCpuDemo.pathBMiddle()" data-s="331" data-v="165" data-d="12" data-k="j"><title>long OnCpuDemo.pathBMiddle() (165 samples ≈ 1.667s CPU, 33.27%)</title><rect x="797.46" y="102.0" width="392.54" height="15.0" rx="2" fill="rgb(70,243,70)" data-c="rgb(70,243,70)"/><text x="800.46" y="113.5">long OnCpuDemo.pathBMiddle()</text></g>
+<g class="f" data-n="long OnCpuDemo.pathBLeaf()" data-s="331" data-v="165" data-d="13" data-k="j"><title>long OnCpuDemo.pathBLeaf() (165 samples ≈ 1.667s CPU, 33.27%)</title><rect x="797.46" y="86.0" width="392.54" height="15.0" rx="2" fill="rgb(50,205,50)" data-c="rgb(50,205,50)"/><text x="800.46" y="97.5">long OnCpuDemo.pathBLeaf()</text></g>
+<g class="f" data-n="long OnCpuDemo.spin(int)" data-s="331" data-v="165" data-d="14" data-k="j"><title>long OnCpuDemo.spin(int) (165 samples ≈ 1.667s CPU, 33.27%)</title><rect x="797.46" y="70.0" width="392.54" height="15.0" rx="2" fill="rgb(98,218,98)" data-c="rgb(98,218,98)"/><text x="800.46" y="81.5">long OnCpuDemo.spin(int)</text></g>
+</g>
+</svg>

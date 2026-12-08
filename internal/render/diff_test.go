@@ -47,7 +47,7 @@ func TestDiffSVG(t *testing.T) {
 	if got := f["main"][0]; got != rgb(255, 80, 80) {
 		t.Errorf("main fill = %s, want the deepest red", got)
 	}
-	if got := f["slow"][0]; got != rgb(255, 114, 114) { // 255-175*0.8, rounded
+	if got := f["slow"][0]; got != rgb(255, 115, 115) { // 255-175*0.8 = 115, on every architecture
 		t.Errorf("slow fill = %s, want red at 20/25", got)
 	}
 	if got := f["fast"][0]; got != rgb(255, 255, 255) {

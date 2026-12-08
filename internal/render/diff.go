@@ -117,7 +117,9 @@ func diffColor(delta, max float64) string {
 	if max > 0 {
 		t = math.Min(1, math.Abs(delta)/max)
 	}
-	light := 255 - 175*t // 80 at the biggest change
+	// 80 at the biggest change. The explicit conversion keeps the compiler from fusing the multiply
+	// and subtract (FMA on arm64, not on amd64), which would give a different color per architecture.
+	light := math.Round(255 - float64(175*t))
 	if delta >= 0 {
 		return rgb(255, light, light)
 	}

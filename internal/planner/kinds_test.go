@@ -176,3 +176,54 @@ func TestOutputName(t *testing.T) {
 		}
 	}
 }
+
+// The model may set the process to record when --pid was not given: it must exist, it becomes -p in
+// the command, and a later plan without it records the whole system again. With --pid, another pid
+// is sent back to the model, and the same pid adds no second -p.
+func TestSubmitPID(t *testing.T) {
+	api := &fakeAPI{replies: []string{
+		toolCalls(submitJSON(t, map[string]any{"kind": "builtin", "builtin": "oncpu", "pid": 99999, "rationale": "x"})),
+		toolCalls(submitJSON(t, map[string]any{"kind": "builtin", "builtin": "oncpu", "pid": 4242, "rationale": "process 4242"})),
+		toolCalls(submitJSON(t, map[string]any{"kind": "builtin", "builtin": "offcpu", "rationale": "the whole system"})),
+	}}
+	pl, _ := newPlanner(t, api)
+	s := pl.Start(Request{Description: "x"})
+	plan, err := s.Next(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.PID != 4242 || !slices.Equal(plan.RecordArgs(""), []string{"oncpu", "-p", "4242"}) {
+		t.Errorf("plan for pid 4242: PID %d args %q", plan.PID, plan.RecordArgs(""))
+	}
+	if f := plan.FileContent("oncpu for pid 4242", time.Now()); !strings.Contains(f, "record oncpu -p 4242 \"$@\"") {
+		t.Errorf("saved plan should record only the process:\n%s", f)
+	}
+	if m := api.reqs[1].Messages; !strings.Contains(m[len(m)-1].Content, "no process 99999") {
+		t.Errorf("a pid that does not exist should be explained: %q", m[len(m)-1].Content)
+	}
+	if u := api.reqs[0].Messages[1].Content; !strings.Contains(u, "set pid in submit_plan") {
+		t.Errorf("without --pid the model should be told it can set one: %q", u)
+	}
+	s.Revise("whole system, off-CPU")
+	if plan, err = s.Next(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if plan.PID != 0 || !slices.Equal(plan.RecordArgs(""), []string{"offcpu"}) {
+		t.Errorf("a plan without pid records the whole system: PID %d args %q", plan.PID, plan.RecordArgs(""))
+	}
+
+	api = &fakeAPI{replies: []string{
+		toolCalls(submitJSON(t, map[string]any{"kind": "builtin", "builtin": "oncpu", "pid": 7, "rationale": "x"})),
+		toolCalls(submitJSON(t, map[string]any{"kind": "builtin", "builtin": "oncpu", "pid": "4242", "rationale": "x"})),
+	}}
+	pl, _ = newPlanner(t, api)
+	if plan, err = pl.Plan(context.Background(), Request{Description: "x", PID: 4242}); err != nil {
+		t.Fatal(err)
+	}
+	if plan.PID != 0 || !slices.Equal(plan.RecordArgs(""), []string{"oncpu"}) {
+		t.Errorf("with --pid, -p comes from the command line: PID %d args %q", plan.PID, plan.RecordArgs(""))
+	}
+	if m := api.reqs[1].Messages; !strings.Contains(m[len(m)-1].Content, "fixed the target with --pid 4242") {
+		t.Errorf("a pid other than --pid should be sent back: %q", m[len(m)-1].Content)
+	}
+}

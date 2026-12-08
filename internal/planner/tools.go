@@ -84,7 +84,7 @@ func (t *Tools) Defs() []ToolDef {
 			object(map[string]any{"target": targetParam, "pattern": patternParam, "limit": limitParam}, "target")),
 		fn("list_usdt_probes", "List USDT static probes (PROVIDER:NAME) in an executable or library.",
 			object(map[string]any{"target": targetParam, "pattern": patternParam, "limit": limitParam}, "target")),
-		fn("list_process_libs", "List the executable and shared libraries mapped by the target process (--pid).",
+		fn("list_process_libs", "List the executable and shared libraries mapped by the target process (--pid, or the pid of the plan you last submitted).",
 			object(map[string]any{})),
 		fn(submitTool, "Submit the final plan, in one of three kinds: a builtin flame graph (type + flags), a recipe (name + params), or custom probes (a complete ProbeSpec). It is validated against this machine; on errors you get them back and should fix the plan and submit again.",
 			object(map[string]any{
@@ -95,6 +95,7 @@ func (t *Tools) Defs() []ToolDef {
 				"params":    map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "kind recipe: params, e.g. {\"min\": \"10ms\"}. Omit to use the defaults."},
 				"spec_yaml": str("kind spec: the complete ProbeSpec YAML, starting with 'apiVersion: ufg/v1'."),
 				"rationale": str("Two to four sentences: what the graph will show and why this plan answers the question."),
+				"pid":       map[string]any{"type": "integer", "description": "Optional, any kind: the one process to record, when the user names it by pid in the description or a change request and no --pid was given. ufg records only it (-p). Omit to record the whole system, or when --pid was given."},
 			}, "kind", "rationale")),
 	}
 }

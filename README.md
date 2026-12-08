@@ -297,7 +297,7 @@ The model's plan is one of three kinds, and it is asked to choose the simplest t
 | A recipe + params | `--recipe block-io-latency --set min=5ms` | `plan-<time>.sh` | as above |
 | Custom probes (ProbeSpec) | which kprobes / tracepoints / uprobes... and what value | `plan-<time>.yaml` | `ufg record -f plan-….yaml -p 1234 …` |
 
-A builtin graph's flags can only be the type-specific ones (`-F`, `--state`, `--min-block`, `--max-block`, `--fault`, `--period`, `--kernel-only` and so on); the process, duration and output come from your command line (`--pid`, and `-d`, `-o` after the description), not the plan.
+A builtin graph's flags can only be the type-specific ones (`-F`, `--state`, `--min-block`, `--max-block`, `--fault`, `--period`, `--kernel-only` and so on); the duration and output come from your command line (`-d`, `-o` after the description), not the plan. The process comes from `--pid`; without it, the model sets the process when you name one by pid, in the description or in a change ("oncpu for pid 1"), and the command gets `-p` (ufg checks the process exists). With `--pid`, the model can't pick another process.
 
 ### Setup
 
@@ -325,7 +325,7 @@ How it works:
 3. The model submits a plan (a builtin graph, a recipe or a ProbeSpec). Builtin graphs get their type and flags checked; recipes their name, params and kernel version, with the expanded probes checked against this machine; a ProbeSpec goes through the same validation and environment checks as a hand-written one. Failures go back to the model to rewrite, up to 3 times.
 4. Once it passes it is saved (see the table above), and the rationale, plan, warnings, calls and tokens are printed; then it asks whether to record now (see [Recipes](#recipes); not in scripts or pipes).
 
-`--pid` is optional; with it the model sees which libraries the process loaded, and `--run` records only that process.
+`--pid` is optional; with it the model sees which libraries the process loaded, and `--run` records only that process. Without it, naming a pid in the description or a change request has the same effect for that plan.
 
 ### Planning and recording
 

@@ -166,19 +166,23 @@ func recipeArgs(name string, params map[string]string) []string {
 	return args
 }
 
-// RecordArgs returns the ufg record arguments that run the plan (without -p, -d, -o and the like from
-// the user's command line). Custom-probe plans must be saved to a file first; the caller gives its path.
+// RecordArgs returns the ufg record arguments that run the plan, with -p when the model chose the
+// process (without -d, -o and the like, and without the -p of --pid: those come from the user's
+// command line). Custom-probe plans must be saved to a file first; the caller gives its path.
 func (p *Plan) RecordArgs(specFile string) []string {
-	switch p.Kind {
-	case KindBuiltin:
-		return append([]string(nil), p.Args...)
-	case KindRecipe:
-		if p.Builtin != "" { // a recipe that is a builtin graph: use the type and flags
-			return append([]string(nil), p.Args...)
-		}
-		return recipeArgs(p.Recipe, p.Params)
+	var args []string
+	switch {
+	case p.Kind == KindBuiltin, p.Kind == KindRecipe && p.Builtin != "": // a recipe that is a builtin graph: the type and flags
+		args = append(args, p.Args...)
+	case p.Kind == KindRecipe:
+		args = recipeArgs(p.Recipe, p.Params)
+	default:
+		args = []string{"-f", specFile}
 	}
-	return []string{"-f", specFile}
+	if p.PID != 0 {
+		args = append(args, "-p", strconv.FormatUint(uint64(p.PID), 10))
+	}
+	return args
 }
 
 // RecipePlan makes a plan from a recipe without the model, e.g. a keyword-matched recipe. Builtin

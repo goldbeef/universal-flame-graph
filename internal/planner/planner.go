@@ -16,8 +16,10 @@ import (
 	"fmt"
 	"os"
 	"os/user"
+	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -55,10 +57,14 @@ type Plan struct {
 	Spec      *spec.ProbeSpec
 	SpecYAML  string // kind spec: the spec text the model submitted (placeholders restored) that passed the checks
 	Rationale string
-	Warnings  []spec.Finding // warnings from the environment check (errors go back to the model, never here)
-	Source    string         // "llm:<model>"
-	Usage     Usage          // tokens so far
-	Rounds    int            // model calls
+	// PID is the process the model chose to record, from the description or a change request, when
+	// ufg plan was started without --pid (with --pid, -p comes from the command line and this is 0).
+	// RecordArgs adds it as -p.
+	PID      uint32
+	Warnings []spec.Finding // warnings from the environment check (errors go back to the model, never here)
+	Source   string         // "llm:<model>"
+	Usage    Usage          // tokens so far
+	Rounds   int            // model calls
 }
 
 // LLMPlanner drives the loop between the model and the tools.
@@ -116,7 +122,7 @@ palette: io                  # optional: hot | io | wakeup | offwake | mem
 
 Probe points: kprobe:FUNC, kretprobe:FUNC, uprobe:PATH:SYM, uretprobe:PATH:SYM, tracepoint:CAT:NAME, usdt:PATH:PROVIDER:NAME, perf:sw:EVENT, perf:hw:EVENT. PATH is an absolute path, a library name such as libc, or pid:N.
 Rules: mode arg needs a kprobe or uprobe entry (argN from get_function_signature); retval needs a kretprobe/uretprobe entry; field needs a tracepoint entry and an integer field; perf probes are count only; latency needs an exit: a kprobe entry pairs with kretprobe/kprobe/tracepoint, a uprobe or usdt entry with uretprobe/uprobe/usdt, a tracepoint entry with tracepoint/kprobe/kretprobe; usdt latency needs an explicit exit. Entry and exit pair by thread unless match is given (needed when the exit runs elsewhere, e.g. in an interrupt); match keys are tracepoint field names or argN, read by the same name on both sides.
-Pitfalls: on newer kernels syscalls:sys_enter_* events that copy user buffers (e.g. sys_enter_write) miss most events in BPF; prefer sys_exit_*, raw_syscalls:sys_enter or a kprobe. pid/tid filtering comes from the command line (-p/-t), not from the spec.
+Pitfalls: on newer kernels syscalls:sys_enter_* events that copy user buffers (e.g. sys_enter_write) miss most events in BPF; prefer sys_exit_*, raw_syscalls:sys_enter or a kprobe. pid/tid filtering comes from -p/-t on the command line (or submit_plan's pid), not from the spec.
 The process, library and file paths you see may contain the placeholders <host> and $USER; keep them as they are in the spec.`
 
 // Plan runs one-shot planning: the model may call the lookup tools many times; the first plan that
@@ -129,12 +135,15 @@ func (p *LLMPlanner) Plan(ctx context.Context, req Request) (*Plan, error) {
 // user questions first; after a plan, the user may ask for changes (Revise) or edit it by hand
 // (Check + Edited), and the conversation continues in the same context.
 type Session struct {
-	p     *LLMPlanner
-	req   Request
-	red   *Redactor
-	msgs  []Message
-	sent  int
-	note  string // to tell the model before the next user message (e.g. the user edited the spec)
+	p    *LLMPlanner
+	req  Request
+	red  *Redactor
+	msgs []Message
+	sent int
+	note string // to tell the model before the next user message (e.g. the user edited the spec)
+	// pid is the target process: --pid, or the pid of the last plan the model submitted (0: the
+	// whole system). Spec checks and the lookup tools use it.
+	pid   uint32
 	usage Usage
 	calls int
 }
@@ -156,7 +165,7 @@ func (p *LLMPlanner) Start(req Request) *Session {
 	if p.Ask != nil {
 		sys += interactivePrompt
 	}
-	return &Session{p: p, req: req, red: red, msgs: []Message{
+	return &Session{p: p, req: req, red: red, pid: req.PID, msgs: []Message{
 		{Role: "system", Content: sys},
 		{Role: "user", Content: red.Redact(userPrompt(req))},
 	}}
@@ -188,11 +197,11 @@ func (s *Session) Accepted() {
 
 // Check checks a spec without the model (e.g. one the user edited) and returns a plan if it passes.
 func (s *Session) Check(specYAML, rationale string) (*Plan, error) {
-	sp, findings, errText := s.validate(specYAML)
+	sp, findings, errText := s.validate(specYAML, s.pid)
 	if errText != "" {
 		return nil, errors.New(strings.TrimSpace(errText))
 	}
-	return &Plan{Kind: KindSpec, Spec: sp, SpecYAML: specYAML, Rationale: rationale, Warnings: findings,
+	return &Plan{Kind: KindSpec, Spec: sp, SpecYAML: specYAML, Rationale: rationale, Warnings: findings, PID: s.planPID(s.pid),
 		Source: "llm:" + s.p.Model + " (edited by hand)", Usage: s.usage, Rounds: s.calls}, nil
 }
 
@@ -305,7 +314,13 @@ func (s *Session) Next(ctx context.Context) (*Plan, error) {
 				result = "The user answered: " + s.red.Redact(answer)
 			default:
 				t0 := time.Now()
-				out, _ := p.Tools.Run(call.Function.Name, call.Function.Arguments)
+				tools := p.Tools
+				if s.pid != s.req.PID { // the model chose the process: look things up in it
+					t := *p.Tools
+					t.PID = s.pid
+					tools = &t
+				}
+				out, _ := tools.Run(call.Function.Name, call.Function.Arguments)
 				toolTime += time.Since(t0)
 				result = s.red.Redact(out)
 			}
@@ -345,9 +360,14 @@ func (s *Session) submit(argsJSON string) (*Plan, string) {
 		Params    map[string]string `json:"params"`
 		SpecYAML  string            `json:"spec_yaml"`
 		Rationale string            `json:"rationale"`
+		PID       json.RawMessage   `json:"pid"`
 	}
 	if err := json.Unmarshal([]byte(argsJSON), &a); err != nil {
 		return nil, "invalid JSON arguments: " + err.Error()
+	}
+	pid, errText := s.targetPID(a.PID)
+	if errText != "" {
+		return nil, s.red.Redact(errText)
 	}
 	if a.Kind == "" && a.SpecYAML != "" {
 		a.Kind = KindSpec
@@ -369,14 +389,14 @@ func (s *Session) submit(argsJSON string) (*Plan, string) {
 		}
 		plan = &Plan{Kind: KindBuiltin, Builtin: a.Builtin, Args: args}
 	case KindRecipe:
-		p, errText := s.recipePlan(a.Recipe, restore(a.Params))
+		p, errText := s.recipePlan(a.Recipe, restore(a.Params), pid)
 		if errText != "" {
 			return nil, s.red.Redact(errText)
 		}
 		plan = p
 	case KindSpec:
 		y := s.red.Restore(a.SpecYAML)
-		sp, findings, errText := s.validate(y)
+		sp, findings, errText := s.validate(y, pid)
 		if errText != "" {
 			return nil, s.red.Redact(errText)
 		}
@@ -385,12 +405,46 @@ func (s *Session) submit(argsJSON string) (*Plan, string) {
 		return nil, fmt.Sprintf("kind %q: want builtin, recipe or spec", a.Kind)
 	}
 	plan.Rationale, plan.Source = rationale, "llm:"+s.p.Model
+	plan.PID = s.planPID(pid)
+	s.pid = pid
 	return plan, ""
+}
+
+// targetPID reads submit_plan's pid (a number, or a string of digits; absent or 0 for none) and
+// returns the process the plan records: --pid when it was given, else the model's pid, which must
+// be a running process. A pid other than --pid is an error text for the model.
+func (s *Session) targetPID(raw json.RawMessage) (uint32, string) {
+	v := strings.Trim(strings.TrimSpace(string(raw)), `"`)
+	if v == "" || v == "null" || v == "0" {
+		return s.req.PID, ""
+	}
+	n, err := strconv.ParseUint(v, 10, 32)
+	if err != nil || n == 0 {
+		return 0, fmt.Sprintf("pid %s: want a process id, a positive integer", v)
+	}
+	pid := uint32(n)
+	switch {
+	case s.req.PID != 0 && pid != s.req.PID:
+		return 0, fmt.Sprintf("the user fixed the target with --pid %d; leave pid out (to look at process %d, they must restart ufg plan with --pid %d)", s.req.PID, pid, pid)
+	case s.req.PID == 0:
+		if _, err := os.Stat(filepath.Join(s.p.Tools.Env.ProcRoot, strconv.Itoa(int(pid)))); err != nil {
+			return 0, fmt.Sprintf("there is no process %d on this machine; ask the user for the right pid, or leave pid out to record the whole system", pid)
+		}
+	}
+	return pid, ""
+}
+
+// planPID is the Plan.PID for a target process: 0 when it is --pid (the command line already has -p).
+func (s *Session) planPID(pid uint32) uint32 {
+	if pid == s.req.PID {
+		return 0
+	}
+	return pid
 }
 
 // recipePlan checks a recipe and its params: kernel version, params, and for probe-based recipes the
 // expanded spec against this machine.
-func (s *Session) recipePlan(name string, params map[string]string) (*Plan, string) {
+func (s *Session) recipePlan(name string, params map[string]string, pid uint32) (*Plan, string) {
 	r, err := recipe.Get(name)
 	if err != nil {
 		return nil, "the plan is invalid; fix it and submit again: " + err.Error()
@@ -405,7 +459,7 @@ func (s *Session) recipePlan(name string, params map[string]string) (*Plan, stri
 		return nil, "the plan is invalid; fix it and submit again: " + err.Error()
 	}
 	if p.Spec != nil {
-		findings := s.p.Tools.Env.Check(p.Spec, s.req.PID)
+		findings := s.p.Tools.Env.Check(p.Spec, pid)
 		if spec.HasErrors(findings) {
 			var b strings.Builder
 			b.WriteString("recipe " + name + " does not fit this machine:\n")
@@ -427,21 +481,21 @@ func (s *Session) SeedRecipe(p *Plan, summary string) {
 
 // CheckRecipe checks a recipe plan without the model (e.g. a keyword-matched recipe).
 func (s *Session) CheckRecipe(name string, params map[string]string, rationale string) (*Plan, error) {
-	p, errText := s.recipePlan(name, params)
+	p, errText := s.recipePlan(name, params, s.pid)
 	if errText != "" {
 		return nil, errors.New(strings.TrimSpace(errText))
 	}
-	p.Rationale, p.Source = rationale, "recipe"
+	p.Rationale, p.Source, p.PID = rationale, "recipe", s.planPID(s.pid)
 	return p, nil
 }
 
 // validate parses a spec and checks it against this machine, returning an error text (not redacted).
-func (s *Session) validate(y string) (*spec.ProbeSpec, []spec.Finding, string) {
+func (s *Session) validate(y string, pid uint32) (*spec.ProbeSpec, []spec.Finding, string) {
 	sp, err := spec.Parse([]byte(y))
 	if err != nil {
 		return nil, nil, "the spec is invalid; fix it and submit again:\n" + err.Error()
 	}
-	findings := s.p.Tools.Env.Check(sp, s.req.PID)
+	findings := s.p.Tools.Env.Check(sp, pid)
 	if spec.HasErrors(findings) {
 		var b strings.Builder
 		b.WriteString("the spec does not fit this machine; fix it and submit again:\n")
@@ -463,9 +517,9 @@ func userPrompt(req Request) string {
 		b.WriteString(", ufg is NOT running as root (it will need root to record)")
 	}
 	if req.PID != 0 {
-		fmt.Fprintf(&b, "\nTarget: process %d (recording is limited to it with -p; list_process_libs shows its libraries)", req.PID)
+		fmt.Fprintf(&b, "\nTarget: process %d, fixed by --pid (recording is limited to it with -p; list_process_libs shows its libraries; leave pid out of submit_plan)", req.PID)
 	} else {
-		b.WriteString("\nTarget: the whole system (no --pid given)")
+		b.WriteString("\nTarget: the whole system (no --pid given). If the user names one process to look at, by its pid (here or in a later change request), set pid in submit_plan: ufg then records only that process. ufg cannot find a pid by program name; ask the user for it")
 	}
 	return b.String()
 }

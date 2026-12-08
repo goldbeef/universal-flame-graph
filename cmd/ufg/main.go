@@ -10,7 +10,9 @@ import (
 	"os"
 	"os/signal"
 	"path"
+	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -432,9 +434,6 @@ func runRecord(args []string) error {
 		dest = "stdout"
 	}
 	fmt.Fprintf(os.Stderr, "Recorded %d stacks, total %s in %s → %s\n", len(p.Samples), p.FormatValue(p.Total()), p.Meta["duration"], dest)
-	if opts.Unwind == collector.UnwindFP && opts.UserStacks {
-		shallowStackHint(p, opts)
-	}
 	if opts.Unwind == collector.UnwindDWARF {
 		// where unwinding stopped: end means it reached the bottom of the stack; the others mean a missing
 		// rule or an unreadable stack (see bpf/unwind.h)
@@ -448,6 +447,17 @@ func runRecord(args []string) error {
 		if len(stops) > 0 {
 			fmt.Fprintf(os.Stderr, "Unwind (dwarf): %s\n", strings.Join(stops, ", "))
 		}
+	}
+	if opts.UserStacks {
+		target := opts.PID
+		if target == 0 {
+			target = opts.TID
+		}
+		var swapKB uint64
+		if target != 0 {
+			swapKB = vmSwapKB("/proc", target)
+		}
+		fmt.Fprint(os.Stderr, truncationHint(p, opts, target, swapKB))
 	}
 	if p.Lost > 0 {
 		var reasons []string
@@ -470,20 +480,68 @@ func runRecord(args []string) error {
 	return nil
 }
 
-// shallowStackHint suggests --unwind dwarf when most user stacks are incomplete: in programs (or
-// libraries) without frame pointers, the frame pointer walk often stops halfway or skips frames
-// (see profile.TruncatedUserStacks).
-func shallowStackHint(p *profile.Profile, opts collector.Options) {
+// truncationHint explains why most user stacks are incomplete, when they are ("" otherwise). The
+// usual reason is code without frame pointers: it suggests --unwind dwarf. But BPF cannot fault pages
+// in, so a walk also stops at the first stack page that is swapped out, with either unwinder; then
+// --unwind dwarf does not help. That is told by dwarf's stop reasons (read_ra / read_fp: the stack
+// could not be read) or, for frame pointers, which give no reasons, by the target's swap (VmSwap of
+// pid, in KiB; 0 when unknown or recording the whole system).
+func truncationHint(p *profile.Profile, opts collector.Options, pid uint32, swapKB uint64) string {
 	bad, share := profile.MostlyTruncated(p, 0.5)
 	if !bad {
-		return
+		return ""
+	}
+	head := fmt.Sprintf("Hint: %.0f%% of user stacks look incomplete (they stop before _start or a thread start, or skip main);\n", 100*share)
+	swap := ""
+	if swapKB >= 1024 {
+		swap = fmt.Sprintf("process %d has %d MB in swap", pid, swapKB/1024)
+	}
+	if opts.Unwind == collector.UnwindDWARF {
+		count := func(r string) uint64 { n, _ := strconv.ParseUint(p.Meta["unwind."+r], 10, 64); return n }
+		var walks uint64
+		for k := range p.Meta {
+			// no_rule counts frame-pointer steps inside walks, not where walks stopped
+			if r, ok := strings.CutPrefix(k, "unwind."); ok && r != "no_rule" {
+				walks += count(r)
+			}
+		}
+		unread := count("read_ra") + count("read_fp")
+		if walks == 0 || 2*unread <= walks {
+			return "" // stopped for other reasons; the stop counts above tell which
+		}
+		if swap != "" {
+			swap = " (" + swap + ")"
+		}
+		return head + fmt.Sprintf("  most walks (%d of %d) stopped at stack memory that could not be read (read_ra/read_fp).\n"+
+			"  BPF cannot fault pages in; the stack pages were most likely swapped out%s.\n"+
+			"  Free memory, then record again.\n", unread, walks, swap)
+	}
+	if swap != "" {
+		return head + "  " + swap + ". BPF cannot read swapped-out memory, so a walk stops at the first swapped-out\n" +
+			"  stack page, with frame pointers and --unwind dwarf alike. Free memory, then record again; if stacks\n" +
+			"  are still incomplete, the program may lack frame pointers: try --unwind dwarf.\n"
 	}
 	how := "--unwind dwarf"
 	if opts.PID == 0 && opts.TID == 0 {
 		how += " together with -p PID"
 	}
-	fmt.Fprintf(os.Stderr, "Hint: %.0f%% of user stacks look incomplete (they stop before _start or a thread start, or skip main);\n"+
-		"  the program or its libraries may be built without frame pointers. Try %s.\n", 100*share, how)
+	return head + fmt.Sprintf("  the program or its libraries may be built without frame pointers. Try %s.\n", how)
+}
+
+// vmSwapKB returns how much of process (or thread) id is in swap (VmSwap in /proc/<id>/status, KiB);
+// 0 when it cannot be read.
+func vmSwapKB(procRoot string, id uint32) uint64 {
+	b, err := os.ReadFile(filepath.Join(procRoot, strconv.FormatUint(uint64(id), 10), "status"))
+	if err != nil {
+		return 0
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		if v, ok := strings.CutPrefix(line, "VmSwap:"); ok {
+			n, _ := strconv.ParseUint(strings.TrimSuffix(strings.TrimSpace(v), " kB"), 10, 64)
+			return n
+		}
+	}
+	return 0
 }
 
 // probeFlags are the command-line flags that override the matching ProbeSpec fields.

@@ -552,6 +552,17 @@ Hint: 100% of user stacks look incomplete (they stop before _start or a thread s
 
 There are two signs: the outermost frame is not `_start`, a thread entry or Go's goroutine entry (common on x86_64: the walk broke off halfway); or the frame after `__libc_start_main` is not `main` (common on arm64: the leaf jumps along x29 straight to the frame record libc saved, so the outermost is still `_start` but `main` and the rest are missing). Stacks whose outermost frame cannot be symbolized (stripped programs, JIT) are left out.
 
+Missing frame pointers are not the only cause. BPF cannot fault pages in, so on a machine short of memory a walk also stops at the first stack page that was swapped out, and `--unwind dwarf` stops at the same place. Long-running threads are prone to this: the bottom of their stack is written at startup and never touched again. ufg tells this case apart and says so instead of suggesting `--unwind dwarf`:
+- with `-p`/`-t` and frame pointers, when the process has 1MB or more in swap (`VmSwap`) at the end of the recording;
+- with `--unwind dwarf`, when most walks stopped at memory that could not be read (`read_ra` / `read_fp`).
+
+```
+Hint: 100% of user stacks look incomplete (they stop before _start or a thread start, or skip main);
+  most walks (495 of 495) stopped at stack memory that could not be read (read_ra/read_fp).
+  BPF cannot fault pages in; the stack pages were most likely swapped out (process 29050 has 49 MB in swap).
+  Free memory, then record again.
+```
+
 Known limits:
 - Without `--unwind dwarf`, programs without frame pointers get only one or two user frames.
 - Short-lived processes that live under 200ms may not be symbolized and show as `[unknown]`; long-running services are not affected.

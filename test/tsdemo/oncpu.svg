@@ -1,0 +1,217 @@
+<?xml version="1.0" standalone="no"?>
+<svg version="1.1" xmlns="http://www.w3.org/2000/svg" width="1200" height="760" viewBox="0 0 1200 760" onload="init()">
+<defs><linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#eeeeee" offset="5%"/><stop stop-color="#eeeeb0" offset="95%"/></linearGradient></defs>
+<style type="text/css">
+text { font-family: Verdana, "PingFang SC", "Microsoft YaHei", sans-serif; font-size: 12px; fill: #000; }
+#title { text-anchor: middle; font-size: 17px; }
+#subtitle { text-anchor: middle; fill: #555; }
+#search, #matched { text-anchor: end; }
+#search, #unzoom { cursor: pointer; }
+.hide { display: none; }
+g.f:hover rect { stroke: #000; stroke-width: 0.5; cursor: pointer; }
+g.parent { opacity: 0.5; }
+</style>
+<script type="text/ecmascript"><![CDATA[
+var width = 1200, xpad = 10, fontSize = 12, minWidth = 0.1, total = 497;
+"use strict";
+// Embedded in the SVG by svg.go. Variables injected from outside: width, xpad, fontSize, minWidth, total.
+// Each frame is <g class="f" data-n=name data-s=start offset data-v=value data-d=depth>.
+var frames, details, unzoomBtn, searchBtn, matchedTxt, curTerm = "";
+
+function init() {
+  frames = Array.prototype.slice.call(document.querySelectorAll("g.f"));
+  details = document.getElementById("details");
+  unzoomBtn = document.getElementById("unzoom");
+  searchBtn = document.getElementById("search");
+  matchedTxt = document.getElementById("matched");
+  frames.forEach(function (g) {
+    g.addEventListener("click", function () { zoom(g); });
+    g.addEventListener("mouseover", function () {
+      details.textContent = g.querySelector("title").textContent;
+    });
+    g.addEventListener("mouseout", function () { details.textContent = " "; });
+  });
+  unzoomBtn.addEventListener("click", unzoom);
+  searchBtn.addEventListener("click", function () {
+    if (curTerm) resetSearch(); else search();
+  });
+  window.addEventListener("keydown", function (e) {
+    if (e.key === "Escape") { unzoom(); resetSearch(); }
+    else if ((e.ctrlKey || e.metaKey) && e.key === "f") { e.preventDefault(); search(); }
+  });
+}
+
+function num(g, k) { return +g.getAttribute("data-" + k); }
+
+// The same truncation as fitText in svg.go.
+function fit(g) {
+  var r = g.querySelector("rect"), t = g.querySelector("text");
+  var w = +r.getAttribute("width"), name = g.getAttribute("data-n");
+  var m = Math.floor((w - 6) / (fontSize * 0.59));
+  t.setAttribute("x", (+r.getAttribute("x") + 3).toFixed(2));
+  t.textContent = m < 3 ? "" : (name.length <= m ? name : name.substring(0, m - 2) + "..");
+}
+
+// Lay out again with the value range [s0, s0+v0) as the view; frames shallower than d0 are ancestors
+// of the zoomed node and drawn translucent.
+function layout(s0, v0, d0) {
+  var scale = (width - 2 * xpad) / v0;
+  frames.forEach(function (g) {
+    var s = num(g, "s"), v = num(g, "v");
+    var a = Math.max(s, s0), b = Math.min(s + v, s0 + v0);
+    if (b <= a || (b - a) * scale < minWidth) { g.style.display = "none"; return; }
+    g.style.display = "";
+    var r = g.querySelector("rect");
+    r.setAttribute("x", (xpad + (a - s0) * scale).toFixed(2));
+    r.setAttribute("width", ((b - a) * scale).toFixed(2));
+    if (num(g, "d") < d0) g.classList.add("parent"); else g.classList.remove("parent");
+    fit(g);
+  });
+}
+
+function zoom(g) {
+  layout(num(g, "s"), num(g, "v"), num(g, "d"));
+  unzoomBtn.classList.remove("hide");
+}
+
+function unzoom() {
+  layout(0, total, 0);
+  unzoomBtn.classList.add("hide");
+}
+
+function resetSearch() {
+  frames.forEach(function (g) {
+    var r = g.querySelector("rect");
+    r.setAttribute("fill", r.getAttribute("data-c"));
+  });
+  curTerm = "";
+  searchBtn.textContent = "Search";
+  matchedTxt.textContent = " ";
+}
+
+function search() {
+  var term = prompt("Search (regular expression):", curTerm);
+  if (term === null) return;
+  resetSearch();
+  if (!term) return;
+  var re;
+  try { re = new RegExp(term); } catch (e) { alert("Invalid regex: " + e.message); return; }
+  var iv = [];
+  frames.forEach(function (g) {
+    if (!re.test(g.getAttribute("data-n"))) return;
+    g.querySelector("rect").setAttribute("fill", "rgb(230,0,230)");
+    iv.push([num(g, "s"), num(g, "s") + num(g, "v")]);
+  });
+  // Merge overlapping ranges, so a match in both an ancestor and a descendant is not counted twice.
+  iv.sort(function (a, b) { return a[0] - b[0]; });
+  var sum = 0, end = -1;
+  iv.forEach(function (x) {
+    if (x[0] >= end) { sum += x[1] - x[0]; end = x[1]; }
+    else if (x[1] > end) { sum += x[1] - end; end = x[1]; }
+  });
+  curTerm = term;
+  searchBtn.textContent = "Reset Search";
+  matchedTxt.textContent = "Matched: " + (100 * sum / total).toFixed(2) + "%";
+}
+]]></script>
+<rect x="0" y="0" width="1200" height="760" fill="url(#bg)"/>
+<text id="title" x="600.0" y="24.0">On-CPU: tsdemo.ts oncpu</text>
+<text id="subtitle" x="600.0" y="42.0">Total: 497 samples ≈ 5.02s CPU @ 99Hz</text>
+<text id="unzoom" class="hide" x="10.0" y="24.0">Reset Zoom</text>
+<text id="search" x="1190.0" y="24.0">Search</text>
+<text id="details" x="10.0" y="748.0"> </text>
+<text id="matched" x="1190.0" y="748.0"> </text>
+<g id="frames" data-type="oncpu" data-unit="samples" data-freq="99">
+<g class="f" data-n="all" data-s="0" data-v="497" data-d="0" data-k="p"><title>all (497 samples ≈ 5.02s CPU, 100.00%)</title><rect x="10.00" y="710.0" width="1180.00" height="15.0" rx="2" fill="rgb(209,209,209)" data-c="rgb(209,209,209)"/><text x="13.00" y="721.5">all</text></g>
+<g class="f" data-n="MainThread" data-s="0" data-v="497" data-d="1"><title>MainThread (497 samples ≈ 5.02s CPU, 100.00%)</title><rect x="10.00" y="694.0" width="1180.00" height="15.0" rx="2" fill="rgb(211,97,44)" data-c="rgb(211,97,44)"/><text x="13.00" y="705.5">MainThread</text></g>
+<g class="f" data-n="V8Worker" data-s="0" data-v="2" data-d="2"><title>V8Worker (2 samples ≈ 20.202ms CPU, 0.40%)</title><rect x="10.00" y="678.0" width="4.75" height="15.0" rx="2" fill="rgb(206,104,54)" data-c="rgb(206,104,54)"/><text x="13.00" y="689.5"></text></g>
+<g class="f" data-n="thread_start" data-s="0" data-v="2" data-d="3"><title>thread_start (2 samples ≈ 20.202ms CPU, 0.40%)</title><rect x="10.00" y="662.0" width="4.75" height="15.0" rx="2" fill="rgb(226,72,29)" data-c="rgb(226,72,29)"/><text x="13.00" y="673.5"></text></g>
+<g class="f" data-n="start_thread" data-s="0" data-v="2" data-d="4"><title>start_thread (2 samples ≈ 20.202ms CPU, 0.40%)</title><rect x="10.00" y="646.0" width="4.75" height="15.0" rx="2" fill="rgb(219,62,25)" data-c="rgb(219,62,25)"/><text x="13.00" y="657.5"></text></g>
+<g class="f" data-n="node::(anonymous namespace)::PlatformWorkerThread" data-s="0" data-v="2" data-d="5"><title>node::(anonymous namespace)::PlatformWorkerThread (2 samples ≈ 20.202ms CPU, 0.40%)</title><rect x="10.00" y="630.0" width="4.75" height="15.0" rx="2" fill="rgb(224,109,27)" data-c="rgb(224,109,27)"/><text x="13.00" y="641.5"></text></g>
+<g class="f" data-n="v8::platform::DefaultJobWorker::Run" data-s="0" data-v="2" data-d="6"><title>v8::platform::DefaultJobWorker::Run (2 samples ≈ 20.202ms CPU, 0.40%)</title><rect x="10.00" y="614.0" width="4.75" height="15.0" rx="2" fill="rgb(209,153,28)" data-c="rgb(209,153,28)"/><text x="13.00" y="625.5"></text></g>
+<g class="f" data-n="v8::internal::OptimizingCompileTaskExecutor::CompileTask::Run" data-s="0" data-v="1" data-d="7"><title>v8::internal::OptimizingCompileTaskExecutor::CompileTask::Run (1 samples ≈ 10.101ms CPU, 0.20%)</title><rect x="10.00" y="598.0" width="2.37" height="15.0" rx="2" fill="rgb(205,9,28)" data-c="rgb(205,9,28)"/><text x="13.00" y="609.5"></text></g>
+<g class="f" data-n="v8::internal::OptimizedCompilationJob::ExecuteJob" data-s="0" data-v="1" data-d="8"><title>v8::internal::OptimizedCompilationJob::ExecuteJob (1 samples ≈ 10.101ms CPU, 0.20%)</title><rect x="10.00" y="582.0" width="2.37" height="15.0" rx="2" fill="rgb(222,73,15)" data-c="rgb(222,73,15)"/><text x="13.00" y="593.5"></text></g>
+<g class="f" data-n="v8::internal::compiler::PipelineCompilationJob::ExecuteJobImpl" data-s="0" data-v="1" data-d="9"><title>v8::internal::compiler::PipelineCompilationJob::ExecuteJobImpl (1 samples ≈ 10.101ms CPU, 0.20%)</title><rect x="10.00" y="566.0" width="2.37" height="15.0" rx="2" fill="rgb(233,173,51)" data-c="rgb(233,173,51)"/><text x="13.00" y="577.5"></text></g>
+<g class="f" data-n="v8::internal::compiler::PipelineImpl::CreateGraph" data-s="0" data-v="1" data-d="10"><title>v8::internal::compiler::PipelineImpl::CreateGraph (1 samples ≈ 10.101ms CPU, 0.20%)</title><rect x="10.00" y="550.0" width="2.37" height="15.0" rx="2" fill="rgb(252,87,35)" data-c="rgb(252,87,35)"/><text x="13.00" y="561.5"></text></g>
+<g class="f" data-n="v8::internal::compiler::TryMakeRef&lt;v8::internal::BytecodeArray&gt;" data-s="0" data-v="1" data-d="11"><title>v8::internal::compiler::TryMakeRef&lt;v8::internal::BytecodeArray&gt; (1 samples ≈ 10.101ms CPU, 0.20%)</title><rect x="10.00" y="534.0" width="2.37" height="15.0" rx="2" fill="rgb(242,115,25)" data-c="rgb(242,115,25)"/><text x="13.00" y="545.5"></text></g>
+<g class="f" data-n="v8::internal::compiler::JSHeapBroker::TryGetOrCreateData" data-s="0" data-v="1" data-d="12"><title>v8::internal::compiler::JSHeapBroker::TryGetOrCreateData (1 samples ≈ 10.101ms CPU, 0.20%)</title><rect x="10.00" y="518.0" width="2.37" height="15.0" rx="2" fill="rgb(211,186,25)" data-c="rgb(211,186,25)"/><text x="13.00" y="529.5"></text></g>
+<g class="f" data-n="v8::internal::Heap::IsPendingAllocation" data-s="0" data-v="1" data-d="13"><title>v8::internal::Heap::IsPendingAllocation (1 samples ≈ 10.101ms CPU, 0.20%)</title><rect x="10.00" y="502.0" width="2.37" height="15.0" rx="2" fill="rgb(254,77,15)" data-c="rgb(254,77,15)"/><text x="13.00" y="513.5"></text></g>
+<g class="f" data-n="v8::internal::maglev::MaglevConcurrentDispatcher::JobTask::Run" data-s="1" data-v="1" data-d="7"><title>v8::internal::maglev::MaglevConcurrentDispatcher::JobTask::Run (1 samples ≈ 10.101ms CPU, 0.20%)</title><rect x="12.37" y="598.0" width="2.37" height="15.0" rx="2" fill="rgb(250,16,53)" data-c="rgb(250,16,53)"/><text x="15.37" y="609.5"></text></g>
+<g class="f" data-n="v8::internal::OptimizedCompilationJob::ExecuteJob" data-s="1" data-v="1" data-d="8"><title>v8::internal::OptimizedCompilationJob::ExecuteJob (1 samples ≈ 10.101ms CPU, 0.20%)</title><rect x="12.37" y="582.0" width="2.37" height="15.0" rx="2" fill="rgb(222,73,15)" data-c="rgb(222,73,15)"/><text x="15.37" y="593.5"></text></g>
+<g class="f" data-n="v8::internal::maglev::MaglevCompilationJob::ExecuteJobImpl" data-s="1" data-v="1" data-d="9"><title>v8::internal::maglev::MaglevCompilationJob::ExecuteJobImpl (1 samples ≈ 10.101ms CPU, 0.20%)</title><rect x="12.37" y="566.0" width="2.37" height="15.0" rx="2" fill="rgb(217,32,38)" data-c="rgb(217,32,38)"/><text x="15.37" y="577.5"></text></g>
+<g class="f" data-n="v8::internal::maglev::MaglevCompiler::Compile" data-s="1" data-v="1" data-d="10"><title>v8::internal::maglev::MaglevCompiler::Compile (1 samples ≈ 10.101ms CPU, 0.20%)</title><rect x="12.37" y="550.0" width="2.37" height="15.0" rx="2" fill="rgb(211,218,3)" data-c="rgb(211,218,3)"/><text x="15.37" y="561.5"></text></g>
+<g class="f" data-n="v8::internal::maglev::StraightForwardRegisterAllocator::StraightForwardRegisterAllocator" data-s="1" data-v="1" data-d="11"><title>v8::internal::maglev::StraightForwardRegisterAllocator::StraightForwardRegisterAllocator (1 samples ≈ 10.101ms CPU, 0.20%)</title><rect x="12.37" y="534.0" width="2.37" height="15.0" rx="2" fill="rgb(247,142,31)" data-c="rgb(247,142,31)"/><text x="15.37" y="545.5"></text></g>
+<g class="f" data-n="v8::internal::maglev::StraightForwardRegisterAllocator::AllocateRegisters" data-s="1" data-v="1" data-d="12"><title>v8::internal::maglev::StraightForwardRegisterAllocator::AllocateRegisters (1 samples ≈ 10.101ms CPU, 0.20%)</title><rect x="12.37" y="518.0" width="2.37" height="15.0" rx="2" fill="rgb(206,224,19)" data-c="rgb(206,224,19)"/><text x="15.37" y="529.5"></text></g>
+<g class="f" data-n="v8::internal::maglev::StraightForwardRegisterAllocator::AllocateNode" data-s="1" data-v="1" data-d="13"><title>v8::internal::maglev::StraightForwardRegisterAllocator::AllocateNode (1 samples ≈ 10.101ms CPU, 0.20%)</title><rect x="12.37" y="502.0" width="2.37" height="15.0" rx="2" fill="rgb(231,131,4)" data-c="rgb(231,131,4)"/><text x="15.37" y="513.5"></text></g>
+<g class="f" data-n="ts-worker" data-s="2" data-v="495" data-d="2"><title>ts-worker (495 samples ≈ 5s CPU, 99.60%)</title><rect x="14.75" y="678.0" width="1175.25" height="15.0" rx="2" fill="rgb(214,57,19)" data-c="rgb(214,57,19)"/><text x="17.75" y="689.5">ts-worker</text></g>
+<g class="f" data-n="thread_start" data-s="2" data-v="495" data-d="3"><title>thread_start (495 samples ≈ 5s CPU, 99.60%)</title><rect x="14.75" y="662.0" width="1175.25" height="15.0" rx="2" fill="rgb(226,72,29)" data-c="rgb(226,72,29)"/><text x="17.75" y="673.5">thread_start</text></g>
+<g class="f" data-n="start_thread" data-s="2" data-v="495" data-d="4"><title>start_thread (495 samples ≈ 5s CPU, 99.60%)</title><rect x="14.75" y="646.0" width="1175.25" height="15.0" rx="2" fill="rgb(219,62,25)" data-c="rgb(219,62,25)"/><text x="17.75" y="657.5">start_thread</text></g>
+<g class="f" data-n="node::worker::Worker::StartThread(v8::FunctionCallbackInfo&lt;v8::Value&gt; const&amp;)::{lambda(void*)#1}::_FUN" data-s="2" data-v="495" data-d="5"><title>node::worker::Worker::StartThread(v8::FunctionCallbackInfo&lt;v8::Value&gt; const&amp;)::{lambda(void*)#1}::_FUN (495 samples ≈ 5s CPU, 99.60%)</title><rect x="14.75" y="630.0" width="1175.25" height="15.0" rx="2" fill="rgb(244,79,42)" data-c="rgb(244,79,42)"/><text x="17.75" y="641.5">node::worker::Worker::StartThread(v8::FunctionCallbackInfo&lt;v8::Value&gt; const&amp;)::{lambda(void*)#1}::_FUN</text></g>
+<g class="f" data-n="node::worker::Worker::Run" data-s="2" data-v="495" data-d="6"><title>node::worker::Worker::Run (495 samples ≈ 5s CPU, 99.60%)</title><rect x="14.75" y="614.0" width="1175.25" height="15.0" rx="2" fill="rgb(220,29,51)" data-c="rgb(220,29,51)"/><text x="17.75" y="625.5">node::worker::Worker::Run</text></g>
+<g class="f" data-n="node::SpinEventLoopInternal" data-s="2" data-v="495" data-d="7"><title>node::SpinEventLoopInternal (495 samples ≈ 5s CPU, 99.60%)</title><rect x="14.75" y="598.0" width="1175.25" height="15.0" rx="2" fill="rgb(238,65,44)" data-c="rgb(238,65,44)"/><text x="17.75" y="609.5">node::SpinEventLoopInternal</text></g>
+<g class="f" data-n="uv_run" data-s="2" data-v="495" data-d="8"><title>uv_run (495 samples ≈ 5s CPU, 99.60%)</title><rect x="14.75" y="582.0" width="1175.25" height="15.0" rx="2" fill="rgb(253,71,25)" data-c="rgb(253,71,25)"/><text x="17.75" y="593.5">uv_run</text></g>
+<g class="f" data-n="uv__io_poll" data-s="2" data-v="495" data-d="9"><title>uv__io_poll (495 samples ≈ 5s CPU, 99.60%)</title><rect x="14.75" y="566.0" width="1175.25" height="15.0" rx="2" fill="rgb(217,174,29)" data-c="rgb(217,174,29)"/><text x="17.75" y="577.5">uv__io_poll</text></g>
+<g class="f" data-n="uv__async_io" data-s="2" data-v="495" data-d="10"><title>uv__async_io (495 samples ≈ 5s CPU, 99.60%)</title><rect x="14.75" y="550.0" width="1175.25" height="15.0" rx="2" fill="rgb(237,185,5)" data-c="rgb(237,185,5)"/><text x="17.75" y="561.5">uv__async_io</text></g>
+<g class="f" data-n="node::worker::MessagePort::OnMessage" data-s="2" data-v="495" data-d="11"><title>node::worker::MessagePort::OnMessage (495 samples ≈ 5s CPU, 99.60%)</title><rect x="14.75" y="534.0" width="1175.25" height="15.0" rx="2" fill="rgb(223,175,45)" data-c="rgb(223,175,45)"/><text x="17.75" y="545.5">node::worker::MessagePort::OnMessage</text></g>
+<g class="f" data-n="node::AsyncWrap::MakeCallback" data-s="2" data-v="495" data-d="12"><title>node::AsyncWrap::MakeCallback (495 samples ≈ 5s CPU, 99.60%)</title><rect x="14.75" y="518.0" width="1175.25" height="15.0" rx="2" fill="rgb(206,16,28)" data-c="rgb(206,16,28)"/><text x="17.75" y="529.5">node::AsyncWrap::MakeCallback</text></g>
+<g class="f" data-n="node::InternalMakeCallback" data-s="2" data-v="495" data-d="13"><title>node::InternalMakeCallback (495 samples ≈ 5s CPU, 99.60%)</title><rect x="14.75" y="502.0" width="1175.25" height="15.0" rx="2" fill="rgb(251,132,32)" data-c="rgb(251,132,32)"/><text x="17.75" y="513.5">node::InternalMakeCallback</text></g>
+<g class="f" data-n="node::InternalCallbackScope::Close" data-s="2" data-v="495" data-d="14"><title>node::InternalCallbackScope::Close (495 samples ≈ 5s CPU, 99.60%)</title><rect x="14.75" y="486.0" width="1175.25" height="15.0" rx="2" fill="rgb(246,186,34)" data-c="rgb(246,186,34)"/><text x="17.75" y="497.5">node::InternalCallbackScope::Close</text></g>
+<g class="f" data-n="v8::internal::MicrotaskQueue::PerformCheckpoint" data-s="2" data-v="495" data-d="15"><title>v8::internal::MicrotaskQueue::PerformCheckpoint (495 samples ≈ 5s CPU, 99.60%)</title><rect x="14.75" y="470.0" width="1175.25" height="15.0" rx="2" fill="rgb(233,207,44)" data-c="rgb(233,207,44)"/><text x="17.75" y="481.5">v8::internal::MicrotaskQueue::PerformCheckpoint</text></g>
+<g class="f" data-n="v8::internal::MicrotaskQueue::RunMicrotasks" data-s="2" data-v="495" data-d="16"><title>v8::internal::MicrotaskQueue::RunMicrotasks (495 samples ≈ 5s CPU, 99.60%)</title><rect x="14.75" y="454.0" width="1175.25" height="15.0" rx="2" fill="rgb(245,97,48)" data-c="rgb(245,97,48)"/><text x="17.75" y="465.5">v8::internal::MicrotaskQueue::RunMicrotasks</text></g>
+<g class="f" data-n="v8::internal::Execution::TryRunMicrotasks" data-s="2" data-v="495" data-d="17"><title>v8::internal::Execution::TryRunMicrotasks (495 samples ≈ 5s CPU, 99.60%)</title><rect x="14.75" y="438.0" width="1175.25" height="15.0" rx="2" fill="rgb(222,80,20)" data-c="rgb(222,80,20)"/><text x="17.75" y="449.5">v8::internal::Execution::TryRunMicrotasks</text></g>
+<g class="f" data-n="v8::internal::(anonymous namespace)::Invoke" data-s="2" data-v="495" data-d="18"><title>v8::internal::(anonymous namespace)::Invoke (495 samples ≈ 5s CPU, 99.60%)</title><rect x="14.75" y="422.0" width="1175.25" height="15.0" rx="2" fill="rgb(218,214,25)" data-c="rgb(218,214,25)"/><text x="17.75" y="433.5">v8::internal::(anonymous namespace)::Invoke</text></g>
+<g class="f" data-n="Builtins_JSRunMicrotasksEntry" data-s="2" data-v="495" data-d="19"><title>Builtins_JSRunMicrotasksEntry (495 samples ≈ 5s CPU, 99.60%)</title><rect x="14.75" y="406.0" width="1175.25" height="15.0" rx="2" fill="rgb(213,172,51)" data-c="rgb(213,172,51)"/><text x="17.75" y="417.5">Builtins_JSRunMicrotasksEntry</text></g>
+<g class="f" data-n="Builtins_RunMicrotasks" data-s="2" data-v="495" data-d="20"><title>Builtins_RunMicrotasks (495 samples ≈ 5s CPU, 99.60%)</title><rect x="14.75" y="390.0" width="1175.25" height="15.0" rx="2" fill="rgb(245,87,49)" data-c="rgb(245,87,49)"/><text x="17.75" y="401.5">Builtins_RunMicrotasks</text></g>
+<g class="f" data-n="Builtins_PromiseFulfillReactionJob" data-s="2" data-v="495" data-d="21"><title>Builtins_PromiseFulfillReactionJob (495 samples ≈ 5s CPU, 99.60%)</title><rect x="14.75" y="374.0" width="1175.25" height="15.0" rx="2" fill="rgb(213,115,9)" data-c="rgb(213,115,9)"/><text x="17.75" y="385.5">Builtins_PromiseFulfillReactionJob</text></g>
+<g class="f" data-n="Builtins_AsyncFunctionAwaitResolveClosure" data-s="2" data-v="495" data-d="22"><title>Builtins_AsyncFunctionAwaitResolveClosure (495 samples ≈ 5s CPU, 99.60%)</title><rect x="14.75" y="358.0" width="1175.25" height="15.0" rx="2" fill="rgb(253,123,51)" data-c="rgb(253,123,51)"/><text x="17.75" y="369.5">Builtins_AsyncFunctionAwaitResolveClosure</text></g>
+<g class="f" data-n="JS:~run node:internal/modules/esm/module_job:550:12" data-s="2" data-v="495" data-d="23" data-k="j"><title>JS:~run node:internal/modules/esm/module_job:550:12 (495 samples ≈ 5s CPU, 99.60%)</title><rect x="14.75" y="342.0" width="1175.25" height="15.0" rx="2" fill="rgb(80,234,80)" data-c="rgb(80,234,80)"/><text x="17.75" y="353.5">JS:~run node:internal/modules/esm/module_job:550:12</text></g>
+<g class="f" data-n="Builtins_CallApiCallbackGeneric" data-s="2" data-v="495" data-d="24"><title>Builtins_CallApiCallbackGeneric (495 samples ≈ 5s CPU, 99.60%)</title><rect x="14.75" y="326.0" width="1175.25" height="15.0" rx="2" fill="rgb(245,211,43)" data-c="rgb(245,211,43)"/><text x="17.75" y="337.5">Builtins_CallApiCallbackGeneric</text></g>
+<g class="f" data-n="node::loader::ModuleWrap::Evaluate" data-s="2" data-v="495" data-d="25"><title>node::loader::ModuleWrap::Evaluate (495 samples ≈ 5s CPU, 99.60%)</title><rect x="14.75" y="310.0" width="1175.25" height="15.0" rx="2" fill="rgb(244,40,7)" data-c="rgb(244,40,7)"/><text x="17.75" y="321.5">node::loader::ModuleWrap::Evaluate</text></g>
+<g class="f" data-n="v8::Module::Evaluate" data-s="2" data-v="495" data-d="26"><title>v8::Module::Evaluate (495 samples ≈ 5s CPU, 99.60%)</title><rect x="14.75" y="294.0" width="1175.25" height="15.0" rx="2" fill="rgb(213,104,31)" data-c="rgb(213,104,31)"/><text x="17.75" y="305.5">v8::Module::Evaluate</text></g>
+<g class="f" data-n="v8::internal::SourceTextModule::Evaluate" data-s="2" data-v="495" data-d="27"><title>v8::internal::SourceTextModule::Evaluate (495 samples ≈ 5s CPU, 99.60%)</title><rect x="14.75" y="278.0" width="1175.25" height="15.0" rx="2" fill="rgb(227,121,28)" data-c="rgb(227,121,28)"/><text x="17.75" y="289.5">v8::internal::SourceTextModule::Evaluate</text></g>
+<g class="f" data-n="v8::internal::SourceTextModule::InnerModuleEvaluation" data-s="2" data-v="495" data-d="28"><title>v8::internal::SourceTextModule::InnerModuleEvaluation (495 samples ≈ 5s CPU, 99.60%)</title><rect x="14.75" y="262.0" width="1175.25" height="15.0" rx="2" fill="rgb(211,213,54)" data-c="rgb(211,213,54)"/><text x="17.75" y="273.5">v8::internal::SourceTextModule::InnerModuleEvaluation</text></g>
+<g class="f" data-n="v8::internal::SourceTextModule::ExecuteModule" data-s="2" data-v="495" data-d="29"><title>v8::internal::SourceTextModule::ExecuteModule (495 samples ≈ 5s CPU, 99.60%)</title><rect x="14.75" y="246.0" width="1175.25" height="15.0" rx="2" fill="rgb(230,209,31)" data-c="rgb(230,209,31)"/><text x="17.75" y="257.5">v8::internal::SourceTextModule::ExecuteModule</text></g>
+<g class="f" data-n="v8::internal::Execution::TryCall" data-s="2" data-v="495" data-d="30"><title>v8::internal::Execution::TryCall (495 samples ≈ 5s CPU, 99.60%)</title><rect x="14.75" y="230.0" width="1175.25" height="15.0" rx="2" fill="rgb(205,211,40)" data-c="rgb(205,211,40)"/><text x="17.75" y="241.5">v8::internal::Execution::TryCall</text></g>
+<g class="f" data-n="v8::internal::(anonymous namespace)::Invoke" data-s="2" data-v="495" data-d="31"><title>v8::internal::(anonymous namespace)::Invoke (495 samples ≈ 5s CPU, 99.60%)</title><rect x="14.75" y="214.0" width="1175.25" height="15.0" rx="2" fill="rgb(218,214,25)" data-c="rgb(218,214,25)"/><text x="17.75" y="225.5">v8::internal::(anonymous namespace)::Invoke</text></g>
+<g class="f" data-n="Builtins_JSEntry" data-s="2" data-v="495" data-d="32"><title>Builtins_JSEntry (495 samples ≈ 5s CPU, 99.60%)</title><rect x="14.75" y="198.0" width="1175.25" height="15.0" rx="2" fill="rgb(253,13,6)" data-c="rgb(253,13,6)"/><text x="17.75" y="209.5">Builtins_JSEntry</text></g>
+<g class="f" data-n="Builtins_JSEntryTrampoline" data-s="2" data-v="495" data-d="33"><title>Builtins_JSEntryTrampoline (495 samples ≈ 5s CPU, 99.60%)</title><rect x="14.75" y="182.0" width="1175.25" height="15.0" rx="2" fill="rgb(228,31,38)" data-c="rgb(228,31,38)"/><text x="17.75" y="193.5">Builtins_JSEntryTrampoline</text></g>
+<g class="f" data-n="Builtins_GeneratorPrototypeNext" data-s="2" data-v="495" data-d="34"><title>Builtins_GeneratorPrototypeNext (495 samples ≈ 5s CPU, 99.60%)</title><rect x="14.75" y="166.0" width="1175.25" height="15.0" rx="2" fill="rgb(205,114,10)" data-c="rgb(205,114,10)"/><text x="17.75" y="177.5">Builtins_GeneratorPrototypeNext</text></g>
+<g class="f" data-n="Script:~ file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:1:1" data-s="2" data-v="495" data-d="35" data-k="j"><title>Script:~ file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:1:1 (495 samples ≈ 5s CPU, 99.60%)</title><rect x="14.75" y="150.0" width="1175.25" height="15.0" rx="2" fill="rgb(83,217,83)" data-c="rgb(83,217,83)"/><text x="17.75" y="161.5">Script:~ file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:1:1</text></g>
+<g class="f" data-n="JS:~runRole file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:218:17" data-s="2" data-v="495" data-d="36" data-k="j"><title>JS:~runRole file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:218:17 (495 samples ≈ 5s CPU, 99.60%)</title><rect x="14.75" y="134.0" width="1175.25" height="15.0" rx="2" fill="rgb(89,204,89)" data-c="rgb(89,204,89)"/><text x="17.75" y="145.5">JS:~runRole file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:218:17</text></g>
+<g class="f" data-n="JS:*workerLoop file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:82:20" data-s="2" data-v="284" data-d="37" data-k="j"><title>JS:*workerLoop file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:82:20 (284 samples ≈ 2.869s CPU, 57.14%)</title><rect x="14.75" y="118.0" width="674.29" height="15.0" rx="2" fill="rgb(98,203,98)" data-c="rgb(98,203,98)"/><text x="17.75" y="129.5">JS:*workerLoop file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:82:20</text></g>
+<g class="f" data-n="JS:+&#39;pathAOuter file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:77:20" data-s="2" data-v="187" data-d="38" data-k="j"><title>JS:+&#39;pathAOuter file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:77:20 (187 samples ≈ 1.889s CPU, 37.63%)</title><rect x="14.75" y="102.0" width="443.98" height="15.0" rx="2" fill="rgb(108,221,108)" data-c="rgb(108,221,108)"/><text x="17.75" y="113.5">JS:+&#39;pathAOuter file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:..</text></g>
+<g class="f" data-n="JS:+&#39;pathAMiddle file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:76:21" data-s="2" data-v="187" data-d="39" data-k="j"><title>JS:+&#39;pathAMiddle file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:76:21 (187 samples ≈ 1.889s CPU, 37.63%)</title><rect x="14.75" y="86.0" width="443.98" height="15.0" rx="2" fill="rgb(71,201,71)" data-c="rgb(71,201,71)"/><text x="17.75" y="97.5">JS:+&#39;pathAMiddle file:///home/vboxuser/ufg/tsdemo/tsdemo.ts..</text></g>
+<g class="f" data-n="JS:+&#39;pathALeaf file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:75:19" data-s="2" data-v="187" data-d="40" data-k="j"><title>JS:+&#39;pathALeaf file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:75:19 (187 samples ≈ 1.889s CPU, 37.63%)</title><rect x="14.75" y="70.0" width="443.98" height="15.0" rx="2" fill="rgb(78,249,78)" data-c="rgb(78,249,78)"/><text x="17.75" y="81.5">JS:+&#39;pathALeaf file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:7..</text></g>
+<g class="f" data-n="JS:*&#39;spin file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:67:14" data-s="2" data-v="187" data-d="41" data-k="j"><title>JS:*&#39;spin file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:67:14 (187 samples ≈ 1.889s CPU, 37.63%)</title><rect x="14.75" y="54.0" width="443.98" height="15.0" rx="2" fill="rgb(97,217,97)" data-c="rgb(97,217,97)"/><text x="17.75" y="65.5">JS:*&#39;spin file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:67:14</text></g>
+<g class="f" data-n="JS:+&#39;pathBOuter file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:80:20" data-s="189" data-v="97" data-d="38" data-k="j"><title>JS:+&#39;pathBOuter file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:80:20 (97 samples ≈ 979.798ms CPU, 19.52%)</title><rect x="458.73" y="102.0" width="230.30" height="15.0" rx="2" fill="rgb(103,241,103)" data-c="rgb(103,241,103)"/><text x="461.73" y="113.5">JS:+&#39;pathBOuter file:///home/..</text></g>
+<g class="f" data-n="JS:+&#39;pathBMiddle file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:79:21" data-s="189" data-v="97" data-d="39" data-k="j"><title>JS:+&#39;pathBMiddle file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:79:21 (97 samples ≈ 979.798ms CPU, 19.52%)</title><rect x="458.73" y="86.0" width="230.30" height="15.0" rx="2" fill="rgb(102,246,102)" data-c="rgb(102,246,102)"/><text x="461.73" y="97.5">JS:+&#39;pathBMiddle file:///home..</text></g>
+<g class="f" data-n="JS:+&#39;pathBLeaf file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:78:19" data-s="189" data-v="97" data-d="40" data-k="j"><title>JS:+&#39;pathBLeaf file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:78:19 (97 samples ≈ 979.798ms CPU, 19.52%)</title><rect x="458.73" y="70.0" width="230.30" height="15.0" rx="2" fill="rgb(105,246,105)" data-c="rgb(105,246,105)"/><text x="461.73" y="81.5">JS:+&#39;pathBLeaf file:///home/v..</text></g>
+<g class="f" data-n="JS:*&#39;spin file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:67:14" data-s="189" data-v="97" data-d="41" data-k="j"><title>JS:*&#39;spin file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:67:14 (97 samples ≈ 979.798ms CPU, 19.52%)</title><rect x="458.73" y="54.0" width="230.30" height="15.0" rx="2" fill="rgb(97,217,97)" data-c="rgb(97,217,97)"/><text x="461.73" y="65.5">JS:*&#39;spin file:///home/vboxus..</text></g>
+<g class="f" data-n="JS:+workerLoop file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:82:20" data-s="286" data-v="92" data-d="37" data-k="j"><title>JS:+workerLoop file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:82:20 (92 samples ≈ 929.293ms CPU, 18.51%)</title><rect x="689.03" y="118.0" width="218.43" height="15.0" rx="2" fill="rgb(57,210,57)" data-c="rgb(57,210,57)"/><text x="692.03" y="129.5">JS:+workerLoop file:///home/..</text></g>
+<g class="f" data-n="JS:+&#39;pathAOuter file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:77:20" data-s="286" data-v="62" data-d="38" data-k="j"><title>JS:+&#39;pathAOuter file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:77:20 (62 samples ≈ 626.263ms CPU, 12.47%)</title><rect x="689.03" y="102.0" width="147.20" height="15.0" rx="2" fill="rgb(108,221,108)" data-c="rgb(108,221,108)"/><text x="692.03" y="113.5">JS:+&#39;pathAOuter f..</text></g>
+<g class="f" data-n="JS:+&#39;pathAMiddle file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:76:21" data-s="286" data-v="62" data-d="39" data-k="j"><title>JS:+&#39;pathAMiddle file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:76:21 (62 samples ≈ 626.263ms CPU, 12.47%)</title><rect x="689.03" y="86.0" width="147.20" height="15.0" rx="2" fill="rgb(71,201,71)" data-c="rgb(71,201,71)"/><text x="692.03" y="97.5">JS:+&#39;pathAMiddle ..</text></g>
+<g class="f" data-n="JS:+&#39;pathALeaf file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:75:19" data-s="286" data-v="62" data-d="40" data-k="j"><title>JS:+&#39;pathALeaf file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:75:19 (62 samples ≈ 626.263ms CPU, 12.47%)</title><rect x="689.03" y="70.0" width="147.20" height="15.0" rx="2" fill="rgb(78,249,78)" data-c="rgb(78,249,78)"/><text x="692.03" y="81.5">JS:+&#39;pathALeaf fi..</text></g>
+<g class="f" data-n="JS:*&#39;spin file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:67:14" data-s="286" data-v="62" data-d="41" data-k="j"><title>JS:*&#39;spin file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:67:14 (62 samples ≈ 626.263ms CPU, 12.47%)</title><rect x="689.03" y="54.0" width="147.20" height="15.0" rx="2" fill="rgb(97,217,97)" data-c="rgb(97,217,97)"/><text x="692.03" y="65.5">JS:*&#39;spin file://..</text></g>
+<g class="f" data-n="JS:+&#39;pathBOuter file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:80:20" data-s="348" data-v="30" data-d="38" data-k="j"><title>JS:+&#39;pathBOuter file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:80:20 (30 samples ≈ 303.03ms CPU, 6.04%)</title><rect x="836.24" y="102.0" width="71.23" height="15.0" rx="2" fill="rgb(103,241,103)" data-c="rgb(103,241,103)"/><text x="839.24" y="113.5">JS:+&#39;pa..</text></g>
+<g class="f" data-n="JS:+&#39;pathBMiddle file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:79:21" data-s="348" data-v="30" data-d="39" data-k="j"><title>JS:+&#39;pathBMiddle file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:79:21 (30 samples ≈ 303.03ms CPU, 6.04%)</title><rect x="836.24" y="86.0" width="71.23" height="15.0" rx="2" fill="rgb(102,246,102)" data-c="rgb(102,246,102)"/><text x="839.24" y="97.5">JS:+&#39;pa..</text></g>
+<g class="f" data-n="JS:+&#39;pathBLeaf file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:78:19" data-s="348" data-v="30" data-d="40" data-k="j"><title>JS:+&#39;pathBLeaf file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:78:19 (30 samples ≈ 303.03ms CPU, 6.04%)</title><rect x="836.24" y="70.0" width="71.23" height="15.0" rx="2" fill="rgb(105,246,105)" data-c="rgb(105,246,105)"/><text x="839.24" y="81.5">JS:+&#39;pa..</text></g>
+<g class="f" data-n="JS:*&#39;spin file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:67:14" data-s="348" data-v="30" data-d="41" data-k="j"><title>JS:*&#39;spin file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:67:14 (30 samples ≈ 303.03ms CPU, 6.04%)</title><rect x="836.24" y="54.0" width="71.23" height="15.0" rx="2" fill="rgb(97,217,97)" data-c="rgb(97,217,97)"/><text x="839.24" y="65.5">JS:*&#39;sp..</text></g>
+<g class="f" data-n="JS:~workerLoop file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:82:20" data-s="378" data-v="119" data-d="37" data-k="j"><title>JS:~workerLoop file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:82:20 (119 samples ≈ 1.202s CPU, 23.94%)</title><rect x="907.46" y="118.0" width="282.54" height="15.0" rx="2" fill="rgb(51,219,51)" data-c="rgb(51,219,51)"/><text x="910.46" y="129.5">JS:~workerLoop file:///home/vboxuser/..</text></g>
+<g class="f" data-n="JS:+&#39;pathAOuter file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:77:20" data-s="378" data-v="45" data-d="38" data-k="j"><title>JS:+&#39;pathAOuter file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:77:20 (45 samples ≈ 454.545ms CPU, 9.05%)</title><rect x="907.46" y="102.0" width="106.84" height="15.0" rx="2" fill="rgb(108,221,108)" data-c="rgb(108,221,108)"/><text x="910.46" y="113.5">JS:+&#39;pathAOu..</text></g>
+<g class="f" data-n="JS:+&#39;pathAMiddle file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:76:21" data-s="378" data-v="45" data-d="39" data-k="j"><title>JS:+&#39;pathAMiddle file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:76:21 (45 samples ≈ 454.545ms CPU, 9.05%)</title><rect x="907.46" y="86.0" width="106.84" height="15.0" rx="2" fill="rgb(71,201,71)" data-c="rgb(71,201,71)"/><text x="910.46" y="97.5">JS:+&#39;pathAMi..</text></g>
+<g class="f" data-n="JS:+&#39;pathALeaf file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:75:19" data-s="378" data-v="45" data-d="40" data-k="j"><title>JS:+&#39;pathALeaf file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:75:19 (45 samples ≈ 454.545ms CPU, 9.05%)</title><rect x="907.46" y="70.0" width="106.84" height="15.0" rx="2" fill="rgb(78,249,78)" data-c="rgb(78,249,78)"/><text x="910.46" y="81.5">JS:+&#39;pathALe..</text></g>
+<g class="f" data-n="JS:*&#39;spin file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:67:14" data-s="378" data-v="45" data-d="41" data-k="j"><title>JS:*&#39;spin file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:67:14 (45 samples ≈ 454.545ms CPU, 9.05%)</title><rect x="907.46" y="54.0" width="106.84" height="15.0" rx="2" fill="rgb(97,217,97)" data-c="rgb(97,217,97)"/><text x="910.46" y="65.5">JS:*&#39;spin fi..</text></g>
+<g class="f" data-n="JS:+&#39;pathBOuter file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:80:20" data-s="423" data-v="24" data-d="38" data-k="j"><title>JS:+&#39;pathBOuter file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:80:20 (24 samples ≈ 242.424ms CPU, 4.83%)</title><rect x="1014.31" y="102.0" width="56.98" height="15.0" rx="2" fill="rgb(103,241,103)" data-c="rgb(103,241,103)"/><text x="1017.31" y="113.5">JS:+&#39;..</text></g>
+<g class="f" data-n="JS:+&#39;pathBMiddle file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:79:21" data-s="423" data-v="24" data-d="39" data-k="j"><title>JS:+&#39;pathBMiddle file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:79:21 (24 samples ≈ 242.424ms CPU, 4.83%)</title><rect x="1014.31" y="86.0" width="56.98" height="15.0" rx="2" fill="rgb(102,246,102)" data-c="rgb(102,246,102)"/><text x="1017.31" y="97.5">JS:+&#39;..</text></g>
+<g class="f" data-n="JS:+&#39;pathBLeaf file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:78:19" data-s="423" data-v="24" data-d="40" data-k="j"><title>JS:+&#39;pathBLeaf file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:78:19 (24 samples ≈ 242.424ms CPU, 4.83%)</title><rect x="1014.31" y="70.0" width="56.98" height="15.0" rx="2" fill="rgb(105,246,105)" data-c="rgb(105,246,105)"/><text x="1017.31" y="81.5">JS:+&#39;..</text></g>
+<g class="f" data-n="JS:*&#39;spin file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:67:14" data-s="423" data-v="24" data-d="41" data-k="j"><title>JS:*&#39;spin file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:67:14 (24 samples ≈ 242.424ms CPU, 4.83%)</title><rect x="1014.31" y="54.0" width="56.98" height="15.0" rx="2" fill="rgb(97,217,97)" data-c="rgb(97,217,97)"/><text x="1017.31" y="65.5">JS:*&#39;..</text></g>
+<g class="f" data-n="JS:~pathAOuter file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:77:20" data-s="447" data-v="34" data-d="38" data-k="j"><title>JS:~pathAOuter file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:77:20 (34 samples ≈ 343.434ms CPU, 6.84%)</title><rect x="1071.29" y="102.0" width="80.72" height="15.0" rx="2" fill="rgb(103,241,103)" data-c="rgb(103,241,103)"/><text x="1074.29" y="113.5">JS:~path..</text></g>
+<g class="f" data-n="JS:~pathAMiddle file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:76:21" data-s="447" data-v="34" data-d="39" data-k="j"><title>JS:~pathAMiddle file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:76:21 (34 samples ≈ 343.434ms CPU, 6.84%)</title><rect x="1071.29" y="86.0" width="80.72" height="15.0" rx="2" fill="rgb(52,239,52)" data-c="rgb(52,239,52)"/><text x="1074.29" y="97.5">JS:~path..</text></g>
+<g class="f" data-n="JS:~pathALeaf file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:75:19" data-s="447" data-v="34" data-d="40" data-k="j"><title>JS:~pathALeaf file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:75:19 (34 samples ≈ 343.434ms CPU, 6.84%)</title><rect x="1071.29" y="70.0" width="80.72" height="15.0" rx="2" fill="rgb(75,245,75)" data-c="rgb(75,245,75)"/><text x="1074.29" y="81.5">JS:~path..</text></g>
+<g class="f" data-n="JS:*&#39;spin file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:67:14" data-s="447" data-v="34" data-d="41" data-k="j"><title>JS:*&#39;spin file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:67:14 (34 samples ≈ 343.434ms CPU, 6.84%)</title><rect x="1071.29" y="54.0" width="80.72" height="15.0" rx="2" fill="rgb(97,217,97)" data-c="rgb(97,217,97)"/><text x="1074.29" y="65.5">JS:*&#39;spi..</text></g>
+<g class="f" data-n="JS:~pathBOuter file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:80:20" data-s="481" data-v="16" data-d="38" data-k="j"><title>JS:~pathBOuter file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:80:20 (16 samples ≈ 161.616ms CPU, 3.22%)</title><rect x="1152.01" y="102.0" width="37.99" height="15.0" rx="2" fill="rgb(69,233,69)" data-c="rgb(69,233,69)"/><text x="1155.01" y="113.5">JS..</text></g>
+<g class="f" data-n="JS:~pathBMiddle file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:79:21" data-s="481" data-v="16" data-d="39" data-k="j"><title>JS:~pathBMiddle file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:79:21 (16 samples ≈ 161.616ms CPU, 3.22%)</title><rect x="1152.01" y="86.0" width="37.99" height="15.0" rx="2" fill="rgb(95,212,95)" data-c="rgb(95,212,95)"/><text x="1155.01" y="97.5">JS..</text></g>
+<g class="f" data-n="JS:~pathBLeaf file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:78:19" data-s="481" data-v="16" data-d="40" data-k="j"><title>JS:~pathBLeaf file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:78:19 (16 samples ≈ 161.616ms CPU, 3.22%)</title><rect x="1152.01" y="70.0" width="37.99" height="15.0" rx="2" fill="rgb(109,215,109)" data-c="rgb(109,215,109)"/><text x="1155.01" y="81.5">JS..</text></g>
+<g class="f" data-n="JS:*&#39;spin file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:67:14" data-s="481" data-v="16" data-d="41" data-k="j"><title>JS:*&#39;spin file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:67:14 (16 samples ≈ 161.616ms CPU, 3.22%)</title><rect x="1152.01" y="54.0" width="37.99" height="15.0" rx="2" fill="rgb(97,217,97)" data-c="rgb(97,217,97)"/><text x="1155.01" y="65.5">JS..</text></g>
+</g>
+</svg>

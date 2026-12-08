@@ -1,0 +1,216 @@
+<?xml version="1.0" standalone="no"?>
+<svg version="1.1" xmlns="http://www.w3.org/2000/svg" width="1200" height="1112" viewBox="0 0 1200 1112" onload="init()">
+<defs><linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#eeeeee" offset="5%"/><stop stop-color="#eeeeb0" offset="95%"/></linearGradient></defs>
+<style type="text/css">
+text { font-family: Verdana, "PingFang SC", "Microsoft YaHei", sans-serif; font-size: 12px; fill: #000; }
+#title { text-anchor: middle; font-size: 17px; }
+#subtitle { text-anchor: middle; fill: #555; }
+#search, #matched { text-anchor: end; }
+#search, #unzoom { cursor: pointer; }
+.hide { display: none; }
+g.f:hover rect { stroke: #000; stroke-width: 0.5; cursor: pointer; }
+g.parent { opacity: 0.5; }
+</style>
+<script type="text/ecmascript"><![CDATA[
+var width = 1200, xpad = 10, fontSize = 12, minWidth = 0.1, total = 4945441530;
+"use strict";
+// Embedded in the SVG by svg.go. Variables injected from outside: width, xpad, fontSize, minWidth, total.
+// Each frame is <g class="f" data-n=name data-s=start offset data-v=value data-d=depth>.
+var frames, details, unzoomBtn, searchBtn, matchedTxt, curTerm = "";
+
+function init() {
+  frames = Array.prototype.slice.call(document.querySelectorAll("g.f"));
+  details = document.getElementById("details");
+  unzoomBtn = document.getElementById("unzoom");
+  searchBtn = document.getElementById("search");
+  matchedTxt = document.getElementById("matched");
+  frames.forEach(function (g) {
+    g.addEventListener("click", function () { zoom(g); });
+    g.addEventListener("mouseover", function () {
+      details.textContent = g.querySelector("title").textContent;
+    });
+    g.addEventListener("mouseout", function () { details.textContent = " "; });
+  });
+  unzoomBtn.addEventListener("click", unzoom);
+  searchBtn.addEventListener("click", function () {
+    if (curTerm) resetSearch(); else search();
+  });
+  window.addEventListener("keydown", function (e) {
+    if (e.key === "Escape") { unzoom(); resetSearch(); }
+    else if ((e.ctrlKey || e.metaKey) && e.key === "f") { e.preventDefault(); search(); }
+  });
+}
+
+function num(g, k) { return +g.getAttribute("data-" + k); }
+
+// The same truncation as fitText in svg.go.
+function fit(g) {
+  var r = g.querySelector("rect"), t = g.querySelector("text");
+  var w = +r.getAttribute("width"), name = g.getAttribute("data-n");
+  var m = Math.floor((w - 6) / (fontSize * 0.59));
+  t.setAttribute("x", (+r.getAttribute("x") + 3).toFixed(2));
+  t.textContent = m < 3 ? "" : (name.length <= m ? name : name.substring(0, m - 2) + "..");
+}
+
+// Lay out again with the value range [s0, s0+v0) as the view; frames shallower than d0 are ancestors
+// of the zoomed node and drawn translucent.
+function layout(s0, v0, d0) {
+  var scale = (width - 2 * xpad) / v0;
+  frames.forEach(function (g) {
+    var s = num(g, "s"), v = num(g, "v");
+    var a = Math.max(s, s0), b = Math.min(s + v, s0 + v0);
+    if (b <= a || (b - a) * scale < minWidth) { g.style.display = "none"; return; }
+    g.style.display = "";
+    var r = g.querySelector("rect");
+    r.setAttribute("x", (xpad + (a - s0) * scale).toFixed(2));
+    r.setAttribute("width", ((b - a) * scale).toFixed(2));
+    if (num(g, "d") < d0) g.classList.add("parent"); else g.classList.remove("parent");
+    fit(g);
+  });
+}
+
+function zoom(g) {
+  layout(num(g, "s"), num(g, "v"), num(g, "d"));
+  unzoomBtn.classList.remove("hide");
+}
+
+function unzoom() {
+  layout(0, total, 0);
+  unzoomBtn.classList.add("hide");
+}
+
+function resetSearch() {
+  frames.forEach(function (g) {
+    var r = g.querySelector("rect");
+    r.setAttribute("fill", r.getAttribute("data-c"));
+  });
+  curTerm = "";
+  searchBtn.textContent = "Search";
+  matchedTxt.textContent = " ";
+}
+
+function search() {
+  var term = prompt("Search (regular expression):", curTerm);
+  if (term === null) return;
+  resetSearch();
+  if (!term) return;
+  var re;
+  try { re = new RegExp(term); } catch (e) { alert("Invalid regex: " + e.message); return; }
+  var iv = [];
+  frames.forEach(function (g) {
+    if (!re.test(g.getAttribute("data-n"))) return;
+    g.querySelector("rect").setAttribute("fill", "rgb(230,0,230)");
+    iv.push([num(g, "s"), num(g, "s") + num(g, "v")]);
+  });
+  // Merge overlapping ranges, so a match in both an ancestor and a descendant is not counted twice.
+  iv.sort(function (a, b) { return a[0] - b[0]; });
+  var sum = 0, end = -1;
+  iv.forEach(function (x) {
+    if (x[0] >= end) { sum += x[1] - x[0]; end = x[1]; }
+    else if (x[1] > end) { sum += x[1] - end; end = x[1]; }
+  });
+  curTerm = term;
+  searchBtn.textContent = "Reset Search";
+  matchedTxt.textContent = "Matched: " + (100 * sum / total).toFixed(2) + "%";
+}
+]]></script>
+<rect x="0" y="0" width="1200" height="1112" fill="url(#bg)"/>
+<text id="title" x="600.0" y="24.0">Off-CPU: tsdemo.ts offcpu</text>
+<text id="subtitle" x="600.0" y="42.0">Total: 4.945s</text>
+<text id="unzoom" class="hide" x="10.0" y="24.0">Reset Zoom</text>
+<text id="search" x="1190.0" y="24.0">Search</text>
+<text id="details" x="10.0" y="1100.0"> </text>
+<text id="matched" x="1190.0" y="1100.0"> </text>
+<g id="frames" data-type="offcpu" data-unit="ns">
+<g class="f" data-n="all" data-s="0" data-v="4945441530" data-d="0" data-k="p"><title>all (4.945s, 100.00%)</title><rect x="10.00" y="1062.0" width="1180.00" height="15.0" rx="2" fill="rgb(209,209,209)" data-c="rgb(209,209,209)"/><text x="13.00" y="1073.5">all</text></g>
+<g class="f" data-n="MainThread" data-s="0" data-v="4945441530" data-d="1"><title>MainThread (4.945s, 100.00%)</title><rect x="10.00" y="1046.0" width="1180.00" height="15.0" rx="2" fill="rgb(115,145,246)" data-c="rgb(115,145,246)"/><text x="13.00" y="1057.5">MainThread</text></g>
+<g class="f" data-n="ts-sleeper" data-s="0" data-v="4945441530" data-d="2"><title>ts-sleeper (4.945s, 100.00%)</title><rect x="10.00" y="1030.0" width="1180.00" height="15.0" rx="2" fill="rgb(118,148,213)" data-c="rgb(118,148,213)"/><text x="13.00" y="1041.5">ts-sleeper</text></g>
+<g class="f" data-n="thread_start" data-s="0" data-v="4945441530" data-d="3"><title>thread_start (4.945s, 100.00%)</title><rect x="10.00" y="1014.0" width="1180.00" height="15.0" rx="2" fill="rgb(108,138,234)" data-c="rgb(108,138,234)"/><text x="13.00" y="1025.5">thread_start</text></g>
+<g class="f" data-n="start_thread" data-s="0" data-v="4945441530" data-d="4"><title>start_thread (4.945s, 100.00%)</title><rect x="10.00" y="998.0" width="1180.00" height="15.0" rx="2" fill="rgb(106,136,230)" data-c="rgb(106,136,230)"/><text x="13.00" y="1009.5">start_thread</text></g>
+<g class="f" data-n="node::worker::Worker::StartThread(v8::FunctionCallbackInfo&lt;v8::Value&gt; const&amp;)::{lambda(void*)#1}::_FUN" data-s="0" data-v="4945441530" data-d="5"><title>node::worker::Worker::StartThread(v8::FunctionCallbackInfo&lt;v8::Value&gt; const&amp;)::{lambda(void*)#1}::_FUN (4.945s, 100.00%)</title><rect x="10.00" y="982.0" width="1180.00" height="15.0" rx="2" fill="rgb(110,140,244)" data-c="rgb(110,140,244)"/><text x="13.00" y="993.5">node::worker::Worker::StartThread(v8::FunctionCallbackInfo&lt;v8::Value&gt; const&amp;)::{lambda(void*)#1}::_FUN</text></g>
+<g class="f" data-n="node::worker::Worker::Run" data-s="0" data-v="4945441530" data-d="6"><title>node::worker::Worker::Run (4.945s, 100.00%)</title><rect x="10.00" y="966.0" width="1180.00" height="15.0" rx="2" fill="rgb(97,127,252)" data-c="rgb(97,127,252)"/><text x="13.00" y="977.5">node::worker::Worker::Run</text></g>
+<g class="f" data-n="node::SpinEventLoopInternal" data-s="0" data-v="4945441530" data-d="7"><title>node::SpinEventLoopInternal (4.945s, 100.00%)</title><rect x="10.00" y="950.0" width="1180.00" height="15.0" rx="2" fill="rgb(107,137,246)" data-c="rgb(107,137,246)"/><text x="13.00" y="961.5">node::SpinEventLoopInternal</text></g>
+<g class="f" data-n="uv_run" data-s="0" data-v="4945441530" data-d="8"><title>uv_run (4.945s, 100.00%)</title><rect x="10.00" y="934.0" width="1180.00" height="15.0" rx="2" fill="rgb(108,138,230)" data-c="rgb(108,138,230)"/><text x="13.00" y="945.5">uv_run</text></g>
+<g class="f" data-n="uv__io_poll" data-s="0" data-v="4945441530" data-d="9"><title>uv__io_poll (4.945s, 100.00%)</title><rect x="10.00" y="918.0" width="1180.00" height="15.0" rx="2" fill="rgb(135,165,234)" data-c="rgb(135,165,234)"/><text x="13.00" y="929.5">uv__io_poll</text></g>
+<g class="f" data-n="uv__async_io" data-s="0" data-v="4945441530" data-d="10"><title>uv__async_io (4.945s, 100.00%)</title><rect x="10.00" y="902.0" width="1180.00" height="15.0" rx="2" fill="rgb(138,168,214)" data-c="rgb(138,168,214)"/><text x="13.00" y="913.5">uv__async_io</text></g>
+<g class="f" data-n="node::worker::MessagePort::OnMessage" data-s="0" data-v="4945441530" data-d="11"><title>node::worker::MessagePort::OnMessage (4.945s, 100.00%)</title><rect x="10.00" y="886.0" width="1180.00" height="15.0" rx="2" fill="rgb(135,165,247)" data-c="rgb(135,165,247)"/><text x="13.00" y="897.5">node::worker::MessagePort::OnMessage</text></g>
+<g class="f" data-n="node::AsyncWrap::MakeCallback" data-s="0" data-v="4945441530" data-d="12"><title>node::AsyncWrap::MakeCallback (4.945s, 100.00%)</title><rect x="10.00" y="870.0" width="1180.00" height="15.0" rx="2" fill="rgb(94,124,233)" data-c="rgb(94,124,233)"/><text x="13.00" y="881.5">node::AsyncWrap::MakeCallback</text></g>
+<g class="f" data-n="node::InternalMakeCallback" data-s="0" data-v="4945441530" data-d="13"><title>node::InternalMakeCallback (4.945s, 100.00%)</title><rect x="10.00" y="854.0" width="1180.00" height="15.0" rx="2" fill="rgb(124,154,236)" data-c="rgb(124,154,236)"/><text x="13.00" y="865.5">node::InternalMakeCallback</text></g>
+<g class="f" data-n="node::InternalCallbackScope::Close" data-s="0" data-v="4945441530" data-d="14"><title>node::InternalCallbackScope::Close (4.945s, 100.00%)</title><rect x="10.00" y="838.0" width="1180.00" height="15.0" rx="2" fill="rgb(138,168,237)" data-c="rgb(138,168,237)"/><text x="13.00" y="849.5">node::InternalCallbackScope::Close</text></g>
+<g class="f" data-n="v8::internal::MicrotaskQueue::PerformCheckpoint" data-s="0" data-v="4945441530" data-d="15"><title>v8::internal::MicrotaskQueue::PerformCheckpoint (4.945s, 100.00%)</title><rect x="10.00" y="822.0" width="1180.00" height="15.0" rx="2" fill="rgb(144,174,246)" data-c="rgb(144,174,246)"/><text x="13.00" y="833.5">v8::internal::MicrotaskQueue::PerformCheckpoint</text></g>
+<g class="f" data-n="v8::internal::MicrotaskQueue::RunMicrotasks" data-s="0" data-v="4945441530" data-d="16"><title>v8::internal::MicrotaskQueue::RunMicrotasks (4.945s, 100.00%)</title><rect x="10.00" y="806.0" width="1180.00" height="15.0" rx="2" fill="rgb(115,145,249)" data-c="rgb(115,145,249)"/><text x="13.00" y="817.5">v8::internal::MicrotaskQueue::RunMicrotasks</text></g>
+<g class="f" data-n="v8::internal::Execution::TryRunMicrotasks" data-s="0" data-v="4945441530" data-d="17"><title>v8::internal::Execution::TryRunMicrotasks (4.945s, 100.00%)</title><rect x="10.00" y="790.0" width="1180.00" height="15.0" rx="2" fill="rgb(110,140,226)" data-c="rgb(110,140,226)"/><text x="13.00" y="801.5">v8::internal::Execution::TryRunMicrotasks</text></g>
+<g class="f" data-n="v8::internal::(anonymous namespace)::Invoke" data-s="0" data-v="4945441530" data-d="18"><title>v8::internal::(anonymous namespace)::Invoke (4.945s, 100.00%)</title><rect x="10.00" y="774.0" width="1180.00" height="15.0" rx="2" fill="rgb(145,175,231)" data-c="rgb(145,175,231)"/><text x="13.00" y="785.5">v8::internal::(anonymous namespace)::Invoke</text></g>
+<g class="f" data-n="Builtins_JSRunMicrotasksEntry" data-s="0" data-v="4945441530" data-d="19"><title>Builtins_JSRunMicrotasksEntry (4.945s, 100.00%)</title><rect x="10.00" y="758.0" width="1180.00" height="15.0" rx="2" fill="rgb(134,164,252)" data-c="rgb(134,164,252)"/><text x="13.00" y="769.5">Builtins_JSRunMicrotasksEntry</text></g>
+<g class="f" data-n="Builtins_RunMicrotasks" data-s="0" data-v="4945441530" data-d="20"><title>Builtins_RunMicrotasks (4.945s, 100.00%)</title><rect x="10.00" y="742.0" width="1180.00" height="15.0" rx="2" fill="rgb(112,142,250)" data-c="rgb(112,142,250)"/><text x="13.00" y="753.5">Builtins_RunMicrotasks</text></g>
+<g class="f" data-n="Builtins_PromiseFulfillReactionJob" data-s="0" data-v="4945441530" data-d="21"><title>Builtins_PromiseFulfillReactionJob (4.945s, 100.00%)</title><rect x="10.00" y="726.0" width="1180.00" height="15.0" rx="2" fill="rgb(120,150,217)" data-c="rgb(120,150,217)"/><text x="13.00" y="737.5">Builtins_PromiseFulfillReactionJob</text></g>
+<g class="f" data-n="Builtins_AsyncFunctionAwaitResolveClosure" data-s="0" data-v="4945441530" data-d="22"><title>Builtins_AsyncFunctionAwaitResolveClosure (4.945s, 100.00%)</title><rect x="10.00" y="710.0" width="1180.00" height="15.0" rx="2" fill="rgb(122,152,251)" data-c="rgb(122,152,251)"/><text x="13.00" y="721.5">Builtins_AsyncFunctionAwaitResolveClosure</text></g>
+<g class="f" data-n="JS:~run node:internal/modules/esm/module_job:550:12" data-s="0" data-v="4945441530" data-d="23" data-k="j"><title>JS:~run node:internal/modules/esm/module_job:550:12 (4.945s, 100.00%)</title><rect x="10.00" y="694.0" width="1180.00" height="15.0" rx="2" fill="rgb(120,150,237)" data-c="rgb(120,150,237)"/><text x="13.00" y="705.5">JS:~run node:internal/modules/esm/module_job:550:12</text></g>
+<g class="f" data-n="Builtins_CallApiCallbackGeneric" data-s="0" data-v="4945441530" data-d="24"><title>Builtins_CallApiCallbackGeneric (4.945s, 100.00%)</title><rect x="10.00" y="678.0" width="1180.00" height="15.0" rx="2" fill="rgb(145,175,245)" data-c="rgb(145,175,245)"/><text x="13.00" y="689.5">Builtins_CallApiCallbackGeneric</text></g>
+<g class="f" data-n="node::loader::ModuleWrap::Evaluate" data-s="0" data-v="4945441530" data-d="25"><title>node::loader::ModuleWrap::Evaluate (4.945s, 100.00%)</title><rect x="10.00" y="662.0" width="1180.00" height="15.0" rx="2" fill="rgb(100,130,215)" data-c="rgb(100,130,215)"/><text x="13.00" y="673.5">node::loader::ModuleWrap::Evaluate</text></g>
+<g class="f" data-n="v8::Module::Evaluate" data-s="0" data-v="4945441530" data-d="26"><title>v8::Module::Evaluate (4.945s, 100.00%)</title><rect x="10.00" y="646.0" width="1180.00" height="15.0" rx="2" fill="rgb(117,147,235)" data-c="rgb(117,147,235)"/><text x="13.00" y="657.5">v8::Module::Evaluate</text></g>
+<g class="f" data-n="v8::internal::SourceTextModule::Evaluate" data-s="0" data-v="4945441530" data-d="27"><title>v8::internal::SourceTextModule::Evaluate (4.945s, 100.00%)</title><rect x="10.00" y="630.0" width="1180.00" height="15.0" rx="2" fill="rgb(121,151,233)" data-c="rgb(121,151,233)"/><text x="13.00" y="641.5">v8::internal::SourceTextModule::Evaluate</text></g>
+<g class="f" data-n="v8::internal::SourceTextModule::InnerModuleEvaluation" data-s="0" data-v="4945441530" data-d="28"><title>v8::internal::SourceTextModule::InnerModuleEvaluation (4.945s, 100.00%)</title><rect x="10.00" y="614.0" width="1180.00" height="15.0" rx="2" fill="rgb(145,175,254)" data-c="rgb(145,175,254)"/><text x="13.00" y="625.5">v8::internal::SourceTextModule::InnerModuleEvaluation</text></g>
+<g class="f" data-n="v8::internal::SourceTextModule::ExecuteModule" data-s="0" data-v="4945441530" data-d="29"><title>v8::internal::SourceTextModule::ExecuteModule (4.945s, 100.00%)</title><rect x="10.00" y="598.0" width="1180.00" height="15.0" rx="2" fill="rgb(144,174,235)" data-c="rgb(144,174,235)"/><text x="13.00" y="609.5">v8::internal::SourceTextModule::ExecuteModule</text></g>
+<g class="f" data-n="v8::internal::Execution::TryCall" data-s="0" data-v="4945441530" data-d="30"><title>v8::internal::Execution::TryCall (4.945s, 100.00%)</title><rect x="10.00" y="582.0" width="1180.00" height="15.0" rx="2" fill="rgb(145,175,242)" data-c="rgb(145,175,242)"/><text x="13.00" y="593.5">v8::internal::Execution::TryCall</text></g>
+<g class="f" data-n="v8::internal::(anonymous namespace)::Invoke" data-s="0" data-v="4945441530" data-d="31"><title>v8::internal::(anonymous namespace)::Invoke (4.945s, 100.00%)</title><rect x="10.00" y="566.0" width="1180.00" height="15.0" rx="2" fill="rgb(145,175,231)" data-c="rgb(145,175,231)"/><text x="13.00" y="577.5">v8::internal::(anonymous namespace)::Invoke</text></g>
+<g class="f" data-n="Builtins_JSEntry" data-s="0" data-v="4945441530" data-d="32"><title>Builtins_JSEntry (4.945s, 100.00%)</title><rect x="10.00" y="550.0" width="1180.00" height="15.0" rx="2" fill="rgb(93,123,215)" data-c="rgb(93,123,215)"/><text x="13.00" y="561.5">Builtins_JSEntry</text></g>
+<g class="f" data-n="Builtins_JSEntryTrampoline" data-s="0" data-v="4945441530" data-d="33"><title>Builtins_JSEntryTrampoline (4.945s, 100.00%)</title><rect x="10.00" y="534.0" width="1180.00" height="15.0" rx="2" fill="rgb(98,128,241)" data-c="rgb(98,128,241)"/><text x="13.00" y="545.5">Builtins_JSEntryTrampoline</text></g>
+<g class="f" data-n="Builtins_GeneratorPrototypeNext" data-s="0" data-v="4945441530" data-d="34"><title>Builtins_GeneratorPrototypeNext (4.945s, 100.00%)</title><rect x="10.00" y="518.0" width="1180.00" height="15.0" rx="2" fill="rgb(119,149,218)" data-c="rgb(119,149,218)"/><text x="13.00" y="529.5">Builtins_GeneratorPrototypeNext</text></g>
+<g class="f" data-n="Script:~ file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:1:1" data-s="0" data-v="4945441530" data-d="35" data-k="j"><title>Script:~ file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:1:1 (4.945s, 100.00%)</title><rect x="10.00" y="502.0" width="1180.00" height="15.0" rx="2" fill="rgb(123,153,224)" data-c="rgb(123,153,224)"/><text x="13.00" y="513.5">Script:~ file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:1:1</text></g>
+<g class="f" data-n="JS:~runRole file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:218:17" data-s="0" data-v="4945441530" data-d="36" data-k="j"><title>JS:~runRole file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:218:17 (4.945s, 100.00%)</title><rect x="10.00" y="486.0" width="1180.00" height="15.0" rx="2" fill="rgb(129,159,213)" data-c="rgb(129,159,213)"/><text x="13.00" y="497.5">JS:~runRole file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:218:17</text></g>
+<g class="f" data-n="JS:~sleeperLoop file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:96:21" data-s="0" data-v="4945441530" data-d="37" data-k="j"><title>JS:~sleeperLoop file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:96:21 (4.945s, 100.00%)</title><rect x="10.00" y="470.0" width="1180.00" height="15.0" rx="2" fill="rgb(93,123,242)" data-c="rgb(93,123,242)"/><text x="13.00" y="481.5">JS:~sleeperLoop file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:96:21</text></g>
+<g class="f" data-n="JS:^sleepAOuter file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:92:21" data-s="0" data-v="3282239181" data-d="38" data-k="j"><title>JS:^sleepAOuter file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:92:21 (3.282s, 66.37%)</title><rect x="10.00" y="454.0" width="783.15" height="15.0" rx="2" fill="rgb(109,139,252)" data-c="rgb(109,139,252)"/><text x="13.00" y="465.5">JS:^sleepAOuter file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:92:21</text></g>
+<g class="f" data-n="JS:^sleepAInner file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:91:21" data-s="0" data-v="3282239181" data-d="39" data-k="j"><title>JS:^sleepAInner file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:91:21 (3.282s, 66.37%)</title><rect x="10.00" y="438.0" width="783.15" height="15.0" rx="2" fill="rgb(98,128,239)" data-c="rgb(98,128,239)"/><text x="13.00" y="449.5">JS:^sleepAInner file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:91:21</text></g>
+<g class="f" data-n="JS:^sleepMs file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:28:17" data-s="0" data-v="3282239181" data-d="40" data-k="j"><title>JS:^sleepMs file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:28:17 (3.282s, 66.37%)</title><rect x="10.00" y="422.0" width="783.15" height="15.0" rx="2" fill="rgb(141,171,233)" data-c="rgb(141,171,233)"/><text x="13.00" y="433.5">JS:^sleepMs file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:28:17</text></g>
+<g class="f" data-n="Builtins_CEntry_Return1_ArgvOnStack_BuiltinExit" data-s="0" data-v="3282239181" data-d="41"><title>Builtins_CEntry_Return1_ArgvOnStack_BuiltinExit (3.282s, 66.37%)</title><rect x="10.00" y="406.0" width="783.15" height="15.0" rx="2" fill="rgb(101,131,232)" data-c="rgb(101,131,232)"/><text x="13.00" y="417.5">Builtins_CEntry_Return1_ArgvOnStack_BuiltinExit</text></g>
+<g class="f" data-n="v8::internal::Builtin_AtomicsWait" data-s="0" data-v="3282239181" data-d="42"><title>v8::internal::Builtin_AtomicsWait (3.282s, 66.37%)</title><rect x="10.00" y="390.0" width="783.15" height="15.0" rx="2" fill="rgb(115,145,214)" data-c="rgb(115,145,214)"/><text x="13.00" y="401.5">v8::internal::Builtin_AtomicsWait</text></g>
+<g class="f" data-n="v8::internal::FutexEmulation::WaitJs32" data-s="0" data-v="3282239181" data-d="43"><title>v8::internal::FutexEmulation::WaitJs32 (3.282s, 66.37%)</title><rect x="10.00" y="374.0" width="783.15" height="15.0" rx="2" fill="rgb(137,167,248)" data-c="rgb(137,167,248)"/><text x="13.00" y="385.5">v8::internal::FutexEmulation::WaitJs32</text></g>
+<g class="f" data-n="v8::internal::FutexEmulation::WaitSync&lt;int&gt;" data-s="0" data-v="3282239181" data-d="44"><title>v8::internal::FutexEmulation::WaitSync&lt;int&gt; (3.282s, 66.37%)</title><rect x="10.00" y="358.0" width="783.15" height="15.0" rx="2" fill="rgb(142,172,253)" data-c="rgb(142,172,253)"/><text x="13.00" y="369.5">v8::internal::FutexEmulation::WaitSync&lt;int&gt;</text></g>
+<g class="f" data-n="v8::base::ConditionVariable::WaitFor" data-s="0" data-v="3282239181" data-d="45"><title>v8::base::ConditionVariable::WaitFor (3.282s, 66.37%)</title><rect x="10.00" y="342.0" width="783.15" height="15.0" rx="2" fill="rgb(107,137,215)" data-c="rgb(107,137,215)"/><text x="13.00" y="353.5">v8::base::ConditionVariable::WaitFor</text></g>
+<g class="f" data-n="absl::CondVar::WaitCommon" data-s="0" data-v="3282239181" data-d="46"><title>absl::CondVar::WaitCommon (3.282s, 66.37%)</title><rect x="10.00" y="326.0" width="783.15" height="15.0" rx="2" fill="rgb(101,131,250)" data-c="rgb(101,131,250)"/><text x="13.00" y="337.5">absl::CondVar::WaitCommon</text></g>
+<g class="f" data-n="AbslInternalPerThreadSemWait" data-s="0" data-v="3282239181" data-d="47"><title>AbslInternalPerThreadSemWait (3.282s, 66.37%)</title><rect x="10.00" y="310.0" width="783.15" height="15.0" rx="2" fill="rgb(120,150,246)" data-c="rgb(120,150,246)"/><text x="13.00" y="321.5">AbslInternalPerThreadSemWait</text></g>
+<g class="f" data-n="absl::synchronization_internal::FutexWaiter::Wait" data-s="0" data-v="3282239181" data-d="48"><title>absl::synchronization_internal::FutexWaiter::Wait (3.282s, 66.37%)</title><rect x="10.00" y="294.0" width="783.15" height="15.0" rx="2" fill="rgb(126,156,229)" data-c="rgb(126,156,229)"/><text x="13.00" y="305.5">absl::synchronization_internal::FutexWaiter::Wait</text></g>
+<g class="f" data-n="absl::synchronization_internal::FutexWaiter::WaitUntil" data-s="0" data-v="3282239181" data-d="49"><title>absl::synchronization_internal::FutexWaiter::WaitUntil (3.282s, 66.37%)</title><rect x="10.00" y="278.0" width="783.15" height="15.0" rx="2" fill="rgb(107,137,225)" data-c="rgb(107,137,225)"/><text x="13.00" y="289.5">absl::synchronization_internal::FutexWaiter::WaitUntil</text></g>
+<g class="f" data-n="syscall" data-s="0" data-v="3282239181" data-d="50"><title>syscall (3.282s, 66.37%)</title><rect x="10.00" y="262.0" width="783.15" height="15.0" rx="2" fill="rgb(99,129,232)" data-c="rgb(99,129,232)"/><text x="13.00" y="273.5">syscall</text></g>
+<g class="f" data-n="el0t_64_sync" data-s="0" data-v="3282239181" data-d="51" data-k="k"><title>el0t_64_sync (3.282s, 66.37%)</title><rect x="10.00" y="246.0" width="783.15" height="15.0" rx="2" fill="rgb(83,129,223)" data-c="rgb(83,129,223)"/><text x="13.00" y="257.5">el0t_64_sync</text></g>
+<g class="f" data-n="el0t_64_sync_handler" data-s="0" data-v="3282239181" data-d="52" data-k="k"><title>el0t_64_sync_handler (3.282s, 66.37%)</title><rect x="10.00" y="230.0" width="783.15" height="15.0" rx="2" fill="rgb(80,125,223)" data-c="rgb(80,125,223)"/><text x="13.00" y="241.5">el0t_64_sync_handler</text></g>
+<g class="f" data-n="el0_svc" data-s="0" data-v="3282239181" data-d="53" data-k="k"><title>el0_svc (3.282s, 66.37%)</title><rect x="10.00" y="214.0" width="783.15" height="15.0" rx="2" fill="rgb(93,141,212)" data-c="rgb(93,141,212)"/><text x="13.00" y="225.5">el0_svc</text></g>
+<g class="f" data-n="do_el0_svc" data-s="0" data-v="3282239181" data-d="54" data-k="k"><title>do_el0_svc (3.282s, 66.37%)</title><rect x="10.00" y="198.0" width="783.15" height="15.0" rx="2" fill="rgb(97,146,237)" data-c="rgb(97,146,237)"/><text x="13.00" y="209.5">do_el0_svc</text></g>
+<g class="f" data-n="el0_svc_common.constprop.0" data-s="0" data-v="3282239181" data-d="55" data-k="k"><title>el0_svc_common.constprop.0 (3.282s, 66.37%)</title><rect x="10.00" y="182.0" width="783.15" height="15.0" rx="2" fill="rgb(66,108,247)" data-c="rgb(66,108,247)"/><text x="13.00" y="193.5">el0_svc_common.constprop.0</text></g>
+<g class="f" data-n="invoke_syscall" data-s="0" data-v="3282239181" data-d="56" data-k="k"><title>invoke_syscall (3.282s, 66.37%)</title><rect x="10.00" y="166.0" width="783.15" height="15.0" rx="2" fill="rgb(83,129,221)" data-c="rgb(83,129,221)"/><text x="13.00" y="177.5">invoke_syscall</text></g>
+<g class="f" data-n="__arm64_sys_futex" data-s="0" data-v="3282239181" data-d="57" data-k="k"><title>__arm64_sys_futex (3.282s, 66.37%)</title><rect x="10.00" y="150.0" width="783.15" height="15.0" rx="2" fill="rgb(94,143,221)" data-c="rgb(94,143,221)"/><text x="13.00" y="161.5">__arm64_sys_futex</text></g>
+<g class="f" data-n="do_futex" data-s="0" data-v="3282239181" data-d="58" data-k="k"><title>do_futex (3.282s, 66.37%)</title><rect x="10.00" y="134.0" width="783.15" height="15.0" rx="2" fill="rgb(62,102,249)" data-c="rgb(62,102,249)"/><text x="13.00" y="145.5">do_futex</text></g>
+<g class="f" data-n="futex_wait" data-s="0" data-v="3282239181" data-d="59" data-k="k"><title>futex_wait (3.282s, 66.37%)</title><rect x="10.00" y="118.0" width="783.15" height="15.0" rx="2" fill="rgb(78,123,209)" data-c="rgb(78,123,209)"/><text x="13.00" y="129.5">futex_wait</text></g>
+<g class="f" data-n="__futex_wait" data-s="0" data-v="3282239181" data-d="60" data-k="k"><title>__futex_wait (3.282s, 66.37%)</title><rect x="10.00" y="102.0" width="783.15" height="15.0" rx="2" fill="rgb(88,135,228)" data-c="rgb(88,135,228)"/><text x="13.00" y="113.5">__futex_wait</text></g>
+<g class="f" data-n="futex_wait_queue" data-s="0" data-v="3282239181" data-d="61" data-k="k"><title>futex_wait_queue (3.282s, 66.37%)</title><rect x="10.00" y="86.0" width="783.15" height="15.0" rx="2" fill="rgb(73,116,208)" data-c="rgb(73,116,208)"/><text x="13.00" y="97.5">futex_wait_queue</text></g>
+<g class="f" data-n="schedule" data-s="0" data-v="3282239181" data-d="62" data-k="k"><title>schedule (3.282s, 66.37%)</title><rect x="10.00" y="70.0" width="783.15" height="15.0" rx="2" fill="rgb(84,130,248)" data-c="rgb(84,130,248)"/><text x="13.00" y="81.5">schedule</text></g>
+<g class="f" data-n="__schedule" data-s="0" data-v="3282239181" data-d="63" data-k="k"><title>__schedule (3.282s, 66.37%)</title><rect x="10.00" y="54.0" width="783.15" height="15.0" rx="2" fill="rgb(73,116,219)" data-c="rgb(73,116,219)"/><text x="13.00" y="65.5">__schedule</text></g>
+<g class="f" data-n="JS:~sleepBOuter file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:94:21" data-s="3282239181" data-v="1663202349" data-d="38" data-k="j"><title>JS:~sleepBOuter file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:94:21 (1.663s, 33.63%)</title><rect x="793.15" y="454.0" width="396.85" height="15.0" rx="2" fill="rgb(148,178,242)" data-c="rgb(148,178,242)"/><text x="796.15" y="465.5">JS:~sleepBOuter file:///home/vboxuser/ufg/tsdemo/tsde..</text></g>
+<g class="f" data-n="JS:^sleepBInner file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:93:21" data-s="3282239181" data-v="1663202349" data-d="39" data-k="j"><title>JS:^sleepBInner file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:93:21 (1.663s, 33.63%)</title><rect x="793.15" y="438.0" width="396.85" height="15.0" rx="2" fill="rgb(149,179,234)" data-c="rgb(149,179,234)"/><text x="796.15" y="449.5">JS:^sleepBInner file:///home/vboxuser/ufg/tsdemo/tsde..</text></g>
+<g class="f" data-n="JS:^sleepMs file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:28:17" data-s="3282239181" data-v="1663202349" data-d="40" data-k="j"><title>JS:^sleepMs file:///home/vboxuser/ufg/tsdemo/tsdemo.ts:28:17 (1.663s, 33.63%)</title><rect x="793.15" y="422.0" width="396.85" height="15.0" rx="2" fill="rgb(141,171,233)" data-c="rgb(141,171,233)"/><text x="796.15" y="433.5">JS:^sleepMs file:///home/vboxuser/ufg/tsdemo/tsdemo.t..</text></g>
+<g class="f" data-n="Builtins_CEntry_Return1_ArgvOnStack_BuiltinExit" data-s="3282239181" data-v="1663202349" data-d="41"><title>Builtins_CEntry_Return1_ArgvOnStack_BuiltinExit (1.663s, 33.63%)</title><rect x="793.15" y="406.0" width="396.85" height="15.0" rx="2" fill="rgb(101,131,232)" data-c="rgb(101,131,232)"/><text x="796.15" y="417.5">Builtins_CEntry_Return1_ArgvOnStack_BuiltinExit</text></g>
+<g class="f" data-n="v8::internal::Builtin_AtomicsWait" data-s="3282239181" data-v="1663202349" data-d="42"><title>v8::internal::Builtin_AtomicsWait (1.663s, 33.63%)</title><rect x="793.15" y="390.0" width="396.85" height="15.0" rx="2" fill="rgb(115,145,214)" data-c="rgb(115,145,214)"/><text x="796.15" y="401.5">v8::internal::Builtin_AtomicsWait</text></g>
+<g class="f" data-n="v8::internal::FutexEmulation::WaitJs32" data-s="3282239181" data-v="1663202349" data-d="43"><title>v8::internal::FutexEmulation::WaitJs32 (1.663s, 33.63%)</title><rect x="793.15" y="374.0" width="396.85" height="15.0" rx="2" fill="rgb(137,167,248)" data-c="rgb(137,167,248)"/><text x="796.15" y="385.5">v8::internal::FutexEmulation::WaitJs32</text></g>
+<g class="f" data-n="v8::internal::FutexEmulation::WaitSync&lt;int&gt;" data-s="3282239181" data-v="1663202349" data-d="44"><title>v8::internal::FutexEmulation::WaitSync&lt;int&gt; (1.663s, 33.63%)</title><rect x="793.15" y="358.0" width="396.85" height="15.0" rx="2" fill="rgb(142,172,253)" data-c="rgb(142,172,253)"/><text x="796.15" y="369.5">v8::internal::FutexEmulation::WaitSync&lt;int&gt;</text></g>
+<g class="f" data-n="v8::base::ConditionVariable::WaitFor" data-s="3282239181" data-v="1663202349" data-d="45"><title>v8::base::ConditionVariable::WaitFor (1.663s, 33.63%)</title><rect x="793.15" y="342.0" width="396.85" height="15.0" rx="2" fill="rgb(107,137,215)" data-c="rgb(107,137,215)"/><text x="796.15" y="353.5">v8::base::ConditionVariable::WaitFor</text></g>
+<g class="f" data-n="absl::CondVar::WaitCommon" data-s="3282239181" data-v="1663202349" data-d="46"><title>absl::CondVar::WaitCommon (1.663s, 33.63%)</title><rect x="793.15" y="326.0" width="396.85" height="15.0" rx="2" fill="rgb(101,131,250)" data-c="rgb(101,131,250)"/><text x="796.15" y="337.5">absl::CondVar::WaitCommon</text></g>
+<g class="f" data-n="AbslInternalPerThreadSemWait" data-s="3282239181" data-v="1663202349" data-d="47"><title>AbslInternalPerThreadSemWait (1.663s, 33.63%)</title><rect x="793.15" y="310.0" width="396.85" height="15.0" rx="2" fill="rgb(120,150,246)" data-c="rgb(120,150,246)"/><text x="796.15" y="321.5">AbslInternalPerThreadSemWait</text></g>
+<g class="f" data-n="absl::synchronization_internal::FutexWaiter::Wait" data-s="3282239181" data-v="1663202349" data-d="48"><title>absl::synchronization_internal::FutexWaiter::Wait (1.663s, 33.63%)</title><rect x="793.15" y="294.0" width="396.85" height="15.0" rx="2" fill="rgb(126,156,229)" data-c="rgb(126,156,229)"/><text x="796.15" y="305.5">absl::synchronization_internal::FutexWaiter::Wait</text></g>
+<g class="f" data-n="absl::synchronization_internal::FutexWaiter::WaitUntil" data-s="3282239181" data-v="1663202349" data-d="49"><title>absl::synchronization_internal::FutexWaiter::WaitUntil (1.663s, 33.63%)</title><rect x="793.15" y="278.0" width="396.85" height="15.0" rx="2" fill="rgb(107,137,225)" data-c="rgb(107,137,225)"/><text x="796.15" y="289.5">absl::synchronization_internal::FutexWaiter::WaitUntil</text></g>
+<g class="f" data-n="syscall" data-s="3282239181" data-v="1663202349" data-d="50"><title>syscall (1.663s, 33.63%)</title><rect x="793.15" y="262.0" width="396.85" height="15.0" rx="2" fill="rgb(99,129,232)" data-c="rgb(99,129,232)"/><text x="796.15" y="273.5">syscall</text></g>
+<g class="f" data-n="el0t_64_sync" data-s="3282239181" data-v="1663202349" data-d="51" data-k="k"><title>el0t_64_sync (1.663s, 33.63%)</title><rect x="793.15" y="246.0" width="396.85" height="15.0" rx="2" fill="rgb(83,129,223)" data-c="rgb(83,129,223)"/><text x="796.15" y="257.5">el0t_64_sync</text></g>
+<g class="f" data-n="el0t_64_sync_handler" data-s="3282239181" data-v="1663202349" data-d="52" data-k="k"><title>el0t_64_sync_handler (1.663s, 33.63%)</title><rect x="793.15" y="230.0" width="396.85" height="15.0" rx="2" fill="rgb(80,125,223)" data-c="rgb(80,125,223)"/><text x="796.15" y="241.5">el0t_64_sync_handler</text></g>
+<g class="f" data-n="el0_svc" data-s="3282239181" data-v="1663202349" data-d="53" data-k="k"><title>el0_svc (1.663s, 33.63%)</title><rect x="793.15" y="214.0" width="396.85" height="15.0" rx="2" fill="rgb(93,141,212)" data-c="rgb(93,141,212)"/><text x="796.15" y="225.5">el0_svc</text></g>
+<g class="f" data-n="do_el0_svc" data-s="3282239181" data-v="1663202349" data-d="54" data-k="k"><title>do_el0_svc (1.663s, 33.63%)</title><rect x="793.15" y="198.0" width="396.85" height="15.0" rx="2" fill="rgb(97,146,237)" data-c="rgb(97,146,237)"/><text x="796.15" y="209.5">do_el0_svc</text></g>
+<g class="f" data-n="el0_svc_common.constprop.0" data-s="3282239181" data-v="1663202349" data-d="55" data-k="k"><title>el0_svc_common.constprop.0 (1.663s, 33.63%)</title><rect x="793.15" y="182.0" width="396.85" height="15.0" rx="2" fill="rgb(66,108,247)" data-c="rgb(66,108,247)"/><text x="796.15" y="193.5">el0_svc_common.constprop.0</text></g>
+<g class="f" data-n="invoke_syscall" data-s="3282239181" data-v="1663202349" data-d="56" data-k="k"><title>invoke_syscall (1.663s, 33.63%)</title><rect x="793.15" y="166.0" width="396.85" height="15.0" rx="2" fill="rgb(83,129,221)" data-c="rgb(83,129,221)"/><text x="796.15" y="177.5">invoke_syscall</text></g>
+<g class="f" data-n="__arm64_sys_futex" data-s="3282239181" data-v="1663202349" data-d="57" data-k="k"><title>__arm64_sys_futex (1.663s, 33.63%)</title><rect x="793.15" y="150.0" width="396.85" height="15.0" rx="2" fill="rgb(94,143,221)" data-c="rgb(94,143,221)"/><text x="796.15" y="161.5">__arm64_sys_futex</text></g>
+<g class="f" data-n="do_futex" data-s="3282239181" data-v="1663202349" data-d="58" data-k="k"><title>do_futex (1.663s, 33.63%)</title><rect x="793.15" y="134.0" width="396.85" height="15.0" rx="2" fill="rgb(62,102,249)" data-c="rgb(62,102,249)"/><text x="796.15" y="145.5">do_futex</text></g>
+<g class="f" data-n="futex_wait" data-s="3282239181" data-v="1663202349" data-d="59" data-k="k"><title>futex_wait (1.663s, 33.63%)</title><rect x="793.15" y="118.0" width="396.85" height="15.0" rx="2" fill="rgb(78,123,209)" data-c="rgb(78,123,209)"/><text x="796.15" y="129.5">futex_wait</text></g>
+<g class="f" data-n="__futex_wait" data-s="3282239181" data-v="1663202349" data-d="60" data-k="k"><title>__futex_wait (1.663s, 33.63%)</title><rect x="793.15" y="102.0" width="396.85" height="15.0" rx="2" fill="rgb(88,135,228)" data-c="rgb(88,135,228)"/><text x="796.15" y="113.5">__futex_wait</text></g>
+<g class="f" data-n="futex_wait_queue" data-s="3282239181" data-v="1663202349" data-d="61" data-k="k"><title>futex_wait_queue (1.663s, 33.63%)</title><rect x="793.15" y="86.0" width="396.85" height="15.0" rx="2" fill="rgb(73,116,208)" data-c="rgb(73,116,208)"/><text x="796.15" y="97.5">futex_wait_queue</text></g>
+<g class="f" data-n="schedule" data-s="3282239181" data-v="1663202349" data-d="62" data-k="k"><title>schedule (1.663s, 33.63%)</title><rect x="793.15" y="70.0" width="396.85" height="15.0" rx="2" fill="rgb(84,130,248)" data-c="rgb(84,130,248)"/><text x="796.15" y="81.5">schedule</text></g>
+<g class="f" data-n="__schedule" data-s="3282239181" data-v="1663202349" data-d="63" data-k="k"><title>__schedule (1.663s, 33.63%)</title><rect x="793.15" y="54.0" width="396.85" height="15.0" rx="2" fill="rgb(73,116,219)" data-c="rgb(73,116,219)"/><text x="796.15" y="65.5">__schedule</text></g>
+</g>
+</svg>

@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -82,5 +84,35 @@ func TestOutputArgs(t *testing.T) {
 	got := withOutput([]string{"--recipe", "cpu", "-o", "a.svg", "-d", "5s", "-o=b.svg"}, "c.svg")
 	if want := []string{"--recipe", "cpu", "-d", "5s", "-o", "c.svg"}; strings.Join(got, " ") != strings.Join(want, " ") {
 		t.Errorf("withOutput = %q, want %q", got, want)
+	}
+}
+
+func TestPIDFromDescription(t *testing.T) {
+	proc := t.TempDir()
+	for _, p := range []string{"1", "1234"} {
+		if err := os.Mkdir(filepath.Join(proc, p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range []struct {
+		text string
+		want uint32
+		err  string
+	}{
+		{"oncpu for pid 1", 1, ""},
+		{"nginx (PID=1234) is slow; the same pid:1234 again", 1234, ""},
+		{"进程 pid 1234 很慢", 1234, ""},
+		{"rapid 12 requests, pids unknown", 0, ""},
+		{"which code opens files", 0, ""},
+		{"pid 99", 0, "no such process"},
+		{"pid 1 and pid 1234", 0, "more than one process"},
+	} {
+		got, err := pidFromDescription(c.text, proc)
+		if got != c.want || (err == nil) != (c.err == "") || (err != nil && !strings.Contains(err.Error(), c.err)) {
+			t.Errorf("%q: got %d, %v; want %d, %q", c.text, got, err, c.want, c.err)
+		}
+	}
+	if !hasTargetFlag([]string{"-d", "5s", "-p", "7"}) || !hasTargetFlag([]string{"--tid=9"}) || hasTargetFlag([]string{"-o", "p"}) {
+		t.Error("hasTargetFlag")
 	}
 }

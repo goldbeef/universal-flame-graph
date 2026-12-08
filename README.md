@@ -297,7 +297,7 @@ The model's plan is one of three kinds, and it is asked to choose the simplest t
 | A recipe + params | `--recipe block-io-latency --set min=5ms` | `plan-<time>.sh` | as above |
 | Custom probes (ProbeSpec) | which kprobes / tracepoints / uprobes... and what value | `plan-<time>.yaml` | `ufg record -f plan-….yaml -p 1234 …` |
 
-A builtin graph's flags can only be the type-specific ones (`-F`, `--state`, `--min-block`, `--max-block`, `--fault`, `--period`, `--kernel-only` and so on); the duration and output come from your command line (`-d`, `-o` after the description), not the plan. The process comes from `--pid`; without it, the model sets the process when you name one by pid, in the description or in a change ("oncpu for pid 1"), and the command gets `-p` (ufg checks the process exists). With `--pid`, the model can't pick another process.
+A builtin graph's flags can only be the type-specific ones (`-F`, `--state`, `--min-block`, `--max-block`, `--fault`, `--period`, `--kernel-only` and so on); the duration and output come from your command line (`-d`, `-o` after the description), not the plan. The process comes from `--pid`. Without it, a pid named in the description ("oncpu for pid 1", `pid=1234`) is taken as `--pid`, for a recipe matched by keyword as well as for the model; ufg stops if that process does not exist or the description names two different pids. In a review, a pid named in a change request ("now only pid 1") reaches the command too: the model sets it, and the command gets `-p`. Once the target is fixed by `--pid` or the description, the model can't pick another process.
 
 ### Setup
 

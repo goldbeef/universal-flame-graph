@@ -223,7 +223,7 @@ func TestSubmitPID(t *testing.T) {
 	if plan.PID != 0 || !slices.Equal(plan.RecordArgs(""), []string{"oncpu"}) {
 		t.Errorf("with --pid, -p comes from the command line: PID %d args %q", plan.PID, plan.RecordArgs(""))
 	}
-	if m := api.reqs[1].Messages; !strings.Contains(m[len(m)-1].Content, "fixed the target with --pid 4242") {
+	if m := api.reqs[1].Messages; !strings.Contains(m[len(m)-1].Content, "fixed to process 4242") {
 		t.Errorf("a pid other than --pid should be sent back: %q", m[len(m)-1].Content)
 	}
 }

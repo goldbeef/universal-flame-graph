@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -213,14 +214,26 @@ func runPlan(args []string) error {
 	// error (in planWithLLM), so scripts and pipes keep printing the command.
 	review := *interactive || (isTerminal(os.Stdin) && !flagSet(fs, "i"))
 	llmC := llmChoice{model: *model, effort: *effort, off: *llm == "off"}
-	if *pid != 0 {
-		rest = append([]string{"-p", strconv.FormatUint(uint64(*pid), 10)}, rest...)
-	}
 	if text == "" || text == "-" {
 		var err error
 		if text, err = readDescription(stdin, isTerminal(os.Stdin), os.Stderr); err != nil {
 			return err
 		}
+	}
+	// a pid named in the description ("oncpu for pid 1234") is the target when --pid is not given,
+	// for the recipe matcher and the model alike
+	if *pid == 0 && !hasTargetFlag(rest) {
+		n, err := pidFromDescription(text, "/proc")
+		if err != nil {
+			return err
+		}
+		if n != 0 {
+			*pid = uint(n)
+			fmt.Fprintf(os.Stderr, "(target: process %d, named in the description; --pid sets it explicitly)\n", n)
+		}
+	}
+	if *pid != 0 {
+		rest = append([]string{"-p", strconv.FormatUint(uint64(*pid), 10)}, rest...)
 	}
 
 	p := recipe.PlanFor(text)
@@ -260,6 +273,45 @@ func runPlan(args []string) error {
 		return errors.New("ambiguous description")
 	}
 	return planWithLLM(text, rest, uint32(*pid), llmC, *out, *showPrompt, *run, *yes, review, nil, nil)
+}
+
+// descPID matches a pid named in a description: "pid 1234", "PID=1234", "pid:1234", "pid#1234".
+var descPID = regexp.MustCompile(`(?i)\bpid\s*[=:#]?\s*(\d+)\b`)
+
+// pidFromDescription returns the process a description names by pid (0 when it names none). It is
+// an error when it names several different pids, or one with no process under procRoot.
+func pidFromDescription(text, procRoot string) (uint32, error) {
+	var pid uint32
+	for _, m := range descPID.FindAllStringSubmatch(text, -1) {
+		n, err := strconv.ParseUint(m[1], 10, 32)
+		if err != nil || n == 0 {
+			continue
+		}
+		if pid != 0 && uint32(n) != pid {
+			return 0, fmt.Errorf("the description names more than one process (pid %d and pid %d); pick one with --pid", pid, n)
+		}
+		pid = uint32(n)
+	}
+	if pid == 0 {
+		return 0, nil
+	}
+	if _, err := os.Stat(filepath.Join(procRoot, strconv.FormatUint(uint64(pid), 10))); err != nil {
+		return 0, fmt.Errorf("the description names pid %d, but there is no such process", pid)
+	}
+	return pid, nil
+}
+
+// hasTargetFlag reports whether record arguments already pick the process or thread (-p / -t).
+func hasTargetFlag(args []string) bool {
+	for _, a := range args {
+		switch strings.TrimLeft(strings.SplitN(a, "=", 2)[0], "-") {
+		case "p", "pid", "t", "tid":
+			if strings.HasPrefix(a, "-") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // errChatter stands in for a model client that could not be set up: when the review starts from a

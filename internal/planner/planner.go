@@ -425,7 +425,7 @@ func (s *Session) targetPID(raw json.RawMessage) (uint32, string) {
 	pid := uint32(n)
 	switch {
 	case s.req.PID != 0 && pid != s.req.PID:
-		return 0, fmt.Sprintf("the user fixed the target with --pid %d; leave pid out (to look at process %d, they must restart ufg plan with --pid %d)", s.req.PID, pid, pid)
+		return 0, fmt.Sprintf("the target is fixed to process %d (by --pid, or named in the description); leave pid out (to look at process %d, the user must restart ufg plan with --pid %d)", s.req.PID, pid, pid)
 	case s.req.PID == 0:
 		if _, err := os.Stat(filepath.Join(s.p.Tools.Env.ProcRoot, strconv.Itoa(int(pid)))); err != nil {
 			return 0, fmt.Sprintf("there is no process %d on this machine; ask the user for the right pid, or leave pid out to record the whole system", pid)

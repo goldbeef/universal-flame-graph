@@ -300,12 +300,12 @@ The demos in `test/cdemo/` have fixed call chains and known ratios, which makes 
 make cdemo build-linux                         # on a Mac: cross-compile the demos and ufg
 # on Linux (root): record all 19 folded files into out/ and check them one by one
 ./run.sh ../ufg-linux-arm64 5
-# anywhere: render a folded file as SVG
+# anywhere: render a folded file as SVG (test/cdemo/render.sh renders them all)
 ufg render --type offwake -o wakepair-offwake.svg out/wakepair-offwake.folded
 open *.svg                                     # macOS: view in the browser
 ```
 
-The SVGs are interactive: click a box to zoom into it, click `all` to reset; `Ctrl-F` or the search at the top right highlights functions by name.
+`test/cdemo/README.md` describes every graph of the demos, with the numbers of a recorded run. The SVGs are interactive: click a box to zoom into it, click `all` to reset; `Ctrl-F` or the search at the top right highlights functions by name.
 
 **What each graph looks like**
 

@@ -1,0 +1,138 @@
+<?xml version="1.0" standalone="no"?>
+<svg version="1.1" xmlns="http://www.w3.org/2000/svg" width="1200" height="248" viewBox="0 0 1200 248" onload="init()">
+<defs><linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#eeeeee" offset="5%"/><stop stop-color="#eeeeb0" offset="95%"/></linearGradient></defs>
+<style type="text/css">
+text { font-family: Verdana, "PingFang SC", "Microsoft YaHei", sans-serif; font-size: 12px; fill: #000; }
+#title { text-anchor: middle; font-size: 17px; }
+#subtitle { text-anchor: middle; fill: #555; }
+#search, #matched { text-anchor: end; }
+#search, #unzoom { cursor: pointer; }
+.hide { display: none; }
+g.f:hover rect { stroke: #000; stroke-width: 0.5; cursor: pointer; }
+g.parent { opacity: 0.5; }
+</style>
+<script type="text/ecmascript"><![CDATA[
+var width = 1200, xpad = 10, fontSize = 12, minWidth = 0.1, total = 471;
+"use strict";
+// Embedded in the SVG by svg.go. Variables injected from outside: width, xpad, fontSize, minWidth, total.
+// Each frame is <g class="f" data-n=name data-s=start offset data-v=value data-d=depth>.
+var frames, details, unzoomBtn, searchBtn, matchedTxt, curTerm = "";
+
+function init() {
+  frames = Array.prototype.slice.call(document.querySelectorAll("g.f"));
+  details = document.getElementById("details");
+  unzoomBtn = document.getElementById("unzoom");
+  searchBtn = document.getElementById("search");
+  matchedTxt = document.getElementById("matched");
+  frames.forEach(function (g) {
+    g.addEventListener("click", function () { zoom(g); });
+    g.addEventListener("mouseover", function () {
+      details.textContent = g.querySelector("title").textContent;
+    });
+    g.addEventListener("mouseout", function () { details.textContent = " "; });
+  });
+  unzoomBtn.addEventListener("click", unzoom);
+  searchBtn.addEventListener("click", function () {
+    if (curTerm) resetSearch(); else search();
+  });
+  window.addEventListener("keydown", function (e) {
+    if (e.key === "Escape") { unzoom(); resetSearch(); }
+    else if ((e.ctrlKey || e.metaKey) && e.key === "f") { e.preventDefault(); search(); }
+  });
+}
+
+function num(g, k) { return +g.getAttribute("data-" + k); }
+
+// The same truncation as fitText in svg.go.
+function fit(g) {
+  var r = g.querySelector("rect"), t = g.querySelector("text");
+  var w = +r.getAttribute("width"), name = g.getAttribute("data-n");
+  var m = Math.floor((w - 6) / (fontSize * 0.59));
+  t.setAttribute("x", (+r.getAttribute("x") + 3).toFixed(2));
+  t.textContent = m < 3 ? "" : (name.length <= m ? name : name.substring(0, m - 2) + "..");
+}
+
+// Lay out again with the value range [s0, s0+v0) as the view; frames shallower than d0 are ancestors
+// of the zoomed node and drawn translucent.
+function layout(s0, v0, d0) {
+  var scale = (width - 2 * xpad) / v0;
+  frames.forEach(function (g) {
+    var s = num(g, "s"), v = num(g, "v");
+    var a = Math.max(s, s0), b = Math.min(s + v, s0 + v0);
+    if (b <= a || (b - a) * scale < minWidth) { g.style.display = "none"; return; }
+    g.style.display = "";
+    var r = g.querySelector("rect");
+    r.setAttribute("x", (xpad + (a - s0) * scale).toFixed(2));
+    r.setAttribute("width", ((b - a) * scale).toFixed(2));
+    if (num(g, "d") < d0) g.classList.add("parent"); else g.classList.remove("parent");
+    fit(g);
+  });
+}
+
+function zoom(g) {
+  layout(num(g, "s"), num(g, "v"), num(g, "d"));
+  unzoomBtn.classList.remove("hide");
+}
+
+function unzoom() {
+  layout(0, total, 0);
+  unzoomBtn.classList.add("hide");
+}
+
+function resetSearch() {
+  frames.forEach(function (g) {
+    var r = g.querySelector("rect");
+    r.setAttribute("fill", r.getAttribute("data-c"));
+  });
+  curTerm = "";
+  searchBtn.textContent = "Search";
+  matchedTxt.textContent = " ";
+}
+
+function search() {
+  var term = prompt("Search (regular expression):", curTerm);
+  if (term === null) return;
+  resetSearch();
+  if (!term) return;
+  var re;
+  try { re = new RegExp(term); } catch (e) { alert("Invalid regex: " + e.message); return; }
+  var iv = [];
+  frames.forEach(function (g) {
+    if (!re.test(g.getAttribute("data-n"))) return;
+    g.querySelector("rect").setAttribute("fill", "rgb(230,0,230)");
+    iv.push([num(g, "s"), num(g, "s") + num(g, "v")]);
+  });
+  // Merge overlapping ranges, so a match in both an ancestor and a descendant is not counted twice.
+  iv.sort(function (a, b) { return a[0] - b[0]; });
+  var sum = 0, end = -1;
+  iv.forEach(function (x) {
+    if (x[0] >= end) { sum += x[1] - x[0]; end = x[1]; }
+    else if (x[1] > end) { sum += x[1] - end; end = x[1]; }
+  });
+  curTerm = term;
+  searchBtn.textContent = "Reset Search";
+  matchedTxt.textContent = "Matched: " + (100 * sum / total).toFixed(2) + "%";
+}
+]]></script>
+<rect x="0" y="0" width="1200" height="248" fill="url(#bg)"/>
+<text id="title" x="600.0" y="24.0">USDT ufgdemo_plain:tick by stack</text>
+<text id="subtitle" x="600.0" y="42.0">Total: 471 events</text>
+<text id="unzoom" class="hide" x="10.0" y="24.0">Reset Zoom</text>
+<text id="search" x="1190.0" y="24.0">Search</text>
+<text id="details" x="10.0" y="236.0"> </text>
+<text id="matched" x="1190.0" y="236.0"> </text>
+<g id="frames" data-type="" data-unit="events">
+<g class="f" data-n="all" data-s="0" data-v="471" data-d="0" data-k="p"><title>all (471 events, 100.00%)</title><rect x="10.00" y="198.0" width="1180.00" height="15.0" rx="2" fill="rgb(209,209,209)" data-c="rgb(209,209,209)"/><text x="13.00" y="209.5">all</text></g>
+<g class="f" data-n="[probe:tick]" data-s="0" data-v="471" data-d="1"><title>[probe:tick] (471 events, 100.00%)</title><rect x="10.00" y="182.0" width="1180.00" height="15.0" rx="2" fill="rgb(243,152,18)" data-c="rgb(243,152,18)"/><text x="13.00" y="193.5">[probe:tick]</text></g>
+<g class="f" data-n="usdt_demo" data-s="0" data-v="471" data-d="2"><title>usdt_demo (471 events, 100.00%)</title><rect x="10.00" y="166.0" width="1180.00" height="15.0" rx="2" fill="rgb(244,119,40)" data-c="rgb(244,119,40)"/><text x="13.00" y="177.5">usdt_demo</text></g>
+<g class="f" data-n="_start" data-s="0" data-v="471" data-d="3"><title>_start (471 events, 100.00%)</title><rect x="10.00" y="150.0" width="1180.00" height="15.0" rx="2" fill="rgb(250,44,34)" data-c="rgb(250,44,34)"/><text x="13.00" y="161.5">_start</text></g>
+<g class="f" data-n="__libc_start_main" data-s="0" data-v="471" data-d="4"><title>__libc_start_main (471 events, 100.00%)</title><rect x="10.00" y="134.0" width="1180.00" height="15.0" rx="2" fill="rgb(244,79,28)" data-c="rgb(244,79,28)"/><text x="13.00" y="145.5">__libc_start_main</text></g>
+<g class="f" data-n="__libc_start_call_main" data-s="0" data-v="471" data-d="5"><title>__libc_start_call_main (471 events, 100.00%)</title><rect x="10.00" y="118.0" width="1180.00" height="15.0" rx="2" fill="rgb(230,124,54)" data-c="rgb(230,124,54)"/><text x="13.00" y="129.5">__libc_start_call_main</text></g>
+<g class="f" data-n="main" data-s="0" data-v="471" data-d="6"><title>main (471 events, 100.00%)</title><rect x="10.00" y="102.0" width="1180.00" height="15.0" rx="2" fill="rgb(217,172,36)" data-c="rgb(217,172,36)"/><text x="13.00" y="113.5">main</text></g>
+<g class="f" data-n="emit" data-s="0" data-v="471" data-d="7"><title>emit (471 events, 100.00%)</title><rect x="10.00" y="86.0" width="1180.00" height="15.0" rx="2" fill="rgb(207,225,5)" data-c="rgb(207,225,5)"/><text x="13.00" y="97.5">emit</text></g>
+<g class="f" data-n="emit_a" data-s="0" data-v="314" data-d="8"><title>emit_a (314 events, 66.67%)</title><rect x="10.00" y="70.0" width="786.67" height="15.0" rx="2" fill="rgb(244,126,3)" data-c="rgb(244,126,3)"/><text x="13.00" y="81.5">emit_a</text></g>
+<g class="f" data-n="plain_tick" data-s="0" data-v="314" data-d="9"><title>plain_tick (314 events, 66.67%)</title><rect x="10.00" y="54.0" width="786.67" height="15.0" rx="2" fill="rgb(208,61,17)" data-c="rgb(208,61,17)"/><text x="13.00" y="65.5">plain_tick</text></g>
+<g class="f" data-n="emit_b" data-s="314" data-v="157" data-d="8"><title>emit_b (157 events, 33.33%)</title><rect x="796.67" y="70.0" width="393.33" height="15.0" rx="2" fill="rgb(244,126,45)" data-c="rgb(244,126,45)"/><text x="799.67" y="81.5">emit_b</text></g>
+<g class="f" data-n="plain_tick" data-s="314" data-v="157" data-d="9"><title>plain_tick (157 events, 33.33%)</title><rect x="796.67" y="54.0" width="393.33" height="15.0" rx="2" fill="rgb(208,61,17)" data-c="rgb(208,61,17)"/><text x="799.67" y="65.5">plain_tick</text></g>
+</g>
+</svg>

@@ -20,6 +20,45 @@ The output is an interactive SVG (click to zoom, `Ctrl-F` to search), or folded 
 
 These come from the demos in `test/cdemo/`: the bottom half of the off-wake graph (blue) is `mx-waiter` blocked in `pthread_mutex_lock → futex_wait`, and above the gray `--` (cyan) is the inverted waker stack: `mx-holder` woke it in `holder_unlock_a → __pthread_mutex_unlock_usercnt → futex_wake`.
 
+## Contents
+
+- [Requirements](#requirements)
+- [Building](#building)
+- [Quick start](#quick-start)
+  - [pprof export](#pprof-export)
+- [Common flags](#common-flags)
+- [Recipes](#recipes)
+  - [The recipes](#the-recipes)
+  - [Showing: `ufg recipes show NAME [--set NAME=VALUE,...]`](#showing-ufg-recipes-show-name---set-namevalue)
+  - [Running: `ufg record --recipe NAME`](#running-ufg-record---recipe-name)
+  - [Building on a recipe](#building-on-a-recipe)
+  - [Searching: `ufg recipes search WORDS...`](#searching-ufg-recipes-search-words)
+  - [Picking a recipe from a description: `ufg plan`](#picking-a-recipe-from-a-description-ufg-plan)
+  - [Adding a recipe (developers)](#adding-a-recipe-developers)
+- [Model features at a glance](#model-features-at-a-glance)
+  - [Which model service](#which-model-service)
+  - [Privacy](#privacy)
+  - [Tested so far](#tested-so-far)
+- [Planning with a model](#planning-with-a-model)
+  - [Setup](#setup)
+  - [Planning only](#planning-only)
+  - [Planning and recording](#planning-and-recording)
+  - [Reviewing and changing the plan](#reviewing-and-changing-the-plan)
+  - [Reusing plans](#reusing-plans)
+  - [Flags](#flags)
+  - [Boundaries and privacy](#boundaries-and-privacy)
+- [Explaining a flame graph with a model](#explaining-a-flame-graph-with-a-model)
+- [Custom probes](#custom-probes)
+- [Reading the graphs](#reading-the-graphs)
+- [Differential flame graphs](#differential-flame-graphs)
+- [More complete stacks](#more-complete-stacks)
+  - [Frame pointers and `.eh_frame` unwinding](#frame-pointers-and-eh_frame-unwinding)
+  - [Symbols and debug files](#symbols-and-debug-files)
+- [Development](#development)
+  - [One-step testing on a VM](#one-step-testing-on-a-vm)
+- [Layout](#layout)
+- [Status](#status)
+
 ## Requirements
 
 | | |

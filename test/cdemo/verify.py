@@ -526,8 +526,11 @@ def verify_jit(out, secs):
 
         def valid(fr, c=chain):
             ok, why = segment_ok(fr[1:], c, None)
-            if ok and not fr[-1].jit:
-                return False, "leaf %s is not marked as JIT" % fr[-1].name
+            # the user leaf must be JIT; kernel frames above it are an interrupt that hit the JIT code
+            # (e.g. network softirq on the x86 machine), which is a correct sample
+            user = [f for f in fr if not f.kernel]
+            if ok and not user[-1].jit:
+                return False, "user leaf %s is not marked as JIT" % user[-1].name
             return ok, why
 
         t, g, bad = integrity(samples, chain[-1], valid)

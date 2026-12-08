@@ -52,9 +52,15 @@ NOINLINE void minor_b_outer(void) { minor_b_touch(); __asm__ volatile(""); }
 NOINLINE void major_read(void)
 {
 	long sum = 0;
-	for (long i = 0; i < FILE_PAGES; i++)
+	/* Touched every iteration so the stack page stays mapped: otherwise the loop runs in registers,
+	 * and if reclaim unmaps the stack page (seen on a 412MB machine), every later fault of the call
+	 * has an unreadable stack (BPF reads user memory without faulting) and its chain stops at major_read. */
+	volatile long on_stack;
+	for (long i = 0; i < FILE_PAGES; i++) {
+		on_stack = i;
 		sum += file_map[i * PAGE];
-	sink = sum;
+	}
+	sink = sum + on_stack;
 }
 static inline void map_file(void)
 {

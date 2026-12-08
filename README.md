@@ -660,7 +660,7 @@ make generate   # recompile the BPF programs: needs a clang with the BPF target 
 make vmlinux    # generate bpf/vmlinux.h with bpftool on Linux
 ```
 
-CI (`.github/workflows/check.yml`) runs `make check` on Linux and macOS, plus the eBPF integration tests and the C demo stack checks as root on Linux (x86_64); with `UFG_REQUIRE_ROOT_TESTS=1` those tests fail instead of skipping when not root.
+CI (`.github/workflows/check.yml`, started by hand from the Actions page for now; it no longer runs on every push) runs `make check` on Linux and macOS, plus the eBPF integration tests and the C demo stack checks as root on Linux (x86_64); with `UFG_REQUIRE_ROOT_TESTS=1` those tests fail instead of skipping when not root.
 
 Linux integration tests and stack verification (need root):
 

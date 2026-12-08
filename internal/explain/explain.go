@@ -108,9 +108,9 @@ func Summarize(p *profile.Profile, opt Options) string {
 	}
 	pf("%s.\n", strings.Join(kinds, ", "))
 
-	if trunc, judged := profile.TruncatedUserStacks(p); judged > 0 && trunc*5 > judged {
+	if bad, share := profile.MostlyTruncated(p, 0.2); bad {
 		pf("Data quality: %.0f%% of the user stacks look incomplete (they do not reach _start or a thread entry, or skip main); callers near the root may be missing, often because the program was built without frame pointers.\n",
-			100*float64(trunc)/float64(judged))
+			100*share)
 	}
 
 	// functions: self (weight landing on the leaf) and total (weight of the stacks it is on, counted once

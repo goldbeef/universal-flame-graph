@@ -474,8 +474,8 @@ func runRecord(args []string) error {
 // libraries) without frame pointers, the frame pointer walk often stops halfway or skips frames
 // (see profile.TruncatedUserStacks).
 func shallowStackHint(p *profile.Profile, opts collector.Options) {
-	tr, judged := profile.TruncatedUserStacks(p)
-	if judged == 0 || tr*2 <= judged {
+	bad, share := profile.MostlyTruncated(p, 0.5)
+	if !bad {
 		return
 	}
 	how := "--unwind dwarf"
@@ -483,7 +483,7 @@ func shallowStackHint(p *profile.Profile, opts collector.Options) {
 		how += " together with -p PID"
 	}
 	fmt.Fprintf(os.Stderr, "Hint: %.0f%% of user stacks look incomplete (they stop before _start or a thread start, or skip main);\n"+
-		"  the program or its libraries may be built without frame pointers. Try %s.\n", 100*float64(tr)/float64(judged), how)
+		"  the program or its libraries may be built without frame pointers. Try %s.\n", 100*share, how)
 }
 
 // probeFlags are the command-line flags that override the matching ProbeSpec fields.

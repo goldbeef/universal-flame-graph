@@ -27,9 +27,28 @@ func TestTruncatedUserStacks(t *testing.T) {
 		{Stack: []Frame{proc, u("runtime.systemstack.abi0"), u("runtime.exitsyscall.func3")}, Value: 1000},
 		{Stack: []Frame{proc, u("runtime.morestack.abi0"), u("runtime.newstack")}, Value: 1000},
 	}}
-	tr, judged := TruncatedUserStacks(p)
-	if tr != 57 || judged != 5079 {
-		t.Errorf("TruncatedUserStacks = %d/%d, want 57/5079", tr, judged)
+	tr, judged, users := TruncatedUserStacks(p)
+	if tr != 57 || judged != 5079 || users != 5179 {
+		t.Errorf("TruncatedUserStacks = %d/%d/%d, want 57/5079/5179", tr, judged, users)
+	}
+}
+
+func TestMostlyTruncated(t *testing.T) {
+	proc := Frame{Name: "app", Kind: KindProcess}
+	u := func(n string) Frame { return Frame{Name: n, Kind: KindUser} }
+	libc := Frame{Name: "[libc.so.6]", Kind: KindUnknown}
+	// a libc without local symbols: the thread entries cannot be named, so almost nothing can be
+	// judged; the few truncated stacks that can must not make the whole profile look incomplete
+	p := &Profile{Samples: []Sample{
+		{Stack: []Frame{proc, libc, libc, u("thread_native_entry"), u("run")}, Value: 1000},
+		{Stack: []Frame{proc, u("accept")}, Value: 5},
+	}}
+	if bad, _ := MostlyTruncated(p, 0.5); bad {
+		t.Error("judged 5 of 1005 by weight: no verdict expected")
+	}
+	p.Samples = append(p.Samples, Sample{Stack: []Frame{proc, u("middle"), u("leaf")}, Value: 500})
+	if bad, share := MostlyTruncated(p, 0.5); !bad || share != 1 {
+		t.Errorf("MostlyTruncated = %v, %v; want true, 1", bad, share)
 	}
 }
 
@@ -65,7 +84,7 @@ other;helper 1
 	}
 	// complete stacks are no longer taken as incomplete: only app;worker-1;loop and app;deep_fn remain
 	// (other;helper has no process frame; its root other counts as a function, so it is incomplete too)
-	if trunc, judged := TruncatedUserStacks(p); trunc != 4 || judged != 19 {
+	if trunc, judged, _ := TruncatedUserStacks(p); trunc != 4 || judged != 19 {
 		t.Errorf("truncated %d of %d, want 4 of 19", trunc, judged)
 	}
 	if InferProcessFrames(p) != 0 {

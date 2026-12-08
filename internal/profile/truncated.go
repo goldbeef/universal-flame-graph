@@ -46,9 +46,11 @@ func isEntry(name string) bool {
 //     main and the frames around it are gone.
 //
 // Only the first run of user frames in each stack is looked at (after the process name, before kernel
-// frames); samples whose outermost frame cannot be symbolized (stripped programs, JIT code) cannot
-// be judged and are not counted. truncated <= judged.
-func TruncatedUserStacks(p *Profile) (truncated, judged uint64) {
+// frames); samples whose outermost frame cannot be symbolized (stripped programs, JIT code, a libc
+// without local symbols) cannot be judged and are not counted. truncated <= judged <= users, where
+// users is the weight of all samples with user frames. Callers should draw conclusions only when
+// judged is a fair share of users: otherwise the verdict rests on a few odd stacks.
+func TruncatedUserStacks(p *Profile) (truncated, judged, users uint64) {
 	for _, s := range p.Samples {
 		root := -1
 		for i, f := range s.Stack {
@@ -60,7 +62,11 @@ func TruncatedUserStacks(p *Profile) (truncated, judged uint64) {
 			}
 			break
 		}
-		if root < 0 || s.Stack[root].Kind != KindUser {
+		if root < 0 {
+			continue
+		}
+		users += s.Value
+		if s.Stack[root].Kind != KindUser {
 			continue
 		}
 		judged += s.Value
@@ -68,7 +74,18 @@ func TruncatedUserStacks(p *Profile) (truncated, judged uint64) {
 			truncated += s.Value
 		}
 	}
-	return truncated, judged
+	return truncated, judged, users
+}
+
+// MostlyTruncated reports whether the user stacks look incomplete: at least a tenth of their weight
+// can be judged, and more than frac of that is truncated.
+func MostlyTruncated(p *Profile, frac float64) (bool, float64) {
+	tr, judged, users := TruncatedUserStacks(p)
+	if judged == 0 || judged*10 < users {
+		return false, 0
+	}
+	share := float64(tr) / float64(judged)
+	return share > frac, share
 }
 
 // skipsMain reports whether, going inward from the entry, __libc_start_main is followed by a function

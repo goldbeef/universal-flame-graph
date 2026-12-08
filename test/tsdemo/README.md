@@ -156,6 +156,21 @@ touched. In a real Node service, page faults mostly come from heap growth, from 
 
 ## Notes
 
-- Only the arm64 VM has been tested. On x86_64 the kernel frames have x86 names
-  (`entry_SYSCALL_64`, `__x64_sys_futex`), and the rest should look the same.
+- Also run on x86_64: a 412MB, 2-core machine with Ubuntu 24.04, kernel 7.0, and the official
+  linux-x64 build of Node.js v24.23.0. The call chains, the ratios (1.94 to 2.06), the wake pairs and
+  the page faults all pass. The checks that every worker stack reaches `thread_start` fail: each
+  stack stops at the outermost `v8::internal::Invoke`. This is memory, not frame pointers.
+  - A ptrace walk of the stopped worker follows the frame-pointer chain through all 38 frames, from
+    JIT code through `Invoke`, `uv_run` and `Worker::Run` down to `clone`.
+  - The worker spends its whole life inside one microtask, so the stack pages under that `Invoke`
+    are written once at startup and never touched again.
+  - Once ufg starts (about 75MB of memory, plus 43MB of locked BPF maps), the kernel swaps out about
+    45MB of Node, including exactly those pages (`/proc/<pid>/pagemap`). A smaller `--stack-storage`
+    does not change this.
+  - BPF cannot fault pages in, so the frame-pointer walk and `--unwind dwarf` both stop at the
+    first swapped-out page (dwarf reports it as `read_ra`).
+  - The same memory pressure puts a few `do_swap_page` samples into `sleepA` / `sleepB`.
+
+  On the arm64 VM, which has more memory, the stacks reach `thread_start`. The kernel frames have x86
+  names (`entry_SYSCALL_64`, `__x64_sys_futex`), and the rest looks the same.
 - `run.sh` deletes each demo's perf map when the demo stops.

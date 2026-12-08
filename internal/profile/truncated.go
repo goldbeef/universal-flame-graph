@@ -1,5 +1,7 @@
 package profile
 
+import "strings"
+
 // entryPoints are the normal outermost frames of user stacks: the main thread starts at _start, other
 // threads at the clone entry. A stack that reaches one is complete; in programs without frame
 // pointers the walk often stops halfway, and the outermost frame is some ordinary function.
@@ -16,10 +18,22 @@ var entryPoints = map[string]bool{
 	"__clone3":               true,
 	"__GI___clone":           true,
 	"__GI___clone3":          true,
-	"runtime.goexit":         true, // Go：goroutine
+	"runtime.goexit":         true, // Go: the root of every goroutine's stack
 	"runtime.rt0_go":         true,
-	"runtime.mstart":         true,
+	"runtime.mstart":         true, // Go: a thread's g0 stack (the scheduler's own stack)
 	"runtime.main":           true,
+	// Go switches stacks here, onto g0, and the frame pointer chain ends: runtime code that runs on
+	// g0 (the scheduler parking a goroutine, exitsyscall waiting for a P, growing a goroutine's
+	// stack) starts at these frames.
+	"runtime.mcall":       true,
+	"runtime.systemstack": true,
+	"runtime.morestack":   true,
+}
+
+// isEntry reports whether name is an entry point. Go's assembly functions carry an ABI suffix in
+// the symbol table (runtime.goexit.abi0).
+func isEntry(name string) bool {
+	return entryPoints[strings.TrimSuffix(name, ".abi0")]
 }
 
 // TruncatedUserStacks estimates how many user stacks are incomplete (by weight). Two cases:
@@ -50,7 +64,7 @@ func TruncatedUserStacks(p *Profile) (truncated, judged uint64) {
 			continue
 		}
 		judged += s.Value
-		if !entryPoints[s.Stack[root].Name] || skipsMain(s.Stack[root:]) {
+		if !isEntry(s.Stack[root].Name) || skipsMain(s.Stack[root:]) {
 			truncated += s.Value
 		}
 	}
@@ -94,7 +108,7 @@ func InferProcessFrames(p *Profile) int {
 			return 0
 		}
 		for i := 1; i <= 2 && i < len(s.Stack); i++ {
-			if s.Stack[i].Kind == KindUser && entryPoints[s.Stack[i].Name] {
+			if s.Stack[i].Kind == KindUser && isEntry(s.Stack[i].Name) {
 				for _, f := range s.Stack[:i] {
 					roots[f.Name] = true
 				}
@@ -107,7 +121,7 @@ func InferProcessFrames(p *Profile) int {
 		marked := false
 		for i := 0; i < 2 && i < len(s.Stack)-1; i++ {
 			f := &s.Stack[i]
-			if f.Kind != KindUser || !roots[f.Name] || entryPoints[f.Name] {
+			if f.Kind != KindUser || !roots[f.Name] || isEntry(f.Name) {
 				break
 			}
 			f.Kind = KindProcess

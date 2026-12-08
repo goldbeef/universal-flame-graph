@@ -20,10 +20,16 @@ func TestTruncatedUserStacks(t *testing.T) {
 		{Stack: []Frame{proc, u("_start"), u("__libc_start_main"), u("path_a_middle"), u("path_a_leaf")}, Value: 20},
 		{Stack: []Frame{proc, u("_start"), u("__libc_start_main"), u("__libc_start_call_main"), u("main")}, Value: 3},
 		{Stack: []Frame{proc, u("_start"), u("__libc_start_main"), {Name: "[libc.so.6]", Kind: KindUnknown}, u("main")}, Value: 4},
+		// Go: a goroutine, a thread's g0 stack, and runtime code switched onto g0 are all complete
+		{Stack: []Frame{proc, u("runtime.goexit.abi0"), u("runtime.main"), u("main.main")}, Value: 1000},
+		{Stack: []Frame{proc, u("runtime.mstart.abi0"), u("runtime.mstart0"), u("runtime.sysmon")}, Value: 1000},
+		{Stack: []Frame{proc, u("runtime.mcall"), u("runtime.park_m"), k("schedule")}, Value: 1000},
+		{Stack: []Frame{proc, u("runtime.systemstack.abi0"), u("runtime.exitsyscall.func3")}, Value: 1000},
+		{Stack: []Frame{proc, u("runtime.morestack.abi0"), u("runtime.newstack")}, Value: 1000},
 	}}
 	tr, judged := TruncatedUserStacks(p)
-	if tr != 57 || judged != 79 {
-		t.Errorf("TruncatedUserStacks = %d/%d, want 57/79", tr, judged)
+	if tr != 57 || judged != 5079 {
+		t.Errorf("TruncatedUserStacks = %d/%d, want 57/5079", tr, judged)
 	}
 }
 

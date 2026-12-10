@@ -52,8 +52,29 @@ Usage:
                                            blue shrank (any OS)
   ufg version
 
-Run 'ufg <command> -h' for command flags.
+Run 'ufg <command> -h' or 'ufg help <command>' for command flags.
 `
+
+// helpArgs are the arguments that make each command print its own usage and
+// flags, so that 'ufg help COMMAND' works like 'ufg COMMAND -h'.
+var helpArgs = map[string][]string{
+	"record": {"-h"}, "render": {"-h"}, "diff": {"-h"}, "explain": {"-h"},
+	"plan": {"-h"}, "recipes": {"-h"}, "probe": {"ls", "-h"},
+}
+
+// helpCommand turns 'ufg help COMMAND' into the command and arguments that
+// print COMMAND's help. ok is false for commands without flags (list,
+// version), which the general usage covers; err is set for unknown ones.
+func helpCommand(name string) (cmd string, args []string, ok bool, err error) {
+	if a, found := helpArgs[name]; found {
+		return name, a, true, nil
+	}
+	switch name {
+	case "list", "version", "help":
+		return "", nil, false, nil
+	}
+	return "", nil, false, fmt.Errorf("unknown command %q", name)
+}
 
 func main() {
 	if len(os.Args) < 2 {
@@ -61,7 +82,20 @@ func main() {
 		os.Exit(2)
 	}
 	var err error
-	switch cmd, args := os.Args[1], os.Args[2:]; cmd {
+	cmd, args := os.Args[1], os.Args[2:]
+	if (cmd == "help" || cmd == "-h" || cmd == "--help") && len(args) > 0 {
+		c, a, ok, herr := helpCommand(args[0])
+		if herr != nil {
+			fmt.Fprintf(os.Stderr, "ufg: %v\n\n%s", herr, usage)
+			os.Exit(2)
+		}
+		if !ok {
+			fmt.Print(usage)
+			return
+		}
+		cmd, args = c, a
+	}
+	switch cmd {
 	case "list":
 		err = runList(os.Stdout)
 	case "render":
@@ -626,6 +660,9 @@ func checkProbes(ps *spec.ProbeSpec, opts collector.Options, sym symbolize.Symbo
 }
 
 func runProbe(args []string) error {
+	if len(args) > 0 && (args[0] == "-h" || args[0] == "-help" || args[0] == "--help" || args[0] == "help") {
+		args = []string{"ls", "-h"} // the only subcommand: show its usage
+	}
 	if len(args) == 0 || args[0] != "ls" {
 		return errors.New("usage: ufg probe ls kernel|tracepoint|perf [GLOB] | ufg probe ls user|usdt TARGET [GLOB] [-p PID]")
 	}

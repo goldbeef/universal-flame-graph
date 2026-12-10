@@ -78,6 +78,19 @@ func TestJITResolve(t *testing.T) {
 	}
 }
 
+// .NET 7+ runs its JIT code from a memfd mapping (W^X double mapping); the perf map names it.
+func TestJITResolveMemfd(t *testing.T) {
+	root := fakeJITProc(t, os.Getuid(), "7f0000001000 100 void [demo] Demo.Program::Spin()[Optimized]\n")
+	maps := "7f0000000000-7f0000010000 r-xp 00001000 00:01 1234                     /memfd:doublemapper (deleted)\n"
+	if err := os.WriteFile(filepath.Join(root, "4242", "maps"), []byte(maps), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d := &Default{ProcRoot: root}
+	if f := d.User(4242, 0x7f0000001010); f.Name != "void [demo] Demo.Program::Spin()[Optimized]" || f.Kind != profile.KindJIT {
+		t.Errorf("memfd JIT frame = %+v", f)
+	}
+}
+
 // TestJITRejectsForeignOwner: /tmp is world-writable, so a perf map owned by neither the process's user
 // nor root is not trusted.
 func TestJITRejectsForeignOwner(t *testing.T) {

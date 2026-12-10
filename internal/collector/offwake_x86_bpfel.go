@@ -13,6 +13,40 @@ import (
 	"github.com/cilium/ebpf"
 )
 
+type offwakeLuaProc struct {
+	_     structs.HostLayout
+	State uint64
+	O     struct {
+		_            structs.HostLayout
+		StateCi      uint32
+		StateBaseCi  uint32
+		CiFunc       uint32
+		CiPrevious   uint32
+		CiCallstatus uint32
+		ClosureProto uint32
+		StatusC      uint32
+		StatusFresh  uint32
+	}
+}
+
+type offwakeLuaStack struct {
+	_    structs.HostLayout
+	N    uint32
+	Tgid uint32
+	Cont uint64
+	F    [64]uint64
+}
+
+type offwakeLuaWalk struct {
+	_    structs.HostLayout
+	Ci   uint64
+	Base uint64
+	Hash uint64
+	Tgid uint32
+	N    uint32
+	St   offwakeLuaStack
+}
+
 type offwakeOffwakeKey struct {
 	_      structs.HostLayout
 	Target offwakeStackKey
@@ -29,6 +63,7 @@ type offwakeStackKey struct {
 	Pcomm       [16]int8
 	UserLr      uint64
 	UserHash    uint64
+	LuaHash     uint64
 }
 
 type offwakeStartVal struct {
@@ -87,6 +122,9 @@ type offwakeUfgUstack struct {
 const (
 	offwakeMapCounts        = "counts"
 	offwakeMapErrors        = "errors"
+	offwakeMapLuaProcs      = "lua_procs"
+	offwakeMapLuaScratch    = "lua_scratch"
+	offwakeMapLuaStacks     = "lua_stacks"
 	offwakeMapStacks        = "stacks"
 	offwakeMapStart         = "start"
 	offwakeMapUnwindEntries = "unwind_entries"
@@ -100,6 +138,7 @@ const (
 	offwakeVarDwarfUnwind   = "dwarf_unwind"
 	offwakeVarIncludeIdle   = "include_idle"
 	offwakeVarKernelStacks  = "kernel_stacks"
+	offwakeVarLuaEnabled    = "lua_enabled"
 	offwakeVarMaxBlockNs    = "max_block_ns"
 	offwakeVarMinBlockNs    = "min_block_ns"
 	offwakeVarStateMask     = "state_mask"
@@ -160,6 +199,9 @@ type offwakeProgramSpecs struct {
 type offwakeMapSpecs struct {
 	Counts        *ebpf.MapSpec `ebpf:"counts"`
 	Errors        *ebpf.MapSpec `ebpf:"errors"`
+	LuaProcs      *ebpf.MapSpec `ebpf:"lua_procs"`
+	LuaScratch    *ebpf.MapSpec `ebpf:"lua_scratch"`
+	LuaStacks     *ebpf.MapSpec `ebpf:"lua_stacks"`
 	Stacks        *ebpf.MapSpec `ebpf:"stacks"`
 	Start         *ebpf.MapSpec `ebpf:"start"`
 	UnwindEntries *ebpf.MapSpec `ebpf:"unwind_entries"`
@@ -177,6 +219,7 @@ type offwakeVariableSpecs struct {
 	DwarfUnwind  *ebpf.VariableSpec `ebpf:"dwarf_unwind"`
 	IncludeIdle  *ebpf.VariableSpec `ebpf:"include_idle"`
 	KernelStacks *ebpf.VariableSpec `ebpf:"kernel_stacks"`
+	LuaEnabled   *ebpf.VariableSpec `ebpf:"lua_enabled"`
 	MaxBlockNs   *ebpf.VariableSpec `ebpf:"max_block_ns"`
 	MinBlockNs   *ebpf.VariableSpec `ebpf:"min_block_ns"`
 	StateMask    *ebpf.VariableSpec `ebpf:"state_mask"`
@@ -207,6 +250,9 @@ func (o *offwakeObjects) Close() error {
 type offwakeMaps struct {
 	Counts        *ebpf.Map `ebpf:"counts"`
 	Errors        *ebpf.Map `ebpf:"errors"`
+	LuaProcs      *ebpf.Map `ebpf:"lua_procs"`
+	LuaScratch    *ebpf.Map `ebpf:"lua_scratch"`
+	LuaStacks     *ebpf.Map `ebpf:"lua_stacks"`
 	Stacks        *ebpf.Map `ebpf:"stacks"`
 	Start         *ebpf.Map `ebpf:"start"`
 	UnwindEntries *ebpf.Map `ebpf:"unwind_entries"`
@@ -221,6 +267,9 @@ func (m *offwakeMaps) Close() error {
 	return _OffwakeClose(
 		m.Counts,
 		m.Errors,
+		m.LuaProcs,
+		m.LuaScratch,
+		m.LuaStacks,
 		m.Stacks,
 		m.Start,
 		m.UnwindEntries,
@@ -239,6 +288,7 @@ type offwakeVariables struct {
 	DwarfUnwind  *ebpf.Variable `ebpf:"dwarf_unwind"`
 	IncludeIdle  *ebpf.Variable `ebpf:"include_idle"`
 	KernelStacks *ebpf.Variable `ebpf:"kernel_stacks"`
+	LuaEnabled   *ebpf.Variable `ebpf:"lua_enabled"`
 	MaxBlockNs   *ebpf.Variable `ebpf:"max_block_ns"`
 	MinBlockNs   *ebpf.Variable `ebpf:"min_block_ns"`
 	StateMask    *ebpf.Variable `ebpf:"state_mask"`

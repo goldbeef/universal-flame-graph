@@ -19,6 +19,9 @@ type mapping struct {
 
 func (m *mapping) special() bool { return strings.HasPrefix(m.path, "[") }
 
+// memfd reports a mapping of a memfd_create file: memory with a name, no file to read symbols from.
+func (m *mapping) memfd() bool { return strings.HasPrefix(m.path, "/memfd:") }
+
 // parseMaps parses /proc/<pid>/maps, keeping executable mappings sorted by start address.
 //
 //	55d0c7a00000-55d0c7a2e000 r-xp 00002000 08:01 1835014    /usr/bin/bash

@@ -13,6 +13,40 @@ import (
 	"github.com/cilium/ebpf"
 )
 
+type wakeupLuaProc struct {
+	_     structs.HostLayout
+	State uint64
+	O     struct {
+		_            structs.HostLayout
+		StateCi      uint32
+		StateBaseCi  uint32
+		CiFunc       uint32
+		CiPrevious   uint32
+		CiCallstatus uint32
+		ClosureProto uint32
+		StatusC      uint32
+		StatusFresh  uint32
+	}
+}
+
+type wakeupLuaStack struct {
+	_    structs.HostLayout
+	N    uint32
+	Tgid uint32
+	Cont uint64
+	F    [64]uint64
+}
+
+type wakeupLuaWalk struct {
+	_    structs.HostLayout
+	Ci   uint64
+	Base uint64
+	Hash uint64
+	Tgid uint32
+	N    uint32
+	St   wakeupLuaStack
+}
+
 type wakeupUfgUnwindEntry struct {
 	_       structs.HostLayout
 	Pc      uint32
@@ -69,6 +103,7 @@ type wakeupWakeupKey struct {
 		Pcomm       [16]int8
 		UserLr      uint64
 		UserHash    uint64
+		LuaHash     uint64
 	}
 	TargetComm  [16]int8
 	TargetPcomm [16]int8
@@ -80,6 +115,9 @@ type wakeupWakeupKey struct {
 const (
 	wakeupMapCounts        = "counts"
 	wakeupMapErrors        = "errors"
+	wakeupMapLuaProcs      = "lua_procs"
+	wakeupMapLuaScratch    = "lua_scratch"
+	wakeupMapLuaStacks     = "lua_stacks"
 	wakeupMapStacks        = "stacks"
 	wakeupMapStart         = "start"
 	wakeupMapUnwindEntries = "unwind_entries"
@@ -92,6 +130,7 @@ const (
 	wakeupVarDwarfUnwind   = "dwarf_unwind"
 	wakeupVarIncludeIdle   = "include_idle"
 	wakeupVarKernelStacks  = "kernel_stacks"
+	wakeupVarLuaEnabled    = "lua_enabled"
 	wakeupVarMaxBlockNs    = "max_block_ns"
 	wakeupVarMinBlockNs    = "min_block_ns"
 	wakeupVarStateMask     = "state_mask"
@@ -152,6 +191,9 @@ type wakeupProgramSpecs struct {
 type wakeupMapSpecs struct {
 	Counts        *ebpf.MapSpec `ebpf:"counts"`
 	Errors        *ebpf.MapSpec `ebpf:"errors"`
+	LuaProcs      *ebpf.MapSpec `ebpf:"lua_procs"`
+	LuaScratch    *ebpf.MapSpec `ebpf:"lua_scratch"`
+	LuaStacks     *ebpf.MapSpec `ebpf:"lua_stacks"`
 	Stacks        *ebpf.MapSpec `ebpf:"stacks"`
 	Start         *ebpf.MapSpec `ebpf:"start"`
 	UnwindEntries *ebpf.MapSpec `ebpf:"unwind_entries"`
@@ -168,6 +210,7 @@ type wakeupVariableSpecs struct {
 	DwarfUnwind  *ebpf.VariableSpec `ebpf:"dwarf_unwind"`
 	IncludeIdle  *ebpf.VariableSpec `ebpf:"include_idle"`
 	KernelStacks *ebpf.VariableSpec `ebpf:"kernel_stacks"`
+	LuaEnabled   *ebpf.VariableSpec `ebpf:"lua_enabled"`
 	MaxBlockNs   *ebpf.VariableSpec `ebpf:"max_block_ns"`
 	MinBlockNs   *ebpf.VariableSpec `ebpf:"min_block_ns"`
 	StateMask    *ebpf.VariableSpec `ebpf:"state_mask"`
@@ -198,6 +241,9 @@ func (o *wakeupObjects) Close() error {
 type wakeupMaps struct {
 	Counts        *ebpf.Map `ebpf:"counts"`
 	Errors        *ebpf.Map `ebpf:"errors"`
+	LuaProcs      *ebpf.Map `ebpf:"lua_procs"`
+	LuaScratch    *ebpf.Map `ebpf:"lua_scratch"`
+	LuaStacks     *ebpf.Map `ebpf:"lua_stacks"`
 	Stacks        *ebpf.Map `ebpf:"stacks"`
 	Start         *ebpf.Map `ebpf:"start"`
 	UnwindEntries *ebpf.Map `ebpf:"unwind_entries"`
@@ -211,6 +257,9 @@ func (m *wakeupMaps) Close() error {
 	return _WakeupClose(
 		m.Counts,
 		m.Errors,
+		m.LuaProcs,
+		m.LuaScratch,
+		m.LuaStacks,
 		m.Stacks,
 		m.Start,
 		m.UnwindEntries,
@@ -228,6 +277,7 @@ type wakeupVariables struct {
 	DwarfUnwind  *ebpf.Variable `ebpf:"dwarf_unwind"`
 	IncludeIdle  *ebpf.Variable `ebpf:"include_idle"`
 	KernelStacks *ebpf.Variable `ebpf:"kernel_stacks"`
+	LuaEnabled   *ebpf.Variable `ebpf:"lua_enabled"`
 	MaxBlockNs   *ebpf.Variable `ebpf:"max_block_ns"`
 	MinBlockNs   *ebpf.Variable `ebpf:"min_block_ns"`
 	StateMask    *ebpf.Variable `ebpf:"state_mask"`

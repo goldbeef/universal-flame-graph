@@ -13,6 +13,40 @@ import (
 	"github.com/cilium/ebpf"
 )
 
+type samplerLuaProc struct {
+	_     structs.HostLayout
+	State uint64
+	O     struct {
+		_            structs.HostLayout
+		StateCi      uint32
+		StateBaseCi  uint32
+		CiFunc       uint32
+		CiPrevious   uint32
+		CiCallstatus uint32
+		ClosureProto uint32
+		StatusC      uint32
+		StatusFresh  uint32
+	}
+}
+
+type samplerLuaStack struct {
+	_    structs.HostLayout
+	N    uint32
+	Tgid uint32
+	Cont uint64
+	F    [64]uint64
+}
+
+type samplerLuaWalk struct {
+	_    structs.HostLayout
+	Ci   uint64
+	Base uint64
+	Hash uint64
+	Tgid uint32
+	N    uint32
+	St   samplerLuaStack
+}
+
 type samplerStackKey struct {
 	_           structs.HostLayout
 	Tgid        uint32
@@ -23,6 +57,7 @@ type samplerStackKey struct {
 	Pcomm       [16]int8
 	UserLr      uint64
 	UserHash    uint64
+	LuaHash     uint64
 }
 
 type samplerUfgUnwindEntry struct {
@@ -75,6 +110,9 @@ type samplerUfgUstack struct {
 const (
 	samplerMapCounts        = "counts"
 	samplerMapErrors        = "errors"
+	samplerMapLuaProcs      = "lua_procs"
+	samplerMapLuaScratch    = "lua_scratch"
+	samplerMapLuaStacks     = "lua_stacks"
 	samplerMapStacks        = "stacks"
 	samplerMapUnwindEntries = "unwind_entries"
 	samplerMapUnwindProcs   = "unwind_procs"
@@ -85,6 +123,7 @@ const (
 	samplerVarDwarfUnwind   = "dwarf_unwind"
 	samplerVarIncludeIdle   = "include_idle"
 	samplerVarKernelStacks  = "kernel_stacks"
+	samplerVarLuaEnabled    = "lua_enabled"
 	samplerVarMaxBlockNs    = "max_block_ns"
 	samplerVarMinBlockNs    = "min_block_ns"
 	samplerVarStateMask     = "state_mask"
@@ -144,6 +183,9 @@ type samplerProgramSpecs struct {
 type samplerMapSpecs struct {
 	Counts        *ebpf.MapSpec `ebpf:"counts"`
 	Errors        *ebpf.MapSpec `ebpf:"errors"`
+	LuaProcs      *ebpf.MapSpec `ebpf:"lua_procs"`
+	LuaScratch    *ebpf.MapSpec `ebpf:"lua_scratch"`
+	LuaStacks     *ebpf.MapSpec `ebpf:"lua_stacks"`
 	Stacks        *ebpf.MapSpec `ebpf:"stacks"`
 	UnwindEntries *ebpf.MapSpec `ebpf:"unwind_entries"`
 	UnwindProcs   *ebpf.MapSpec `ebpf:"unwind_procs"`
@@ -159,6 +201,7 @@ type samplerVariableSpecs struct {
 	DwarfUnwind  *ebpf.VariableSpec `ebpf:"dwarf_unwind"`
 	IncludeIdle  *ebpf.VariableSpec `ebpf:"include_idle"`
 	KernelStacks *ebpf.VariableSpec `ebpf:"kernel_stacks"`
+	LuaEnabled   *ebpf.VariableSpec `ebpf:"lua_enabled"`
 	MaxBlockNs   *ebpf.VariableSpec `ebpf:"max_block_ns"`
 	MinBlockNs   *ebpf.VariableSpec `ebpf:"min_block_ns"`
 	StateMask    *ebpf.VariableSpec `ebpf:"state_mask"`
@@ -189,6 +232,9 @@ func (o *samplerObjects) Close() error {
 type samplerMaps struct {
 	Counts        *ebpf.Map `ebpf:"counts"`
 	Errors        *ebpf.Map `ebpf:"errors"`
+	LuaProcs      *ebpf.Map `ebpf:"lua_procs"`
+	LuaScratch    *ebpf.Map `ebpf:"lua_scratch"`
+	LuaStacks     *ebpf.Map `ebpf:"lua_stacks"`
 	Stacks        *ebpf.Map `ebpf:"stacks"`
 	UnwindEntries *ebpf.Map `ebpf:"unwind_entries"`
 	UnwindProcs   *ebpf.Map `ebpf:"unwind_procs"`
@@ -201,6 +247,9 @@ func (m *samplerMaps) Close() error {
 	return _SamplerClose(
 		m.Counts,
 		m.Errors,
+		m.LuaProcs,
+		m.LuaScratch,
+		m.LuaStacks,
 		m.Stacks,
 		m.UnwindEntries,
 		m.UnwindProcs,
@@ -217,6 +266,7 @@ type samplerVariables struct {
 	DwarfUnwind  *ebpf.Variable `ebpf:"dwarf_unwind"`
 	IncludeIdle  *ebpf.Variable `ebpf:"include_idle"`
 	KernelStacks *ebpf.Variable `ebpf:"kernel_stacks"`
+	LuaEnabled   *ebpf.Variable `ebpf:"lua_enabled"`
 	MaxBlockNs   *ebpf.Variable `ebpf:"max_block_ns"`
 	MinBlockNs   *ebpf.Variable `ebpf:"min_block_ns"`
 	StateMask    *ebpf.Variable `ebpf:"state_mask"`

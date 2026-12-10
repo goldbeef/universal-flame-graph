@@ -560,6 +560,9 @@ eBPF walks user stacks by frame pointer, so stack quality depends on the program
 | Gray boxes such as `[libc.so.6]` or `[nginx]` | install the debug symbols of that file; ufg finds them by itself (see [Symbols and debug files](#symbols-and-debug-files)) |
 | Java | start with `-XX:+PreserveFramePointer`; on JDK 17+ `jcmd <pid> Compiler.perfmap` writes `/tmp/perf-<pid>.map`, from which ufg reads JIT method names |
 | Node.js | `--perf-basic-prof` |
+| Python 3.12+ | `python -X perf` (see `test/pydemo`) |
+| .NET | `DOTNET_PerfMapEnabled=1` writes the perf map; `DOTNET_ReadyToRun=0` also names framework methods (see `test/csharpdemo`) |
+| Lua 5.4 | nothing to set: ufg reads the interpreter's call list and shows Lua functions as `lua::name:file:line` (Linux 5.17+). The interpreter needs its symbol table: Ubuntu's `lua5.4` is stripped, so build Lua from source (see `test/luademo`) |
 | `Lost events` reported | raise `--stack-storage` |
 
 ### Frame pointers and `.eh_frame` unwinding
@@ -711,11 +714,13 @@ internal/collector/   loading BPF, reading maps, assembling stacks; the probe co
 internal/spec/        ProbeSpec: parsing, validation, environment checks, probe listings
 internal/recipe/      the recipe library (recipes/*.yaml), params, matching descriptions to recipes
 internal/symbolize/   kernel / ELF / debug file / JIT symbolization, demangling
+internal/lua/         Lua 5.4: finding the interpreter, naming and merging Lua frames
 internal/profile/     the common data model and folded I/O
 internal/render/      SVG rendering and palettes, differential flame graphs
 internal/planner/     the model planner: OpenAI-compatible client, lookup tools, redaction
 internal/explain/     explaining flame graphs with a model: summary and prompt
 test/cdemo/           C demos and stack verification
+test/*demo/           the same graphs for Go, Java, Python, TypeScript, Lua and C#, each with run.sh and verify.py
 DESIGN.md             design: architecture, data model, verification results, roadmap
 ```
 

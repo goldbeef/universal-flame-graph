@@ -17,6 +17,7 @@ import (
 	"github.com/cilium/ebpf/rlimit"
 	"golang.org/x/sys/unix"
 
+	"ufg/internal/lua"
 	"ufg/internal/profile"
 	"ufg/internal/symbolize"
 )
@@ -36,6 +37,7 @@ type stackKey struct {
 	PComm       [16]byte // process name
 	UserLR      uint64   // user-space link register, see insertLeafCaller
 	UserHash    uint64   // when UserStackID is ustackDWARF: the key of the stack in ustacks
+	LuaHash     uint64   // the Lua call chain in lua_stacks (see bpf/lua.h); 0: none
 }
 
 func (k *stackKey) comm() string  { return cString(k.Comm[:]) }
@@ -60,6 +62,7 @@ type bpfSession struct {
 	ustacks map[uint64][]uint64 // user stacks unwound by .eh_frame (keyed by the hash of the whole stack)
 	unw     *unwinder           // --unwind dwarf: the unwind rules of the target process
 	comm    string              // --comm, see commFrames
+	lua     *luaTracker         // Lua interpreters (nil without user stacks)
 	// extra are objects loaded separately that share coll's maps (one per probe in the probe collector,
 	// see bpf/probe.bpf.c).
 	extra []*ebpf.Collection
@@ -73,6 +76,7 @@ func commonVars(o Options) map[string]any {
 		"user_stacks":   o.UserStacks,
 		"kernel_stacks": o.KernelStacks,
 		"include_idle":  o.IncludeIdle,
+		"lua_enabled":   o.UserStacks,
 	}
 }
 
@@ -109,6 +113,7 @@ func load(spec *ebpf.CollectionSpec, vars map[string]any, o Options) (*bpfSessio
 			return nil, err
 		}
 	}
+	s.lua = startLua(coll, o)
 	return s, nil
 }
 
@@ -256,6 +261,7 @@ func (s *bpfSession) stop() error {
 		}
 	}
 	s.links = nil
+	s.lua.close() // a last pass names the Lua functions of the final samples
 	return errors.Join(errs...)
 }
 
@@ -367,6 +373,10 @@ func (s *bpfSession) frames(sym symbolize.Symbolizer, k *stackKey) []profile.Fra
 	out = append(out, commFrames(s.comm, k.pcomm(), k.comm())...)
 	for i := len(user) - 1; i >= 0; i-- {
 		out = append(out, sym.User(k.TGID, user[i]))
+	}
+	if groups := s.lua.groups(k.LuaHash); groups != nil {
+		n := len(commFrames(s.comm, k.pcomm(), k.comm()))
+		out = append(out[:n:n], lua.Splice(out[n:], isLuaExecute, groups)...)
 	}
 	start := len(out)
 	for i := len(kern) - 1; i >= 0; i-- {

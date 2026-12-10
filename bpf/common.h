@@ -31,6 +31,7 @@ struct stack_key {
 	char pcomm[TASK_COMM_LEN];	/* process name: the comm of the thread group leader */
 	__u64 user_lr;		/* user link register (arm64 x30); 0 if not captured. See current_user_lr */
 	__u64 user_hash;	/* when user_stack_id is USTACK_DWARF: the key of the stack in ustacks (see unwind.h) */
+	__u64 lua_hash;		/* the Lua call chain in lua_stacks (see lua.h); 0: none */
 };
 
 /* ---- set in .rodata by user space before loading; the verifier prunes dead code by them ---- */
@@ -171,6 +172,7 @@ static __always_inline __u64 current_user_lr(void)
 }
 
 #include "unwind.h"
+#include "lua.h"
 
 /* Takes the stacks of the current task: call only in the current task's context. */
 static __always_inline void fill_current_key(void *ctx, struct stack_key *key)
@@ -187,6 +189,9 @@ static __always_inline void fill_current_key(void *ctx, struct stack_key *key)
 
 	key->user_stack_id = -1;
 	key->user_hash = 0;
+	key->lua_hash = 0;
+	if (user_stacks)
+		lua_capture(key);
 	if (user_stacks && !dwarf_user_stack(key)) {
 		ret = bpf_get_stackid(ctx, &stacks, BPF_F_USER_STACK);
 		key->user_stack_id = ret;

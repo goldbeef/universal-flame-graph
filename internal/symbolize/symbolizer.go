@@ -107,8 +107,9 @@ func (d *Default) resolve(tgid uint32, ip uint64) profile.Frame {
 		}
 	}
 	switch {
-	case m == nil || m.path == "" || strings.HasPrefix(m.path, "[anon"):
-		// anonymous mappings (including [anon:name]) usually hold JIT code
+	case m == nil || m.path == "" || strings.HasPrefix(m.path, "[anon") || m.memfd():
+		// anonymous mappings (including [anon:name]) usually hold JIT code, and so do memfd mappings:
+		// .NET 7+ maps its code twice from a memfd (/memfd:doublemapper), writable and executable
 		if name, ok := d.jitLookup(tgid, p, ip); ok {
 			return profile.Frame{Name: d.demangle(name), Kind: profile.KindJIT}
 		}

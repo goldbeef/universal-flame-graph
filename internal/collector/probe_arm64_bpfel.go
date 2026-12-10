@@ -13,6 +13,40 @@ import (
 	"github.com/cilium/ebpf"
 )
 
+type probeLuaProc struct {
+	_     structs.HostLayout
+	State uint64
+	O     struct {
+		_            structs.HostLayout
+		StateCi      uint32
+		StateBaseCi  uint32
+		CiFunc       uint32
+		CiPrevious   uint32
+		CiCallstatus uint32
+		ClosureProto uint32
+		StatusC      uint32
+		StatusFresh  uint32
+	}
+}
+
+type probeLuaStack struct {
+	_    structs.HostLayout
+	N    uint32
+	Tgid uint32
+	Cont uint64
+	F    [64]uint64
+}
+
+type probeLuaWalk struct {
+	_    structs.HostLayout
+	Ci   uint64
+	Base uint64
+	Hash uint64
+	Tgid uint32
+	N    uint32
+	St   probeLuaStack
+}
+
 type probeProbeKey struct {
 	_   structs.HostLayout
 	Key struct {
@@ -25,6 +59,7 @@ type probeProbeKey struct {
 		Pcomm       [16]int8
 		UserLr      uint64
 		UserHash    uint64
+		LuaHash     uint64
 	}
 	ProbeId uint32
 	Pad     uint32
@@ -93,6 +128,9 @@ type probeUfgUstack struct {
 const (
 	probeMapCounts         = "counts"
 	probeMapErrors         = "errors"
+	probeMapLuaProcs       = "lua_procs"
+	probeMapLuaScratch     = "lua_scratch"
+	probeMapLuaStacks      = "lua_stacks"
 	probeMapSampleCtr      = "sample_ctr"
 	probeMapStacks         = "stacks"
 	probeMapStart          = "start"
@@ -121,6 +159,7 @@ const (
 	probeVarFieldSize      = "field_size"
 	probeVarIncludeIdle    = "include_idle"
 	probeVarKernelStacks   = "kernel_stacks"
+	probeVarLuaEnabled     = "lua_enabled"
 	probeVarMatchN         = "match_n"
 	probeVarMaxBlockNs     = "max_block_ns"
 	probeVarMaxValue       = "max_value"
@@ -196,6 +235,9 @@ type probeProgramSpecs struct {
 type probeMapSpecs struct {
 	Counts        *ebpf.MapSpec `ebpf:"counts"`
 	Errors        *ebpf.MapSpec `ebpf:"errors"`
+	LuaProcs      *ebpf.MapSpec `ebpf:"lua_procs"`
+	LuaScratch    *ebpf.MapSpec `ebpf:"lua_scratch"`
+	LuaStacks     *ebpf.MapSpec `ebpf:"lua_stacks"`
 	SampleCtr     *ebpf.MapSpec `ebpf:"sample_ctr"`
 	Stacks        *ebpf.MapSpec `ebpf:"stacks"`
 	Start         *ebpf.MapSpec `ebpf:"start"`
@@ -223,6 +265,7 @@ type probeVariableSpecs struct {
 	FieldSize      *ebpf.VariableSpec `ebpf:"field_size"`
 	IncludeIdle    *ebpf.VariableSpec `ebpf:"include_idle"`
 	KernelStacks   *ebpf.VariableSpec `ebpf:"kernel_stacks"`
+	LuaEnabled     *ebpf.VariableSpec `ebpf:"lua_enabled"`
 	MatchN         *ebpf.VariableSpec `ebpf:"match_n"`
 	MaxBlockNs     *ebpf.VariableSpec `ebpf:"max_block_ns"`
 	MaxValue       *ebpf.VariableSpec `ebpf:"max_value"`
@@ -263,6 +306,9 @@ func (o *probeObjects) Close() error {
 type probeMaps struct {
 	Counts        *ebpf.Map `ebpf:"counts"`
 	Errors        *ebpf.Map `ebpf:"errors"`
+	LuaProcs      *ebpf.Map `ebpf:"lua_procs"`
+	LuaScratch    *ebpf.Map `ebpf:"lua_scratch"`
+	LuaStacks     *ebpf.Map `ebpf:"lua_stacks"`
 	SampleCtr     *ebpf.Map `ebpf:"sample_ctr"`
 	Stacks        *ebpf.Map `ebpf:"stacks"`
 	Start         *ebpf.Map `ebpf:"start"`
@@ -277,6 +323,9 @@ func (m *probeMaps) Close() error {
 	return _ProbeClose(
 		m.Counts,
 		m.Errors,
+		m.LuaProcs,
+		m.LuaScratch,
+		m.LuaStacks,
 		m.SampleCtr,
 		m.Stacks,
 		m.Start,
@@ -305,6 +354,7 @@ type probeVariables struct {
 	FieldSize      *ebpf.Variable `ebpf:"field_size"`
 	IncludeIdle    *ebpf.Variable `ebpf:"include_idle"`
 	KernelStacks   *ebpf.Variable `ebpf:"kernel_stacks"`
+	LuaEnabled     *ebpf.Variable `ebpf:"lua_enabled"`
 	MatchN         *ebpf.Variable `ebpf:"match_n"`
 	MaxBlockNs     *ebpf.Variable `ebpf:"max_block_ns"`
 	MaxValue       *ebpf.Variable `ebpf:"max_value"`

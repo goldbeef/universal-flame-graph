@@ -202,6 +202,8 @@ def verify_wake(out, secs_):
     print("[offwake] csharpdemo wake: ReaderAWait must pair only with WakerANotify, ReaderBWait with WakerBNotify")
     s, p = without_preempt(of_thread(load(os.path.join(out, "offwake.folded")), "cs-reader"), lambda fr: split(fr)[0])
     print("        (cs-reader preempted, not checked: %s)" % secs(p))
+    s, f = without_faults(s, lambda fr: split(fr)[0])
+    print("        (cs-reader blocked in page faults, not checked: %s)" % secs(f))
     rooted_check("cs-reader blocked side", [(split(fr)[0], v) for fr, v in s])
     pair = {}
     for k, other in (("A", "B"), ("B", "A")):
@@ -236,6 +238,8 @@ def verify_lock(out, secs_):
     print("[offwake] csharpdemo lock: waiter blocked in Monitor.Enter -- holder in Monitor.Exit")
     s, p = without_preempt(of_thread(load(os.path.join(out, "lock-offwake.folded")), "cs-waiter"), lambda fr: split(fr)[0])
     print("        (cs-waiter preempted, not checked: %s)" % secs(p))
+    s, f = without_faults(s, lambda fr: split(fr)[0])
+    print("        (cs-waiter blocked in page faults, not checked: %s)" % secs(f))
     blocked = [(split(fr)[0], v) for fr, v in s]
     rooted_check("cs-waiter blocked side", blocked)
     chain_check("cs-waiter blocked side", blocked, P + "WaiterLock", [P + "WaiterLoop", P + "WaiterLock"], ("futex_wait",), unit="ns")

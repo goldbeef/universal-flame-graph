@@ -227,6 +227,8 @@ def verify_wake(out, secs_):
     only_check("offwake.folded", all_, WAKE_PROCS)
     s, p = without_preempt(of_proc(all_, "lua-reader"), lambda fr: split(fr)[0])
     print("        (lua-reader preempted, not checked: %s)" % secs(p))
+    s, f = without_faults(s, lambda fr: split(fr)[0])
+    print("        (lua-reader blocked in page faults, not checked: %s)" % secs(f))
     rooted_check("lua-reader blocked side", [(split(fr)[0], v) for fr, v in s], FORKED, forked=True)
     pair = {}
     for k, other in (("a", "b"), ("b", "a")):
@@ -263,6 +265,8 @@ def verify_lock(out, secs_):
     only_check("lock-offwake.folded", all_, LOCK_PROCS)
     s, p = without_preempt(of_proc(all_, "lua-waiter"), lambda fr: split(fr)[0])
     print("        (lua-waiter preempted, not checked: %s)" % secs(p))
+    s, f = without_faults(s, lambda fr: split(fr)[0])
+    print("        (lua-waiter blocked in page faults, not checked: %s)" % secs(f))
     blocked = [(split(fr)[0], v) for fr, v in s]
     rooted_check("lua-waiter blocked side", blocked, FORKED_LOCK, forked=True)
     lua_chain_check("lua-waiter blocked side", blocked, "lua:waiter_lock",

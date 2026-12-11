@@ -145,5 +145,5 @@ byte per page from C#, and unmaps it, so every write faults in `Program::Touch` 
   checks passed in two runs in a row. Without `DOTNET_JITMinOpts=1`, 18 failed, all from the missing
   frames above. One earlier run had a single page fault (of 770,871) whose stack was only
   `Program::Touch`, and failed its rooted check; it has not come back. With
-  `dotnet-runtime-8.0-dbgsym` installed there too, the runtime's frames have names, as on arm64; only
-  libc's thread entry stays `[libc.so.6]` (its symbols are in `libc6-dbg`).
+  `dotnet-runtime-8.0-dbgsym` and `libc6-dbg` installed there too, every frame of the demo's threads
+  has a name, down to libc's `clone3 → start_thread`.

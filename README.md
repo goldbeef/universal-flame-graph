@@ -561,7 +561,7 @@ eBPF walks user stacks by frame pointer, so stack quality depends on the program
 | Java | start with `-XX:+PreserveFramePointer`; on JDK 17+ `jcmd <pid> Compiler.perfmap` writes `/tmp/perf-<pid>.map`, from which ufg reads JIT method names |
 | Node.js | `--perf-basic-prof` |
 | Python 3.12+ | `python -X perf` (see `test/pydemo`) |
-| .NET | `DOTNET_PerfMapEnabled=1` writes the perf map; `DOTNET_ReadyToRun=0` also names framework methods (see `test/csharpdemo`) |
+| .NET | `DOTNET_PerfMapEnabled=1` writes the perf map; `DOTNET_ReadyToRun=0` also names framework methods. On x86_64 optimized methods may have no frame pointer, so callers go missing; `DOTNET_JITMinOpts=1` keeps every frame, at the cost of unoptimized code (see `test/csharpdemo`) |
 | Lua 5.4 | nothing to set: ufg reads the interpreter's call list and shows Lua functions as `lua::name:file:line` (Linux 5.17+). The interpreter needs its symbol table: Ubuntu's `lua5.4` is stripped, so build Lua from source (see `test/luademo`) |
 | `Lost events` reported | raise `--stack-storage` |
 

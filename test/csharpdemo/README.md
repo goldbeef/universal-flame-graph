@@ -18,7 +18,9 @@ each. All 41 checks passed. The numbers below come from that run.
 
 ## Running them
 
-On Linux, as root, with the .NET 8 SDK (`apt install dotnet-sdk-8.0` on Ubuntu 22.04 and later):
+On Linux, as root, with the .NET 8 SDK (`apt install dotnet-sdk-8.0` on Ubuntu 22.04 and later). With
+only the runtime (`dotnet-runtime-8.0`), copy `build/` from a machine that built it: the `.dll` runs
+on any architecture.
 
 ```bash
 ./run.sh ../../bin/ufg-linux-arm64 5            # build, record all seven graphs into out/, check them
@@ -35,10 +37,17 @@ stay out of root's home). The whole run takes about 50 seconds.
 - **`DOTNET_ReadyToRun=0`** (optional). Most framework code ships precompiled (ReadyToRun), and the
   perf map does not name it. With this setting the runtime compiles those methods too, so
   `Thread.Sleep` and `EventWaitHandle.Set` get names. It costs some start-up time.
-- **Frame pointers** come for free: the JIT keeps them in every method it compiles.
+- **Frame pointers.** The arm64 JIT keeps them in every method it compiles. The x86_64 JIT does too
+  at the first tiers (`QuickJitted`, `InstrumentedTier`), but its optimized code (`OptimizedTier1`)
+  leaves them out of simple methods (an "rsp based frame"; `DOTNET_JitDisasm=<method>` shows which).
+  ufg walks stacks by frame pointer, as perf does, so such a method's caller is skipped: once the demo
+  methods were optimized, `Program::PathALeaf` sat directly under `StartHelper::RunWorker`, without
+  `WorkerLoop → PathAOuter → PathAMiddle`. On x86_64 `run.sh` sets `DOTNET_JITMinOpts=1`, which
+  compiles every method unoptimized and with a frame (`[MinOptJitted]`). It slows the code down, so
+  for a real service it is a trade-off; `DOTNET_JitFramed` has no effect in release runtimes.
 
-`run.sh` sets both variables. Nothing else is needed; the demo methods are `NoInlining` only so each
-one stays a frame.
+`run.sh` sets the first two variables everywhere and `DOTNET_JITMinOpts` on x86_64. Nothing else is
+needed; the demo methods are `NoInlining` only so each one stays a frame.
 
 .NET 7 and later run their JIT code from a memfd (`/memfd:doublemapper` in `/proc/<pid>/maps`), mapped
 twice, writable and executable (W^X). ufg treats memfd mappings like anonymous ones and names them
@@ -131,5 +140,9 @@ byte per page from C#, and unmaps it, so every write faults in `Program::Touch` 
 
 - `run.sh` deletes each demo's perf maps (`/tmp/perf-<pid>.map`, `/tmp/perfinfo-<pid>.map`) when the
   demo stops.
-- The demos have not been run on x86_64 yet: the x86 test machine has 412MB of memory, too little for
-  the .NET SDK.
+- **x86_64.** On an x86_64 machine (Ubuntu 24.04, kernel 7.0, 412MB of memory) with only
+  `dotnet-runtime-8.0` and the `build/` copied from the arm64 VM, `STACK_STORAGE=16384`, all 41
+  checks passed in two runs in a row. Without `DOTNET_JITMinOpts=1`, 18 failed, all from the missing
+  frames above. One earlier run had a single page fault (of 770,871) whose stack was only
+  `Program::Touch`, and failed its rooted check; it has not come back. There the runtime has no debug
+  symbols, so its frames are `[libcoreclr.so]`.

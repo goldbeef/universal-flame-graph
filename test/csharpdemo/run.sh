@@ -3,6 +3,9 @@
 # verify.py.
 #
 # Usage (Linux, root, a .NET 8 SDK with dotnet on PATH): run.sh <ufg binary> [seconds per recording, default 5]
+# With only the .NET 8 runtime (dotnet-runtime-8.0), copy build/ from a machine that built it: the
+# .dll runs on any architecture, and run.sh builds only when build/csharpdemo.dll is missing or older
+# than Program.cs.
 # UFG_FLAGS is appended to every ufg record. STACK_STORAGE (default 65536) sizes ufg's stack maps,
 # about 1KB of locked kernel memory per entry: use 16384 on a machine with little memory.
 #
@@ -18,6 +21,12 @@ D=${2:-5}
 WARM=${WARM:-2} # seconds for the runtime to start and compile the demo's methods
 OUT=out
 export DOTNET_PerfMapEnabled=1 DOTNET_ReadyToRun=0 DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1
+# On x86_64 the optimizing JIT leaves the frame pointer out of simple methods, and a frame-pointer
+# walk skips them (see README.md). JITMinOpts=1 compiles everything unoptimized, with frames, so the
+# demo's chains are complete. The arm64 JIT always keeps frames.
+if [ "$(uname -m)" = x86_64 ]; then
+	export DOTNET_JITMinOpts=${DOTNET_JITMinOpts:-1}
+fi
 
 cleanup() { pkill -f 'build/csharpdemo.dll [a-z]*$' || true; }
 trap cleanup EXIT
@@ -31,7 +40,7 @@ if [ ! -f build/csharpdemo.dll ] || [ Program.cs -nt build/csharpdemo.dll ]; the
 		dotnet build -c Release -o build >"$OUT/build.log" 2>&1
 	fi || { cat "$OUT/build.log"; exit 1; }
 fi
-echo ".NET: $(dotnet --version)" >"$OUT/dotnet.txt"
+echo ".NET: $(dotnet --list-runtimes | grep Microsoft.NETCore.App)" >"$OUT/dotnet.txt"
 
 # record <demo> <type> <name> [ufg flags...]: start the demo, let it warm up, record it by pid into
 # $OUT/<name>.folded.

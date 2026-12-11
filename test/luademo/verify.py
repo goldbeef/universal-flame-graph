@@ -70,18 +70,41 @@ def of_proc(samples, proc):
     return [(fr[1:], v) for fr, v in samples if len(fr) > 1 and fr[0].name == proc]
 
 
+def only_check(label, samples, procs):
+    """Every stack starts at one of the demo's processes: run.sh records the demo's pids only."""
+    others = sorted({fr[0].name for fr, _ in samples if fr and fr[0].name not in procs})
+    check(not others, "%s: only the demo's processes (others: %s)" % (label, ", ".join(others) or "none"))
+
+
+WAKE_PROCS = {"lua", "lua-reader", "lua-waker-a", "lua-waker-b"}
+LOCK_PROCS = {"lua", "lua-holder", "lua-waiter"}
+
+
 def woken(samples, blocked, waker):
     """Wakeup samples of process blocked woken by process waker (<blocked>;<waker>;...): the waker's stack."""
     return [(fr[2:], v) for fr, v in samples if len(fr) > 2 and fr[0].name == blocked and fr[1].name == waker]
 
 
 # The kernel frames through which a task switched out by an interrupt while running (preempted, not
-# blocked) enters the scheduler: arm64, and x86_64.
-PREEMPT = {"do_notify_resume", "exit_to_user_mode_loop", "irqentry_exit", "irqentry_exit_to_user_mode"}
+# blocked) enters the scheduler (arm64, and x86_64), and the kernel's own preemption points
+# (preempt_schedule*, e.g. in a might_resched inside a syscall).
+PREEMPT = {"do_notify_resume", "exit_to_user_mode_loop", "irqentry_exit", "irqentry_exit_to_user_mode",
+           "preempt_schedule_common", "preempt_schedule"}
 
 
 def without_preempt(samples, part=lambda fr: fr):
     kept = [(fr, v) for fr, v in samples if not any(f.name in PREEMPT for f in part(fr))]
+    return kept, sum(v for _, v in samples) - sum(v for _, v in kept)
+
+
+# The kernel frames of a user page fault (x86_64, arm64). A thread can block in one (a page being read
+# back or migrated, on a machine short of memory): real off-CPU time, but not the wait a demo measures.
+FAULT = {"asm_exc_page_fault", "exc_page_fault", "el0_da", "el0_ia", "do_mem_abort"}
+
+
+def without_faults(samples, part=lambda fr: fr):
+    """Drops stacks blocked in a page fault; returns the rest and the weight dropped."""
+    kept = [(fr, v) for fr, v in samples if not any(f.name in FAULT for f in part(fr))]
     return kept, sum(v for _, v in samples) - sum(v for _, v in kept)
 
 
@@ -171,12 +194,14 @@ def verify_offcpu(out, secs_):
     print("[offcpu] luademo.lua offcpu: sleep_a (60ms) vs sleep_b (30ms)")
     s = of_proc(load(os.path.join(out, "offcpu.folded")), "lua-sleeper")
     rooted_check("lua-sleeper", s)
+    total = sum(v for _, v in s)
+    s, f = without_faults(s)
+    print("        (lua-sleeper blocked in page faults, not checked: %s)" % secs(f))
     tail = ("l_sleep_ms", "do_nanosleep")
     a = lua_chain_check("sleep_a", s, "lua:sleep_a_inner", ["lua:sleeper_loop", "lua:sleep_a_outer", "lua:sleep_a_inner"], tail, unit="ns")
     b = lua_chain_check("sleep_b", s, "lua:sleep_b_inner", ["lua:sleeper_loop", "lua:sleep_b_outer", "lua:sleep_b_inner"], tail, unit="ns")
     ok, r = ratio_ok(a, b)
     check(ok, "sleep_a/sleep_b = %.2f (want about 2)" % r)
-    total = sum(v for _, v in s)
     frac = total / 1e9 / secs_
     check(0.85 <= frac <= 1.05, "lua-sleeper blocked %s in a %gs window (want 85%%-105%%)" % (secs(total), secs_))
 
@@ -184,6 +209,7 @@ def verify_offcpu(out, secs_):
 def verify_wake(out, secs_):
     print("[wakeup] luademo.lua wake: lua-reader woken by lua-waker-a (60ms) and lua-waker-b (30ms) writing to its pipe")
     s = load(os.path.join(out, "wakeup.folded"))
+    only_check("wakeup.folded", s, WAKE_PROCS)
     w = {}
     for k in "ab":
         waker = "lua-waker-" + k
@@ -197,7 +223,9 @@ def verify_wake(out, secs_):
     check(ok, "waker_a/waker_b = %.2f (want about 2)" % r)
 
     print("[offwake] luademo.lua wake: reader_a_wait must pair only with waker_a_notify, reader_b_wait with waker_b_notify")
-    s, p = without_preempt(of_proc(load(os.path.join(out, "offwake.folded")), "lua-reader"), lambda fr: split(fr)[0])
+    all_ = load(os.path.join(out, "offwake.folded"))
+    only_check("offwake.folded", all_, WAKE_PROCS)
+    s, p = without_preempt(of_proc(all_, "lua-reader"), lambda fr: split(fr)[0])
     print("        (lua-reader preempted, not checked: %s)" % secs(p))
     rooted_check("lua-reader blocked side", [(split(fr)[0], v) for fr, v in s], FORKED, forked=True)
     pair = {}
@@ -217,7 +245,9 @@ def verify_wake(out, secs_):
 
 def verify_lock(out, secs_):
     print("[wakeup] luademo.lua lock: lua-waiter woken by flock(LOCK_UN) in holder_unlock_a (60ms hold) / holder_unlock_b (30ms)")
-    s, p = without_preempt(woken(load(os.path.join(out, "lock-wakeup.folded")), "lua-waiter", "lua-holder"))
+    all_ = load(os.path.join(out, "lock-wakeup.folded"))
+    only_check("lock-wakeup.folded", all_, LOCK_PROCS)
+    s, p = without_preempt(woken(all_, "lua-waiter", "lua-holder"))
     rooted_check("lua-holder's stacks waking lua-waiter", s, FORKED_LOCK, forked=True)
     u = {}
     for k in "ab":
@@ -229,7 +259,9 @@ def verify_lock(out, secs_):
     check(ok, "holder_unlock_a/holder_unlock_b = %.2f (want about 2)" % r)
 
     print("[offwake] luademo.lua lock: waiter blocked in flock(LOCK_EX) -- holder in flock(LOCK_UN)")
-    s, p = without_preempt(of_proc(load(os.path.join(out, "lock-offwake.folded")), "lua-waiter"), lambda fr: split(fr)[0])
+    all_ = load(os.path.join(out, "lock-offwake.folded"))
+    only_check("lock-offwake.folded", all_, LOCK_PROCS)
+    s, p = without_preempt(of_proc(all_, "lua-waiter"), lambda fr: split(fr)[0])
     print("        (lua-waiter preempted, not checked: %s)" % secs(p))
     blocked = [(split(fr)[0], v) for fr, v in s]
     rooted_check("lua-waiter blocked side", blocked, FORKED_LOCK, forked=True)

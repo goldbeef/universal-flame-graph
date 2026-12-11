@@ -76,13 +76,26 @@ def woken(samples, blocked, waker):
 
 
 # The kernel frames through which a thread switched out by an interrupt while running (preempted,
-# not blocked) enters the scheduler: arm64, and x86_64.
-PREEMPT = {"do_notify_resume", "exit_to_user_mode_loop", "irqentry_exit", "irqentry_exit_to_user_mode"}
+# not blocked) enters the scheduler (arm64, and x86_64), and the kernel's own preemption points
+# (preempt_schedule*, e.g. in a might_resched inside a syscall).
+PREEMPT = {"do_notify_resume", "exit_to_user_mode_loop", "irqentry_exit", "irqentry_exit_to_user_mode",
+           "preempt_schedule_common", "preempt_schedule"}
 
 
 def without_preempt(samples, part=lambda fr: fr):
     """Drops stacks of a thread switched out while running; returns the rest and the weight dropped."""
     kept = [(fr, v) for fr, v in samples if not any(f.name in PREEMPT for f in part(fr))]
+    return kept, sum(v for _, v in samples) - sum(v for _, v in kept)
+
+
+# The kernel frames of a user page fault (x86_64, arm64). A thread can block in one (a page being read
+# back or migrated, on a machine short of memory): real off-CPU time, but not the wait a demo measures.
+FAULT = {"asm_exc_page_fault", "exc_page_fault", "el0_da", "el0_ia", "do_mem_abort"}
+
+
+def without_faults(samples, part=lambda fr: fr):
+    """Drops stacks blocked in a page fault; returns the rest and the weight dropped."""
+    kept = [(fr, v) for fr, v in samples if not any(f.name in FAULT for f in part(fr))]
     return kept, sum(v for _, v in samples) - sum(v for _, v in kept)
 
 
@@ -159,12 +172,14 @@ def verify_offcpu(out, secs_):
     s, p = without_preempt(of_thread(load(os.path.join(out, "offcpu.folded")), "cs-sleeper"))
     print("        (cs-sleeper preempted, not checked: %s)" % secs(p))
     rooted_check("cs-sleeper", s)
+    total = sum(v for _, v in s)
+    s, f = without_faults(s)
+    print("        (cs-sleeper blocked in page faults, not checked: %s)" % secs(f))
     tail = ("Thread.Sleep", "schedule")
     a = chain_check("SleepA", s, P + "SleepAInner", [P + "SleeperLoop", P + "SleepAOuter", P + "SleepAInner"], tail, unit="ns")
     b = chain_check("SleepB", s, P + "SleepBInner", [P + "SleeperLoop", P + "SleepBOuter", P + "SleepBInner"], tail, unit="ns")
     ok, r = ratio_ok(a, b)
     check(ok, "SleepA/SleepB = %.2f (want about 2)" % r)
-    total = sum(v for _, v in s)
     frac = total / 1e9 / secs_
     check(0.85 <= frac <= 1.05, "cs-sleeper blocked %s in a %gs window (want 85%%-105%%)" % (secs(total), secs_))
 

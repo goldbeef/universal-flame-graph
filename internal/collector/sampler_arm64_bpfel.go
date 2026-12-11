@@ -114,6 +114,7 @@ const (
 	samplerMapLuaScratch    = "lua_scratch"
 	samplerMapLuaStacks     = "lua_stacks"
 	samplerMapStacks        = "stacks"
+	samplerMapTargTgids     = "targ_tgids"
 	samplerMapUnwindEntries = "unwind_entries"
 	samplerMapUnwindProcs   = "unwind_procs"
 	samplerMapUnwindScratch = "unwind_scratch"
@@ -127,6 +128,7 @@ const (
 	samplerVarMaxBlockNs    = "max_block_ns"
 	samplerVarMinBlockNs    = "min_block_ns"
 	samplerVarStateMask     = "state_mask"
+	samplerVarTargMore      = "targ_more"
 	samplerVarTargTgid      = "targ_tgid"
 	samplerVarTargTid       = "targ_tid"
 	samplerVarUserStacks    = "user_stacks"
@@ -187,6 +189,7 @@ type samplerMapSpecs struct {
 	LuaScratch    *ebpf.MapSpec `ebpf:"lua_scratch"`
 	LuaStacks     *ebpf.MapSpec `ebpf:"lua_stacks"`
 	Stacks        *ebpf.MapSpec `ebpf:"stacks"`
+	TargTgids     *ebpf.MapSpec `ebpf:"targ_tgids"`
 	UnwindEntries *ebpf.MapSpec `ebpf:"unwind_entries"`
 	UnwindProcs   *ebpf.MapSpec `ebpf:"unwind_procs"`
 	UnwindScratch *ebpf.MapSpec `ebpf:"unwind_scratch"`
@@ -205,6 +208,7 @@ type samplerVariableSpecs struct {
 	MaxBlockNs   *ebpf.VariableSpec `ebpf:"max_block_ns"`
 	MinBlockNs   *ebpf.VariableSpec `ebpf:"min_block_ns"`
 	StateMask    *ebpf.VariableSpec `ebpf:"state_mask"`
+	TargMore     *ebpf.VariableSpec `ebpf:"targ_more"`
 	TargTgid     *ebpf.VariableSpec `ebpf:"targ_tgid"`
 	TargTid      *ebpf.VariableSpec `ebpf:"targ_tid"`
 	UserStacks   *ebpf.VariableSpec `ebpf:"user_stacks"`
@@ -236,6 +240,7 @@ type samplerMaps struct {
 	LuaScratch    *ebpf.Map `ebpf:"lua_scratch"`
 	LuaStacks     *ebpf.Map `ebpf:"lua_stacks"`
 	Stacks        *ebpf.Map `ebpf:"stacks"`
+	TargTgids     *ebpf.Map `ebpf:"targ_tgids"`
 	UnwindEntries *ebpf.Map `ebpf:"unwind_entries"`
 	UnwindProcs   *ebpf.Map `ebpf:"unwind_procs"`
 	UnwindScratch *ebpf.Map `ebpf:"unwind_scratch"`
@@ -251,6 +256,7 @@ func (m *samplerMaps) Close() error {
 		m.LuaScratch,
 		m.LuaStacks,
 		m.Stacks,
+		m.TargTgids,
 		m.UnwindEntries,
 		m.UnwindProcs,
 		m.UnwindScratch,
@@ -270,6 +276,7 @@ type samplerVariables struct {
 	MaxBlockNs   *ebpf.Variable `ebpf:"max_block_ns"`
 	MinBlockNs   *ebpf.Variable `ebpf:"min_block_ns"`
 	StateMask    *ebpf.Variable `ebpf:"state_mask"`
+	TargMore     *ebpf.Variable `ebpf:"targ_more"`
 	TargTgid     *ebpf.Variable `ebpf:"targ_tgid"`
 	TargTid      *ebpf.Variable `ebpf:"targ_tid"`
 	UserStacks   *ebpf.Variable `ebpf:"user_stacks"`

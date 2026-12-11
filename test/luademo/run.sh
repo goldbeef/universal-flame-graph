@@ -33,15 +33,16 @@ rm -rf "$OUT" && mkdir -p "$OUT"
 echo "Lua: $("$LUA" -v)" >"$OUT/lua.txt"
 
 # record <demo> <type> <name> [ufg flags...]: start the demo, let it settle, record it into
-# $OUT/<name>.folded. Demos of one process are recorded by pid; the forking ones (wake, lock)
-# system-wide, and verify.py picks their processes by name.
+# $OUT/<name>.folded, recording only the demo's processes: its pid, and for the forking demos (wake,
+# lock) also its children's.
 record() {
-	local demo=$1 type=$2 name=$3 pid target=()
+	local demo=$1 type=$2 name=$3 pid pids
 	shift 3
 	"$LUA" luademo.lua "$demo" & pid=$!
 	sleep 1
-	case $demo in wake | lock) ;; *) target=(-p "$pid") ;; esac
-	"$UFG" record "$type" "${target[@]}" -d "${D}s" --stack-storage "${STACK_STORAGE:-65536}" -o "$OUT/$name.folded" ${UFG_FLAGS:-} "$@" 2>>"$OUT/ufg.log"
+	pids=$pid
+	case $demo in wake | lock) pids+=$(pgrep -P "$pid" | sed 's/^/,/' | tr -d '\n') ;; esac
+	"$UFG" record "$type" -p "$pids" -d "${D}s" --stack-storage "${STACK_STORAGE:-65536}" -o "$OUT/$name.folded" ${UFG_FLAGS:-} "$@" 2>>"$OUT/ufg.log"
 	kill "$pid" 2>/dev/null || true
 	wait "$pid" 2>/dev/null || true
 }

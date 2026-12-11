@@ -134,6 +134,7 @@ const (
 	probeMapSampleCtr      = "sample_ctr"
 	probeMapStacks         = "stacks"
 	probeMapStart          = "start"
+	probeMapTargTgids      = "targ_tgids"
 	probeMapUnwindEntries  = "unwind_entries"
 	probeMapUnwindProcs    = "unwind_procs"
 	probeMapUnwindScratch  = "unwind_scratch"
@@ -170,6 +171,7 @@ const (
 	probeVarSelfTgid       = "self_tgid"
 	probeVarStateMask      = "state_mask"
 	probeVarTargComm       = "targ_comm"
+	probeVarTargMore       = "targ_more"
 	probeVarTargTgid       = "targ_tgid"
 	probeVarTargTid        = "targ_tid"
 	probeVarUprobeEntry    = "uprobe_entry"
@@ -241,6 +243,7 @@ type probeMapSpecs struct {
 	SampleCtr     *ebpf.MapSpec `ebpf:"sample_ctr"`
 	Stacks        *ebpf.MapSpec `ebpf:"stacks"`
 	Start         *ebpf.MapSpec `ebpf:"start"`
+	TargTgids     *ebpf.MapSpec `ebpf:"targ_tgids"`
 	UnwindEntries *ebpf.MapSpec `ebpf:"unwind_entries"`
 	UnwindProcs   *ebpf.MapSpec `ebpf:"unwind_procs"`
 	UnwindScratch *ebpf.MapSpec `ebpf:"unwind_scratch"`
@@ -276,6 +279,7 @@ type probeVariableSpecs struct {
 	SelfTgid       *ebpf.VariableSpec `ebpf:"self_tgid"`
 	StateMask      *ebpf.VariableSpec `ebpf:"state_mask"`
 	TargComm       *ebpf.VariableSpec `ebpf:"targ_comm"`
+	TargMore       *ebpf.VariableSpec `ebpf:"targ_more"`
 	TargTgid       *ebpf.VariableSpec `ebpf:"targ_tgid"`
 	TargTid        *ebpf.VariableSpec `ebpf:"targ_tid"`
 	UprobeEntry    *ebpf.VariableSpec `ebpf:"uprobe_entry"`
@@ -312,6 +316,7 @@ type probeMaps struct {
 	SampleCtr     *ebpf.Map `ebpf:"sample_ctr"`
 	Stacks        *ebpf.Map `ebpf:"stacks"`
 	Start         *ebpf.Map `ebpf:"start"`
+	TargTgids     *ebpf.Map `ebpf:"targ_tgids"`
 	UnwindEntries *ebpf.Map `ebpf:"unwind_entries"`
 	UnwindProcs   *ebpf.Map `ebpf:"unwind_procs"`
 	UnwindScratch *ebpf.Map `ebpf:"unwind_scratch"`
@@ -329,6 +334,7 @@ func (m *probeMaps) Close() error {
 		m.SampleCtr,
 		m.Stacks,
 		m.Start,
+		m.TargTgids,
 		m.UnwindEntries,
 		m.UnwindProcs,
 		m.UnwindScratch,
@@ -365,6 +371,7 @@ type probeVariables struct {
 	SelfTgid       *ebpf.Variable `ebpf:"self_tgid"`
 	StateMask      *ebpf.Variable `ebpf:"state_mask"`
 	TargComm       *ebpf.Variable `ebpf:"targ_comm"`
+	TargMore       *ebpf.Variable `ebpf:"targ_more"`
 	TargTgid       *ebpf.Variable `ebpf:"targ_tgid"`
 	TargTid        *ebpf.Variable `ebpf:"targ_tid"`
 	UprobeEntry    *ebpf.Variable `ebpf:"uprobe_entry"`

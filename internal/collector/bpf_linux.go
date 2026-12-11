@@ -72,6 +72,7 @@ type bpfSession struct {
 func commonVars(o Options) map[string]any {
 	return map[string]any{
 		"targ_tgid":     o.PID,
+		"targ_more":     len(o.MorePIDs) > 0,
 		"targ_tid":      o.TID,
 		"user_stacks":   o.UserStacks,
 		"kernel_stacks": o.KernelStacks,
@@ -107,6 +108,10 @@ func load(spec *ebpf.CollectionSpec, vars map[string]any, o Options) (*bpfSessio
 		return nil, err
 	}
 	s := &bpfSession{coll: coll, stacks: map[int32][]uint64{}, ustacks: map[uint64][]uint64{}, comm: o.Comm, unw: unw}
+	if err := fillTargets(coll, o); err != nil {
+		s.close()
+		return nil, err
+	}
 	if unw != nil {
 		if err := unw.start(coll); err != nil {
 			s.close()
@@ -115,6 +120,23 @@ func load(spec *ebpf.CollectionSpec, vars map[string]any, o Options) (*bpfSessio
 	}
 	s.lua = startLua(coll, o)
 	return s, nil
+}
+
+// fillTargets puts the processes of -p after the first (targ_tgid) into targ_tgids.
+func fillTargets(coll *ebpf.Collection, o Options) error {
+	if len(o.MorePIDs) == 0 {
+		return nil
+	}
+	m := coll.Maps["targ_tgids"]
+	if m == nil {
+		return errors.New("BPF object has no targ_tgids map")
+	}
+	for _, pid := range o.MorePIDs {
+		if err := m.Put(pid, uint8(1)); err != nil {
+			return fmt.Errorf("targ_tgids: %w", err)
+		}
+	}
+	return nil
 }
 
 // loadShared loads another object, replacing its maps with s.coll's maps of the same name, so the

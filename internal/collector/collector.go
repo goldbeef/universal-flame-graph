@@ -28,8 +28,9 @@ const (
 
 // Options are shared by all collectors; fields that do not apply to a type are ignored.
 type Options struct {
-	PID          uint32 // only this process (tgid); 0 for all
-	TID          uint32 // only this thread; 0 for all
+	PID          uint32   // only this process (tgid); 0 for all
+	MorePIDs     []uint32 // with PID: these processes too (-p PID,PID,...; at most MaxPIDs in all)
+	TID          uint32   // only this thread; 0 for all
 	UserStacks   bool
 	KernelStacks bool
 	IncludeIdle  bool   // include idle (tid 0)
@@ -49,6 +50,17 @@ type Options struct {
 	// Unwind is how user stacks are walked: UnwindFP (frame pointers, the default) or UnwindDWARF
 	// (.eh_frame; needs PID or TID, kernel 5.17+), see DESIGN §7.3.
 	Unwind string
+}
+
+// MaxPIDs is how many processes -p takes (MAX_TARGETS in bpf/common.h).
+const MaxPIDs = 1024
+
+// PIDs returns PID and MorePIDs, or nil when recording every process.
+func (o Options) PIDs() []uint32 {
+	if o.PID == 0 {
+		return nil
+	}
+	return append([]uint32{o.PID}, o.MorePIDs...)
 }
 
 // How user stacks are walked

@@ -69,8 +69,10 @@ def woken(samples, blocked, waker):
 
 
 # The kernel frames through which a thread switched out by an interrupt while running (preempted,
-# not blocked) enters the scheduler: arm64, and x86_64.
-PREEMPT = {"do_notify_resume", "exit_to_user_mode_loop", "irqentry_exit", "irqentry_exit_to_user_mode"}
+# not blocked) enters the scheduler (arm64, and x86_64), and the kernel's own preemption points
+# (preempt_schedule*, e.g. in a might_resched inside a syscall).
+PREEMPT = {"do_notify_resume", "exit_to_user_mode_loop", "irqentry_exit", "irqentry_exit_to_user_mode",
+           "preempt_schedule_common", "preempt_schedule"}
 
 
 def preempted(frames):

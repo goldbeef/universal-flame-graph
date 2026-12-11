@@ -257,7 +257,7 @@ func runRecord(args []string) error {
 	var out outputFlags
 	def := collector.DefaultOptions()
 	var (
-		pid         = fs.Uint("p", 0, "only this process (pid)")
+		pids        pidList
 		tid         = fs.Uint("t", 0, "only this thread (tid)")
 		duration    = fs.Duration("d", 10*time.Second, "how long to record (0: until Ctrl-C)")
 		freq        = fs.Uint64("F", def.Frequency, "oncpu, perf probes: sampling frequency in Hz")
@@ -288,6 +288,7 @@ func runRecord(args []string) error {
 		precheck   = fs.Duration("precheck", time.Second, "custom probes: first attach for this long without stacks to measure event rates and estimate overhead (0: skip)")
 	)
 	fs.Var(&sets, "set", "recipe parameters NAME=VALUE[,NAME=VALUE...] (repeatable)")
+	fs.Var(&pids, "p", "only these processes: a pid, or several as PID,PID,... (one for custom probes and --unwind dwarf)")
 	out.register(fs, "")
 	fs.Usage = func() {
 		fmt.Fprintf(fs.Output(), "Usage: ufg record <%s> [flags]\n", strings.Join(profile.TypeNames(), "|"))
@@ -375,8 +376,11 @@ func runRecord(args []string) error {
 			out.palette = ps.Palette
 		}
 		// pid / tid / stack in the spec are defaults; the command line overrides them.
-		if !flagSet(fs, "p") {
-			*pid = uint(ps.Filter.PID)
+		if !flagSet(fs, "p") && ps.Filter.PID != 0 {
+			pids = pidList{uint32(ps.Filter.PID)}
+		}
+		if len(pids) > 1 {
+			return errors.New("custom probes and recipes take one process (-p PID)")
 		}
 		if !flagSet(fs, "t") {
 			*tid = uint(ps.Filter.TID)
@@ -393,7 +397,10 @@ func runRecord(args []string) error {
 	}
 
 	opts := def
-	opts.PID, opts.TID = uint32(*pid), uint32(*tid)
+	if len(pids) > 0 {
+		opts.PID, opts.MorePIDs = pids[0], pids[1:]
+	}
+	opts.TID = uint32(*tid)
 	opts.Frequency = *freq
 	opts.Fault, opts.Period = *fault, *period
 	opts.MinBlock, opts.MaxBlock = *minBlock, *maxBlock
@@ -404,6 +411,9 @@ func runRecord(args []string) error {
 	}
 	if opts.Unwind == collector.UnwindDWARF && opts.PID == 0 && opts.TID == 0 {
 		return errors.New("--unwind dwarf needs a target process (-p or -t)")
+	}
+	if opts.Unwind == collector.UnwindDWARF && len(opts.MorePIDs) > 0 {
+		return errors.New("--unwind dwarf takes one process (-p PID)")
 	}
 	opts.IncludeIdle = *includeIdle
 	opts.StackStorage = uint32(*stackStore)
@@ -610,6 +620,40 @@ func applyProbeFlags(ps *spec.ProbeSpec, fs *flag.FlagSet, f probeFlags) error {
 }
 
 // flagSet reports whether name was given on the command line.
+// pidList is -p: one pid, or several separated by commas.
+type pidList []uint32
+
+func (l *pidList) String() string {
+	var b strings.Builder
+	for i, p := range *l {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(strconv.FormatUint(uint64(p), 10))
+	}
+	return b.String()
+}
+
+func (l *pidList) Set(v string) error {
+	var out pidList
+	seen := map[uint32]bool{}
+	for _, f := range strings.Split(v, ",") {
+		n, err := strconv.ParseUint(strings.TrimSpace(f), 10, 32)
+		if err != nil || n == 0 {
+			return fmt.Errorf("bad pid %q (want PID or PID,PID,...)", f)
+		}
+		if !seen[uint32(n)] {
+			seen[uint32(n)] = true
+			out = append(out, uint32(n))
+		}
+	}
+	if len(out) > collector.MaxPIDs {
+		return fmt.Errorf("at most %d processes", collector.MaxPIDs)
+	}
+	*l = out
+	return nil
+}
+
 func flagSet(fs *flag.FlagSet, name string) bool {
 	set := false
 	fs.Visit(func(f *flag.Flag) { set = set || f.Name == name })

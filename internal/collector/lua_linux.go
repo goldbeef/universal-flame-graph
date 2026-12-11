@@ -41,7 +41,7 @@ const luaPoll = 250 * time.Millisecond
 // their processes are still alive (DESIGN §5.3, "Lua").
 type luaTracker struct {
 	procs, stacks *ebpf.Map
-	target        uint32 // --pid; 0: every process
+	targets       []uint32 // -p; nil: every process
 
 	mu       sync.Mutex
 	exes     map[string]*lua.Runtime // by dev:inode of the executable; nil: not Lua
@@ -69,7 +69,7 @@ func startLua(coll *ebpf.Collection, o Options) *luaTracker {
 	if procs == nil || stacks == nil || !o.UserStacks {
 		return nil
 	}
-	t := &luaTracker{procs: procs, stacks: stacks, target: o.PID,
+	t := &luaTracker{procs: procs, stacks: stacks, targets: o.PIDs(),
 		exes: map[string]*lua.Runtime{}, checked: map[uint32]bool{}, runtimes: map[uint32]*lua.Runtime{}, states: map[uint32]uint64{},
 		names: map[luaProtoKey]string{}, chains: map[uint64][]uint64{}, tgids: map[uint64]uint32{},
 		sources: map[string][]byte{}, warned: map[string]bool{},
@@ -117,10 +117,8 @@ func (t *luaTracker) poll() {
 
 // scan registers Lua processes not seen before.
 func (t *luaTracker) scan() {
-	var pids []uint32
-	if t.target != 0 {
-		pids = []uint32{t.target}
-	} else {
+	pids := t.targets
+	if pids == nil {
 		ents, err := os.ReadDir("/proc")
 		if err != nil {
 			return

@@ -121,6 +121,7 @@ const (
 	offcpuMapLuaStacks     = "lua_stacks"
 	offcpuMapStacks        = "stacks"
 	offcpuMapStart         = "start"
+	offcpuMapTargTgids     = "targ_tgids"
 	offcpuMapUnwindEntries = "unwind_entries"
 	offcpuMapUnwindProcs   = "unwind_procs"
 	offcpuMapUnwindScratch = "unwind_scratch"
@@ -134,6 +135,7 @@ const (
 	offcpuVarMaxBlockNs    = "max_block_ns"
 	offcpuVarMinBlockNs    = "min_block_ns"
 	offcpuVarStateMask     = "state_mask"
+	offcpuVarTargMore      = "targ_more"
 	offcpuVarTargTgid      = "targ_tgid"
 	offcpuVarTargTid       = "targ_tid"
 	offcpuVarUserStacks    = "user_stacks"
@@ -195,6 +197,7 @@ type offcpuMapSpecs struct {
 	LuaStacks     *ebpf.MapSpec `ebpf:"lua_stacks"`
 	Stacks        *ebpf.MapSpec `ebpf:"stacks"`
 	Start         *ebpf.MapSpec `ebpf:"start"`
+	TargTgids     *ebpf.MapSpec `ebpf:"targ_tgids"`
 	UnwindEntries *ebpf.MapSpec `ebpf:"unwind_entries"`
 	UnwindProcs   *ebpf.MapSpec `ebpf:"unwind_procs"`
 	UnwindScratch *ebpf.MapSpec `ebpf:"unwind_scratch"`
@@ -213,6 +216,7 @@ type offcpuVariableSpecs struct {
 	MaxBlockNs   *ebpf.VariableSpec `ebpf:"max_block_ns"`
 	MinBlockNs   *ebpf.VariableSpec `ebpf:"min_block_ns"`
 	StateMask    *ebpf.VariableSpec `ebpf:"state_mask"`
+	TargMore     *ebpf.VariableSpec `ebpf:"targ_more"`
 	TargTgid     *ebpf.VariableSpec `ebpf:"targ_tgid"`
 	TargTid      *ebpf.VariableSpec `ebpf:"targ_tid"`
 	UserStacks   *ebpf.VariableSpec `ebpf:"user_stacks"`
@@ -245,6 +249,7 @@ type offcpuMaps struct {
 	LuaStacks     *ebpf.Map `ebpf:"lua_stacks"`
 	Stacks        *ebpf.Map `ebpf:"stacks"`
 	Start         *ebpf.Map `ebpf:"start"`
+	TargTgids     *ebpf.Map `ebpf:"targ_tgids"`
 	UnwindEntries *ebpf.Map `ebpf:"unwind_entries"`
 	UnwindProcs   *ebpf.Map `ebpf:"unwind_procs"`
 	UnwindScratch *ebpf.Map `ebpf:"unwind_scratch"`
@@ -261,6 +266,7 @@ func (m *offcpuMaps) Close() error {
 		m.LuaStacks,
 		m.Stacks,
 		m.Start,
+		m.TargTgids,
 		m.UnwindEntries,
 		m.UnwindProcs,
 		m.UnwindScratch,
@@ -280,6 +286,7 @@ type offcpuVariables struct {
 	MaxBlockNs   *ebpf.Variable `ebpf:"max_block_ns"`
 	MinBlockNs   *ebpf.Variable `ebpf:"min_block_ns"`
 	StateMask    *ebpf.Variable `ebpf:"state_mask"`
+	TargMore     *ebpf.Variable `ebpf:"targ_more"`
 	TargTgid     *ebpf.Variable `ebpf:"targ_tgid"`
 	TargTid      *ebpf.Variable `ebpf:"targ_tid"`
 	UserStacks   *ebpf.Variable `ebpf:"user_stacks"`

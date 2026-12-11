@@ -13,7 +13,7 @@ one demo per subcommand, and `verify.py` checks every stack against the expected
 | `pagefault` | page faults | Lua code touching 2N vs N fresh pages per round |
 
 The SVGs here were recorded on the arm64 VM (Ubuntu 22.04, kernel 6.8), with Lua 5.4.7 built from
-source, 5 seconds each. All 42 checks passed. The numbers below come from that run.
+source, 5 seconds each. All 46 checks passed. The numbers below come from that run.
 
 ## Running them
 
@@ -27,6 +27,10 @@ On Linux, as root, with a Lua 5.4 that has its symbol table (below) and a C comp
 `run.sh` uses the first `~/.local/lua-5.4*/bin/lua` (also under `/home/*`), else `lua5.4` or `lua`
 on PATH. Set `LUA` to choose one, and `LUA_INC` if its headers are not in `../include` next to its
 `bin`. The whole run takes about 40 seconds.
+
+`run.sh` records only the demo's processes: `-p` with the demo's pid, and for the wake and lock demos,
+which fork, its children's too (`-p PID,PID,...`). `verify.py` checks that no other process shows up
+in those graphs.
 
 ## What Lua needs for readable stacks
 
@@ -83,13 +87,13 @@ to zoom, `Ctrl-F` to search) are in `../cdemo/README.md`. Lua-specific things yo
 ### `oncpu.svg`
 
 `lua-worker`: `_start → … → luaV_execute → lua::main chunk → lua::oncpu → lua::worker_loop →
-lua::path_a_outer → lua::path_a_middle → lua::path_a_leaf → lua::spin` at 334 samples, and the same for
-`path_b` at 161 (2.07). The interpreter's own work (`luaV_execute` itself) is inside `lua::spin`.
+lua::path_a_outer → lua::path_a_middle → lua::path_a_leaf → lua::spin` at 331 samples, and the same for
+`path_b` at 163 (2.03). The interpreter's own work (`luaV_execute` itself) is inside `lua::spin`.
 
 ### `offcpu.svg`
 
 `lua-sleeper`: `lua::sleeper_loop → lua::sleep_a_outer → lua::sleep_a_inner → luaD_precall →
-l_sleep_ms → nanosleep → … → do_nanosleep → schedule`. That is 3.30s, vs 1.68s for `sleep_b` (1.96);
+l_sleep_ms → nanosleep → … → do_nanosleep → schedule`. That is 3.32s, vs 1.66s for `sleep_b` (2.00);
 the process was blocked for 4.98s of the 5s window.
 
 ### `wakeup.svg`
@@ -97,10 +101,10 @@ the process was blocked for 4.98s of the 5s window.
 Find `lua-reader`. Above it are its two wakers:
 - `lua-waker-a`, through `lua::main chunk → lua::wake → lua::start → lua::waker_a_loop →
   lua::waker_a_notify → l_write1 → write → … → pipe_write → __wake_up_sync_key → try_to_wake_up`:
-  3.30s.
-- `lua-waker-b`, through `waker_b_notify`: 1.68s.
+  3.28s.
+- `lua-waker-b`, through `waker_b_notify`: 1.66s.
 
-That is 1.97, and each waker's wakeups of the reader come only from its own notify function. The
+That is 1.98, and each waker's wakeups of the reader come only from its own notify function. The
 chain starts in the parent's code (`lua::wake → lua::start`): the waker was forked inside `start`,
 and its calls go on from there.
 
@@ -112,26 +116,26 @@ Each `lua-reader` tower has two parts:
 - Above `--`, the waker's stack upside down, from `try_to_wake_up` through `pipe_write`, `l_write1` and
   `lua::waker_a_notify` to `lua-waker-a` at the top.
 
-`reader_a_wait` pairs only with `waker_a_notify` (3.28s) and `reader_b_wait` only with
-`waker_b_notify` (1.66s). Crossed pairs weigh 0.
+`reader_a_wait` pairs only with `waker_a_notify` (3.25s) and `reader_b_wait` only with
+`waker_b_notify` (1.67s). Crossed pairs weigh 0.
 
 ### `lock-wakeup.svg`
 
 `lua-waiter` is woken by `lua-holder` in `lua::holder_loop → lua::hold_a → lua::holder_unlock_a →
-l_unlock → flock → … → __locks_wake_up_blocks → try_to_wake_up`. That is 3.08s, vs 1.62s through
-`hold_b` (1.90), matching the 60ms vs 30ms holds.
+l_unlock → flock → … → __locks_wake_up_blocks → try_to_wake_up`. That is 3.04s, vs 1.59s through
+`hold_b` (1.92), matching the 60ms vs 30ms holds.
 
 ### `lock-offwake.svg`
 
-`lua-waiter` (4.73s): blocked in `lua::waiter_loop → lua::waiter_lock → l_lock → flock → … →
+`lua-waiter` (4.72s): blocked in `lua::waiter_loop → lua::waiter_lock → l_lock → flock → … →
 locks_lock_inode_wait → schedule`. Above `--` is the holder's `lua::holder_unlock_a` /
-`lua::holder_unlock_b`, at 1.96. `lua-holder` has its own towers: its sleeps while holding the lock,
+`lua::holder_unlock_b`, at 1.94. `lua-holder` has its own towers: its sleeps while holding the lock,
 ended by the timer.
 
 ### `pagefault.svg`
 
 `lua-toucher`: `lua::toucher_loop → lua::minor_a_outer → lua::minor_a_touch → lua::touch → l_touch`
-takes 1,390,080 faults, and the `minor_b` chain 695,040. That is exactly 2.00, with 100% of the
+takes 715,776 faults, and the `minor_b` chain 357,888. That is exactly 2.00, with 100% of the
 faults under the two chains. The faults are in the C code of `ufgsys.touch`, under the Lua line that
 called it.
 

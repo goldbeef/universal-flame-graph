@@ -36,6 +36,7 @@ struct stack_key {
 
 /* ---- set in .rodata by user space before loading; the verifier prunes dead code by them ---- */
 const volatile __u32 targ_tgid = 0;		/* 0 = no filter */
+const volatile bool targ_more = false;		/* also the processes in targ_tgids (-p with a list) */
 const volatile __u32 targ_tid = 0;		/* 0 = no filter */
 const volatile bool user_stacks = true;
 const volatile bool kernel_stacks = true;
@@ -71,11 +72,20 @@ static __always_inline void count_err(__u32 which)
 		(*v)++;
 }
 
+/* The other processes of -p PID,PID,...; the first is targ_tgid. */
+#define MAX_TARGETS 1024
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__type(key, __u32);
+	__type(value, __u8);
+	__uint(max_entries, MAX_TARGETS);
+} targ_tgids SEC(".maps");
+
 static __always_inline bool task_allowed(__u32 tgid, __u32 tid)
 {
 	if (!include_idle && tid == 0)
 		return false;
-	if (targ_tgid && tgid != targ_tgid)
+	if (targ_tgid && tgid != targ_tgid && !(targ_more && bpf_map_lookup_elem(&targ_tgids, &tgid)))
 		return false;
 	if (targ_tid && tid != targ_tid)
 		return false;

@@ -369,6 +369,7 @@ func New(name string) (Collector, error)
 
 - bpf2go generates a `loadXxx()` per `.bpf.c`, giving a `CollectionSpec`.
 - Filter parameters go into `.rodata`: `spec.Variables["targ_tgid"].Set(...)`. The verifier treats them as constants and prunes dead branches, so filtering costs almost nothing.
+- `-p PID,PID,...`: the first pid is `targ_tgid`; the others go into the hash map `targ_tgids` (at most 1024), looked up only when `targ_more` is set and the task is not the first pid. A fixed list: processes started later (a child forked during the recording) are not added.
 - Everything is accessed by name: `coll.Maps["counts"|"stacks"|"errors"]` and `coll.Programs[...]`.
 
 ### 5.3 Symbolization (`internal/symbolize`)

@@ -117,7 +117,7 @@ ufg render --type oncpu --freq 99 -o cpu.pb.gz cpu.folded   # existing folded fi
 
 | Flag | Meaning |
 |---|---|
-| `-p PID` / `-t TID` | only this process / thread (default: the whole system) |
+| `-p PID` / `-t TID` | only this process / thread (default: the whole system). `-p PID,PID,...` takes several processes, e.g. a parent and the children it forked (`-p $(pgrep -d, -f myapp)`); custom probes, recipes and `--unwind dwarf` take one |
 | `-d 10s` | recording time |
 | `-F 99` | sampling frequency of oncpu and perf probes |
 | `--state R,S,D` | which blocked states offcpu / wakeup / offwake count: R preempted, S interruptible sleep, D uninterruptible sleep |

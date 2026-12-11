@@ -147,5 +147,7 @@ called it.
   from run to run, from `_start` down to `luaD_callnoyield` just below `luaV_execute`. In
   `lock-offwake.svg`, `lua-waiter`'s blocked stacks start at `luaD_rawrunprotected`. For forked processes
   `verify.py` therefore checks the whole Lua chain and only reports how many native stacks reach
-  `_start`. x86_64 sets the access flag in hardware and should not be affected.
-- The demos have not been run on x86_64 yet.
+  `_start`. x86_64 sets the access flag in hardware and is not affected (next note).
+- **x86_64.** On an x86_64 machine (Ubuntu 24.04, kernel 7.0, 412MB of memory, `STACK_STORAGE=16384`)
+  all 42 checks also passed, and every native stack of the forked processes reached `_start`. Since
+  kernel 6.16 the pipe functions are `anon_pipe_write` / `anon_pipe_read`; `verify.py` accepts both.

@@ -13,8 +13,8 @@ demo per subcommand, and `verify.py` checks every stack against the expected ans
 | `pagefault` | page faults | C# code writing to 2N vs N fresh pages per round (`mmap`) |
 
 The SVGs here were recorded on the arm64 VM (Ubuntu 22.04, kernel 6.8), with Ubuntu's .NET 8
-(`dotnet-sdk-8.0` 8.0.134), 5 seconds each. All 41 checks passed. The numbers below come from that
-run.
+(`dotnet-sdk-8.0` 8.0.134) and its native debug symbols (`dotnet-runtime-8.0-dbgsym`), 5 seconds
+each. All 41 checks passed. The numbers below come from that run.
 
 ## Running them
 
@@ -44,10 +44,12 @@ one stays a frame.
 twice, writable and executable (W^X). ufg treats memfd mappings like anonymous ones and names them
 from the perf map.
 
-The runtime's native code (`libcoreclr.so`) is stripped on Ubuntu, so it shows as `[libcoreclr.so]`.
-Ubuntu has the debug files (`dotnet-runtime-dbg-8.0`, or `dotnet-runtime-8.0-dbgsym` from the ddebs
-repository); they were not installed for these graphs. `verify.py` therefore checks the C# frames and
-the kernel frames by name.
+The runtime's native code (`libcoreclr.so`) is stripped on Ubuntu, so without debug symbols it shows
+as `[libcoreclr.so]`. Its symbols are in `dotnet-runtime-8.0-dbgsym`, from Ubuntu's ddebs repository
+(`dotnet-runtime-dbg-8.0` holds only the managed `.pdb` files and does not help). ufg finds them under
+`/usr/lib/debug/.build-id`. They were installed for these graphs, so the runtime's frames have names
+(`ThreadNative::KickOffThread`, `CorUnix::CPalSynchronizationManager::BlockThread`, …). `verify.py`
+checks only the C# frames and the kernel frames by name, so it passes either way.
 
 ## Reading the graphs
 
@@ -60,7 +62,8 @@ The general rules are in `../cdemo/README.md`. C#-specific things you will see:
   boxes of the same name. Search for `CsDemo` to highlight the demo's frames.
 - **Thread names.** `Thread.Name` names the OS thread, so the demo threads are `cs-worker`,
   `cs-reader` and so on; the runtime's own threads are `.NET Finalizer`, `.NET SynchManag` and the like.
-  Each stack starts at `thread_start → start_thread`, goes through the runtime (`[libcoreclr.so]`)
+  Each stack starts at `thread_start → start_thread`, goes through the runtime
+  (`CorUnix::CPalThread::ThreadEntry → … → ManagedThreadBase::KickOff → … → CallDescrWorkerInternal`)
   and `Thread.StartCallback → StartHelper.Run`, then the demo's code.
 - **Blocking keeps the C# frames.** `Thread.Sleep`, `WaitHandle.WaitOne` and contended `Monitor.Enter`
   all end in the runtime's `pthread_cond_wait` / `pthread_cond_timedwait` (a futex), under the C#
@@ -72,54 +75,55 @@ The general rules are in `../cdemo/README.md`. C#-specific things you will see:
 ### `oncpu.svg`
 
 `cs-worker`: `… → Thread.StartCallback → … → Program::WorkerLoop → Program::PathAOuter →
-Program::PathAMiddle → Program::PathALeaf → Program::Spin` at 335 samples, and the same for `PathB`
-at 160 (2.09).
+Program::PathAMiddle → Program::PathALeaf → Program::Spin` at 330 samples, and the same for `PathB`
+at 165 (2.00).
 
 ### `offcpu.svg`
 
 `cs-sleeper`: `Program::SleeperLoop → Program::SleepAOuter → Program::SleepAInner → Thread::Sleep →
-[libcoreclr.so] → pthread_cond_timedwait → … → futex_wait → schedule`. That is 3.29s, vs 1.63s for
-`SleepB` (2.02); the thread was blocked for 4.93s of the 5s window.
+ThreadNative::Sleep → Thread::UserSleep → SleepEx → … → CPalSynchronizationManager::ThreadNativeWait →
+pthread_cond_timedwait → … → futex_wait → schedule`. That is 3.28s, vs 1.67s for `SleepB` (1.97); the
+thread was blocked for 4.95s of the 5s window.
 
 ### `wakeup.svg`
 
 Find `cs-reader`. Above it are its two wakers:
 - `cs-waker-a`, through `Program::WakerALoop → Program::WakerANotify → EventWaitHandle::Set →
-  Interop+Kernel32::SetEvent → [libcoreclr.so] → pthread_cond_signal → … → futex_wake →
-  try_to_wake_up`: 3.28s.
+  Interop+Kernel32::SetEvent → SetEvent → CorUnix::CSynchControllerBase::Release → … →
+  pthread_cond_signal → … → futex_wake → try_to_wake_up`: 3.28s.
 - `cs-waker-b`, through `WakerBNotify`: 1.70s.
 
-That is 1.94, and each waker's wakeups of the reader come only from its own notify method.
+That is 1.93, and each waker's wakeups of the reader come only from its own notify method.
 
 ### `offwake.svg`
 
 Each `cs-reader` tower has two parts:
 - The blocked side: `Program::ReaderLoop → Program::ReaderAWait → WaitHandle::WaitOneNoCheck →
-  [libcoreclr.so] → pthread_cond_wait → … → futex_wait → schedule`.
+  WaitHandleNative::CorWaitOneNative → Thread::DoAppropriateWait → … → pthread_cond_wait → … → futex_wait → schedule`.
 - Above `--`, the waker's stack upside down, from `try_to_wake_up` through `pthread_cond_signal` and
   `Program::WakerANotify` to `cs-waker-a` at the top.
 
 `ReaderAWait` pairs only with `WakerANotify` (3.29s) and `ReaderBWait` only with `WakerBNotify`
-(1.67s). Crossed pairs weigh 0.
+(1.67s): 1.97. Crossed pairs weigh 0.
 
 ### `lock-wakeup.svg`
 
 `cs-waiter` is woken by `cs-holder` in `Program::HolderLoop → Program::HoldA → Program::HolderUnlockA
-→ [libcoreclr.so] → pthread_cond_signal → futex_wake`. That is 3.16s, vs 1.57s through `HoldB` (2.02),
-matching the 60ms vs 30ms holds. `Monitor.Exit` is inlined into `HolderUnlockA`, so it has no frame
-of its own.
+→ JIT_MonExit_Portable → JIT_MonExit_Signal → SetEvent → … → pthread_cond_signal → futex_wake`. That
+is 3.16s, vs 1.60s through `HoldB` (1.97), matching the 60ms vs 30ms holds. `Monitor.Exit` has no C#
+frame of its own: the JIT calls the runtime's `JIT_MonExit_Portable` helper directly.
 
 ### `lock-offwake.svg`
 
-`cs-waiter` (4.74s): blocked in `Program::WaiterLoop → Program::WaiterLock → [libcoreclr.so] →
-pthread_cond_wait → … → futex_wait`. Above `--` is the holder's `Program::HolderUnlockA` /
-`Program::HolderUnlockB`, at 2.01. A contended `Monitor.Enter` spins briefly before it blocks; the
+`cs-waiter` (4.71s): blocked in `Program::WaiterLoop → Program::WaiterLock → JIT_MonReliableEnter_Portable
+→ JIT_MonEnter_Helper → AwareLock::Enter → … → pthread_cond_wait → … → futex_wait`. Above `--` is the
+holder's `Program::HolderUnlockA` / `Program::HolderUnlockB`, at 1.94. A contended `Monitor.Enter` spins briefly before it blocks; the
 spinning is on-CPU time and not in this graph.
 
 ### `pagefault.svg`
 
 `cs-toucher`: `Program::ToucherLoop → Program::MinorAOuter → Program::MinorATouch → Program::Touch`
-takes 1,680,384 faults, and the `MinorB` chain 840,192. That is exactly 2.00, with 100% of the faults
+takes 1,650,688 faults, and the `MinorB` chain 825,344. That is exactly 2.00, with 100% of the faults
 under the two chains. Each round maps fresh anonymous memory (`mmap` through P/Invoke), writes one
 byte per page from C#, and unmaps it, so every write faults in `Program::Touch` itself.
 

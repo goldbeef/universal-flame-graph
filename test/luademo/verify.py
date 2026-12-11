@@ -94,9 +94,15 @@ def secs(v):
     return "%.3fs" % (v / 1e9)
 
 
+def frame_is(name, want):
+    """want matches name exactly, or, written "*suffix", any name ending in suffix."""
+    return name.endswith(want[1:]) if want.startswith("*") else name == want
+
+
 def lua_chain_check(label, samples, leaf, chain, native_tail=(), unit=""):
     """All samples whose Lua frames contain leaf have the Lua chain, and then the native frames
-    native_tail (in order, not necessarily adjacent)."""
+    native_tail (in order, not necessarily adjacent). Pipe functions are given as "*pipe_write": since
+    kernel 6.16 they are anon_pipe_write / anon_pipe_read."""
     total = good = 0
     bad = None
     for fr, v in samples:
@@ -107,10 +113,11 @@ def lua_chain_check(label, samples, leaf, chain, native_tail=(), unit=""):
         tail_ok = True
         pos = ns.index(leaf)
         for t in native_tail:
-            if t not in ns[pos:]:
+            hit = next((i for i in range(pos, len(ns)) if frame_is(ns[i], t)), None)
+            if hit is None:
                 tail_ok = False
                 break
-            pos = ns.index(t, pos)
+            pos = hit
         if has_chain(lua(fr), chain) and tail_ok:
             good += v
         elif bad is None:
@@ -183,7 +190,7 @@ def verify_wake(out, secs_):
         mine, p = without_preempt(woken(s, "lua-reader", waker))
         rooted_check("%s's stacks waking lua-reader" % waker, mine, FORKED, forked=True)
         w[k] = lua_chain_check("lua-reader <- %s" % waker, mine, "lua:waker_%s_notify" % k,
-                               ["lua:waker_%s_loop" % k, "lua:waker_%s_notify" % k], ("l_write1", "pipe_write"), unit="ns")
+                               ["lua:waker_%s_loop" % k, "lua:waker_%s_notify" % k], ("l_write1", "*pipe_write"), unit="ns")
         total = sum(v for _, v in mine)
         check(total > 0 and w[k] == total, "%s: all %s of its wakeups of lua-reader come from waker_%s_notify" % (waker, secs(total), k))
     ok, r = ratio_ok(w["a"], w["b"])
@@ -203,7 +210,7 @@ def verify_wake(out, secs_):
         check(t > 0 and g == t, "reader_%s_wait: %s/%s paired with waker_%s_notify" % (k, secs(g), secs(t), k))
         check(crossed == 0, "reader_%s_wait -- waker_%s_notify (crossed): %s (want 0)" % (k, other, secs(crossed)))
         lua_chain_check("reader_%s_wait blocked side" % k, [(split(fr)[0], v) for fr, v in mine], "lua:reader_%s_wait" % k,
-                        ["lua:reader_loop", "lua:reader_%s_wait" % k], ("l_read1", "pipe_read"), unit="ns")
+                        ["lua:reader_loop", "lua:reader_%s_wait" % k], ("l_read1", "*pipe_read"), unit="ns")
     ok, r = ratio_ok(pair["a"], pair["b"])
     check(ok, "reader_a_wait/reader_b_wait = %.2f (want about 2)" % r)
 
